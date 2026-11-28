@@ -615,6 +615,7 @@ public enum ServerWireAdapter: Sendable {
     public struct ServerAnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         public let photoID: UUID?
         public let imageBase64: String?
+        public let additionalImagesBase64: [String]?
         public let contentType: String?
         public let userHint: String?
         public let localDate: String?
@@ -622,6 +623,7 @@ public enum ServerWireAdapter: Sendable {
         enum CodingKeys: String, CodingKey {
             case photoID = "photo_id"
             case imageBase64 = "image_base64"
+            case additionalImagesBase64 = "additional_images_base64"
             case contentType = "content_type"
             case userHint = "user_hint"
             case localDate = "local_date"
@@ -630,12 +632,14 @@ public enum ServerWireAdapter: Sendable {
         public init(
             photoID: UUID? = nil,
             imageBase64: String? = nil,
+            additionalImagesBase64: [String]? = nil,
             contentType: String? = "image/jpeg",
             userHint: String? = nil,
             localDate: String? = nil
         ) {
             self.photoID = photoID
             self.imageBase64 = imageBase64
+            self.additionalImagesBase64 = additionalImagesBase64
             self.contentType = contentType
             self.userHint = userHint
             self.localDate = localDate
@@ -1369,6 +1373,7 @@ public enum ServerWireAdapter: Sendable {
         ServerAnalyzeMealPhotoRequest(
             photoID: request.photoId,
             imageBase64: request.imageBase64,
+            additionalImagesBase64: request.additionalImagesBase64,
             contentType: request.mimeType,
             userHint: request.contextHint,
             localDate: localDate ?? utcLocalDateString()

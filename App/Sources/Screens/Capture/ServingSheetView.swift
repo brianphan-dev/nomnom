@@ -9,6 +9,7 @@ public struct ServingSheetView: View {
     private let context: ServingSelectionContext
     private let onClose: () -> Void
     private let onSaved: (Meal) -> Void
+    private let onAddItem: ((MealEntryItem) -> Void)?
 
     private let servingOptions: [ServingOption]
 
@@ -22,12 +23,14 @@ public struct ServingSheetView: View {
         store: NomNomAppStore,
         context: ServingSelectionContext,
         onClose: @escaping () -> Void,
-        onSaved: @escaping (Meal) -> Void
+        onSaved: @escaping (Meal) -> Void = { _ in },
+        onAddItem: ((MealEntryItem) -> Void)? = nil
     ) {
         self.store = store
         self.context = context
         self.onClose = onClose
         self.onSaved = onSaved
+        self.onAddItem = onAddItem
 
         let resolvedOptions: [ServingOption] = context.foodItem.servingOptions.isEmpty
             ? [ServingOption(label: "100 g", gramWeight: 100, isDefault: true)]
@@ -38,6 +41,10 @@ public struct ServingSheetView: View {
         self._selectedOptionIndex = State(
             initialValue: resolvedOptions.firstIndex(where: \.isDefault) ?? 0
         )
+    }
+
+    private var isComposerMode: Bool {
+        onAddItem != nil
     }
 
     private var activeOption: ServingOption {
@@ -81,11 +88,13 @@ public struct ServingSheetView: View {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
                     metadataRow
 
-                    NNSegmentedControl(
-                        options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
-                        selection: $selectedMealType,
-                        size: .md
-                    )
+                    if !isComposerMode {
+                        NNSegmentedControl(
+                            options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
+                            selection: $selectedMealType,
+                            size: .sm
+                        )
+                    }
 
                     VStack(alignment: .leading, spacing: NNSpacing.s2) {
                         Text("Serving size")
@@ -149,7 +158,9 @@ public struct ServingSheetView: View {
 
             VStack(spacing: 0) {
                 NNButton(
-                    "Add \(NNFormatting.kcal(scaledNutrition.caloriesKcal)) kcal",
+                    isComposerMode
+                        ? "Add \(NNFormatting.kcal(scaledNutrition.caloriesKcal)) kcal to meal"
+                        : "Add \(NNFormatting.kcal(scaledNutrition.caloriesKcal)) kcal",
                     variant: .accent,
                     size: .lg,
                     fullWidth: true,
@@ -261,11 +272,32 @@ public struct ServingSheetView: View {
         errorMessage = nil
         defer { isSaving = false }
 
-        let mealId = UUID()
         let servingText = abs(quantity - 1.0) < 0.001
             ? activeOption.label
             : "\(formattedQuantity(quantity)) \u{00D7} \(activeOption.label)"
 
+        if let onAddItem {
+            let item = MealEntryItem(
+                foodItemId: context.foodItem.id,
+                displayName: context.foodItem.name,
+                brand: context.foodItem.brand,
+                servingLabel: servingText,
+                quantity: quantity,
+                gramWeight: totalGrams,
+                portionMultiplier: 1.0,
+                confidence: nil,
+                nutrition: scaledNutrition
+            )
+
+            var updatedFood = context.foodItem
+            updatedFood.lastUsedAt = Date()
+            try? await store.store.saveFoodItem(updatedFood, enqueueSync: false)
+
+            onAddItem(item)
+            return
+        }
+
+        let mealId = UUID()
         let item = MealEntryItem(
             mealId: mealId,
             foodItemId: context.foodItem.id,
@@ -279,10 +311,11 @@ public struct ServingSheetView: View {
             nutrition: scaledNutrition
         )
 
+        let effectiveEatenAt = context.eatenAt
         let meal = Meal(
             id: mealId,
-            localDate: store.selectedLocalDate,
-            eatenAt: Date(),
+            localDate: NomNomAppStore.localDateString(for: effectiveEatenAt),
+            eatenAt: effectiveEatenAt,
             timezoneId: TimeZone.current.identifier,
             mealType: selectedMealType,
             title: context.foodItem.name,

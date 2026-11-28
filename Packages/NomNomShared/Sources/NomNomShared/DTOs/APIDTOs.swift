@@ -524,6 +524,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
     public var photoId: UUID?
     public var r2ObjectKey: String?
     public var imageBase64: String?
+    public var additionalImagesBase64: [String]?
     public var mimeType: String
     public var contextHint: String?
     public var mealTypeHint: MealType?
@@ -533,6 +534,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         photoId: UUID? = nil,
         r2ObjectKey: String? = nil,
         imageBase64: String? = nil,
+        additionalImagesBase64: [String]? = nil,
         mimeType: String = "image/jpeg",
         contextHint: String? = nil,
         mealTypeHint: MealType? = nil,
@@ -541,6 +543,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         self.photoId = photoId
         self.r2ObjectKey = r2ObjectKey
         self.imageBase64 = imageBase64
+        self.additionalImagesBase64 = additionalImagesBase64
         self.mimeType = mimeType
         self.contextHint = contextHint
         self.mealTypeHint = mealTypeHint
@@ -551,6 +554,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         case photoId = "photo_id"
         case r2ObjectKey = "r2_object_key"
         case imageBase64 = "image_base64"
+        case additionalImagesBase64 = "additional_images_base64"
         case mimeType = "mime_type"
         case contextHint = "context_hint"
         case mealTypeHint = "meal_type_hint"

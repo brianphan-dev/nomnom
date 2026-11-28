@@ -8,17 +8,17 @@ import NomNomDesignSystem
 // MARK: - Capture & Navigation Routes
 
 public enum CaptureMode: String, CaseIterable, Hashable, Sendable, Identifiable {
+    case manual
     case photo
     case barcode
-    case manual
 
     public var id: String { rawValue }
 
     public var label: String {
         switch self {
-        case .photo: "Photo AI"
-        case .barcode: "Barcode"
         case .manual: "Manual"
+        case .photo: "Photo"
+        case .barcode: "Barcode"
         }
     }
 }
@@ -28,26 +28,44 @@ public struct ServingSelectionContext: Identifiable, Sendable {
     public let foodItem: FoodItem
     public let mealType: MealType
     public let captureMethod: CaptureMethod
+    public let eatenAt: Date
 
     public init(
         id: UUID = UUID(),
         foodItem: FoodItem,
         mealType: MealType = .defaultForCurrentTime(),
-        captureMethod: CaptureMethod = .manualDB
+        captureMethod: CaptureMethod = .manualDB,
+        eatenAt: Date = Date()
     ) {
         self.id = id
         self.foodItem = foodItem
         self.mealType = mealType
         self.captureMethod = captureMethod
+        self.eatenAt = eatenAt
     }
 }
 
-// MARK: - Review Draft Model
+// MARK: - Multi-Photo Attachment
+
+public struct MealPhotoAttachment: Identifiable, Hashable, Sendable {
+    public let id: UUID
+    public var jpegData: Data
+
+    public init(id: UUID = UUID(), jpegData: Data) {
+        self.id = id
+        self.jpegData = jpegData
+    }
+}
+
+// MARK: - Review / Meal Editor Draft Model
 
 public struct ReviewItemDraft: Identifiable, Hashable, Sendable {
     public var id: UUID
+    public var foodItemId: UUID?
     public var displayName: String
+    public var brand: String?
     public var servingLabel: String
+    public var quantity: Double
     public var gramWeight: Double?
     public var portionMultiplier: Double
     public var confidence: Double
@@ -55,16 +73,22 @@ public struct ReviewItemDraft: Identifiable, Hashable, Sendable {
 
     public init(
         id: UUID = UUID(),
+        foodItemId: UUID? = nil,
         displayName: String,
+        brand: String? = nil,
         servingLabel: String,
+        quantity: Double = 1.0,
         gramWeight: Double? = nil,
         portionMultiplier: Double = 1.0,
         confidence: Double = 0.85,
         baseNutrition: NutritionSnapshot
     ) {
         self.id = id
+        self.foodItemId = foodItemId
         self.displayName = displayName
+        self.brand = brand
         self.servingLabel = servingLabel
+        self.quantity = quantity
         self.gramWeight = gramWeight
         self.portionMultiplier = portionMultiplier
         self.confidence = confidence
@@ -84,10 +108,23 @@ public struct ReviewItemDraft: Identifiable, Hashable, Sendable {
     }
 
     public var portionSubtitle: String {
-        if let grams = scaledGrams {
-            return "\(servingLabel) · \(Int(grams.rounded())) g"
-        }
-        return servingLabel
+        let gramsText = scaledGrams.map { "\(Int($0.rounded())) g" }
+        return NNFormatting.metadataLine(brand, servingLabel, gramsText)
+    }
+
+    public static func from(entryItem: MealEntryItem) -> ReviewItemDraft {
+        ReviewItemDraft(
+            id: entryItem.id,
+            foodItemId: entryItem.foodItemId,
+            displayName: entryItem.displayName,
+            brand: entryItem.brand,
+            servingLabel: entryItem.servingLabel,
+            quantity: entryItem.quantity,
+            gramWeight: entryItem.gramWeight,
+            portionMultiplier: entryItem.portionMultiplier,
+            confidence: entryItem.confidence ?? 1.0,
+            baseNutrition: entryItem.nutrition
+        )
     }
 }
 
@@ -115,35 +152,73 @@ public struct ReviewSauceDraft: Identifiable, Hashable, Sendable {
 
 public struct ReviewDraft: Identifiable, Hashable, Sendable {
     public var id: UUID
+    public var editingMealId: UUID?
+    public var originalCreatedAt: Date?
     public var title: String
     public var mealType: MealType
+    public var eatenAt: Date
     public var captureMethod: CaptureMethod
-    public var photoJPEGData: Data?
+    public var photos: [MealPhotoAttachment]
     public var items: [ReviewItemDraft]
     public var sauces: [ReviewSauceDraft]
     public var warnings: [String]
     public var userHint: String?
+    public var notes: String?
+
+    public var photoJPEGData: Data? {
+        get { photos.first?.jpegData }
+        set {
+            if let newValue {
+                if photos.isEmpty {
+                    photos = [MealPhotoAttachment(jpegData: newValue)]
+                } else {
+                    photos[0].jpegData = newValue
+                }
+            } else {
+                photos = []
+            }
+        }
+    }
+
+    public var isEditingExistingMeal: Bool {
+        editingMealId != nil
+    }
 
     public init(
         id: UUID = UUID(),
+        editingMealId: UUID? = nil,
+        originalCreatedAt: Date? = nil,
         title: String,
         mealType: MealType = .defaultForCurrentTime(),
-        captureMethod: CaptureMethod = .photoAI,
+        eatenAt: Date = Date(),
+        captureMethod: CaptureMethod = .manualDB,
         photoJPEGData: Data? = nil,
+        photos: [MealPhotoAttachment]? = nil,
         items: [ReviewItemDraft],
         sauces: [ReviewSauceDraft] = [],
         warnings: [String] = [],
-        userHint: String? = nil
+        userHint: String? = nil,
+        notes: String? = nil
     ) {
         self.id = id
+        self.editingMealId = editingMealId
+        self.originalCreatedAt = originalCreatedAt
         self.title = title
         self.mealType = mealType
+        self.eatenAt = eatenAt
         self.captureMethod = captureMethod
-        self.photoJPEGData = photoJPEGData
+        if let photos {
+            self.photos = photos
+        } else if let photoJPEGData {
+            self.photos = [MealPhotoAttachment(jpegData: photoJPEGData)]
+        } else {
+            self.photos = []
+        }
         self.items = items
         self.sauces = sauces
         self.warnings = warnings
         self.userHint = userHint
+        self.notes = notes ?? userHint
     }
 
     public var totalNutrition: NutritionSnapshot {
@@ -162,11 +237,16 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
 
     public static func from(
         response: AnalyzeMealResponse,
-        photoJPEGData: Data?,
+        photoJPEGData: Data? = nil,
+        photos: [MealPhotoAttachment]? = nil,
         captureMethod: CaptureMethod,
-        hint: String?
+        mealType: MealType? = nil,
+        eatenAt: Date = Date(),
+        hint: String? = nil,
+        notes: String? = nil,
+        existingItems: [ReviewItemDraft] = []
     ) -> ReviewDraft {
-        var reviewItems: [ReviewItemDraft] = []
+        var reviewItems: [ReviewItemDraft] = existingItems
         var reviewSauces: [ReviewSauceDraft] = []
 
         for detected in response.items {
@@ -174,6 +254,7 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
                 ReviewItemDraft(
                     displayName: detected.displayName,
                     servingLabel: detected.servingLabel,
+                    quantity: detected.quantity,
                     gramWeight: detected.gramWeight,
                     portionMultiplier: 1.0,
                     confidence: detected.confidence,
@@ -193,19 +274,71 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             }
         }
 
+        let resolvedPhotos: [MealPhotoAttachment]
+        if let photos {
+            resolvedPhotos = photos
+        } else if let photoJPEGData {
+            resolvedPhotos = [MealPhotoAttachment(jpegData: photoJPEGData)]
+        } else {
+            resolvedPhotos = []
+        }
+
         return ReviewDraft(
             title: response.suggestedTitle.isEmpty ? "Logged meal" : response.suggestedTitle,
-            mealType: response.suggestedMealType ?? .defaultForCurrentTime(),
+            mealType: mealType ?? response.suggestedMealType ?? .defaultForCurrentTime(eatenAt),
+            eatenAt: eatenAt,
             captureMethod: captureMethod,
-            photoJPEGData: photoJPEGData,
+            photos: resolvedPhotos,
             items: reviewItems,
             sauces: reviewSauces,
             warnings: response.warnings,
-            userHint: hint
+            userHint: hint,
+            notes: notes
         )
     }
 
-    public func toMeal(localDate: String, eatenAt: Date = Date(), mealId: UUID = UUID()) -> Meal {
+    public static func from(meal: Meal, photos: [MealPhotoAttachment]) -> ReviewDraft {
+        let items = meal.items.map(ReviewItemDraft.from(entryItem:))
+        var sauces: [ReviewSauceDraft] = []
+        for entryItem in meal.items {
+            for ingredient in entryItem.ingredients where ingredient.isOptionalEstimate {
+                sauces.append(
+                    ReviewSauceDraft(
+                        id: ingredient.id,
+                        name: ingredient.name,
+                        estimatedGrams: ingredient.estimatedGrams,
+                        nutrition: ingredient.nutrition,
+                        isIncluded: ingredient.isIncluded
+                    )
+                )
+            }
+        }
+
+        return ReviewDraft(
+            editingMealId: meal.id,
+            originalCreatedAt: meal.createdAt,
+            title: meal.title,
+            mealType: meal.mealType,
+            eatenAt: meal.eatenAt,
+            captureMethod: meal.captureMethod,
+            photos: photos,
+            items: items,
+            sauces: sauces,
+            warnings: [],
+            userHint: meal.notes,
+            notes: meal.notes
+        )
+    }
+
+    public func toMeal(
+        localDate: String? = nil,
+        eatenAt overrideEatenAt: Date? = nil,
+        mealId overrideMealId: UUID? = nil
+    ) -> Meal {
+        let effectiveMealId = overrideMealId ?? editingMealId ?? UUID()
+        let effectiveEatenAt = overrideEatenAt ?? eatenAt
+        let effectiveLocalDate = localDate ?? NomNomAppStore.localDateString(for: effectiveEatenAt)
+
         var entryItems: [MealEntryItem] = items.enumerated().map { index, item in
             let attachedSauces: [IngredientEstimate] = (index == 0)
                 ? sauces.map { sauce in
@@ -223,10 +356,12 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
 
             return MealEntryItem(
                 id: item.id,
-                mealId: mealId,
+                mealId: effectiveMealId,
+                foodItemId: item.foodItemId,
                 displayName: item.displayName,
+                brand: item.brand,
                 servingLabel: item.servingLabel,
-                quantity: 1.0,
+                quantity: item.quantity,
                 gramWeight: item.gramWeight,
                 portionMultiplier: item.portionMultiplier,
                 confidence: item.confidence,
@@ -235,7 +370,6 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             )
         }
 
-        // If user removed all primary items but kept sauces, preserve sauces on a lightweight entry
         if entryItems.isEmpty, !sauces.filter(\.isIncluded).isEmpty {
             let sauceEstimates = sauces.map { sauce in
                 IngredientEstimate(
@@ -250,7 +384,7 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             }
             entryItems.append(
                 MealEntryItem(
-                    mealId: mealId,
+                    mealId: effectiveMealId,
                     displayName: "Sauces and oils",
                     servingLabel: "1 serving",
                     nutrition: .zero,
@@ -259,17 +393,24 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             )
         }
 
+        let trimmedNotes = notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackTitle = entryItems.first?.displayName ?? mealType.displayName
+
         return Meal(
-            id: mealId,
-            localDate: localDate,
-            eatenAt: eatenAt,
+            id: effectiveMealId,
+            localDate: effectiveLocalDate,
+            eatenAt: effectiveEatenAt,
             timezoneId: TimeZone.current.identifier,
             mealType: mealType,
-            title: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Logged meal" : title,
-            notes: userHint,
+            title: resolvedTitle.isEmpty ? fallbackTitle : resolvedTitle,
+            notes: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil,
             captureMethod: captureMethod,
-            aiStatus: .analyzed,
-            items: entryItems
+            aiStatus: entryItems.isEmpty && !photos.isEmpty ? .pending : .analyzed,
+            items: entryItems,
+            photoIds: photos.map(\.id),
+            createdAt: originalCreatedAt ?? Date(),
+            updatedAt: Date()
         )
     }
 }
@@ -315,7 +456,7 @@ public func mapSyncStatus(from store: NomNomAppStore) -> NNSyncStatus {
     }
 }
 
-// MARK: - Local Meal Photo Storage
+// MARK: - Local Meal Photo Storage (Single & Multi-Photo)
 
 public enum AppPhotoStorage {
     private static var photosDirectory: URL? {
@@ -334,9 +475,68 @@ public enum AppPhotoStorage {
         return dir
     }
 
+    /// Saves a single legacy meal photo keyed by mealId.
     public static func savePhoto(_ jpegData: Data, forMealId mealId: UUID) {
         guard let url = photosDirectory?.appendingPathComponent("\(mealId.uuidString).jpg") else { return }
         try? jpegData.write(to: url, options: .atomic)
+    }
+
+    /// Persists all photo attachments for a meal keyed by each attachment's UUID,
+    /// and cleans up any removed photo files (including legacy `<mealId>.jpg` when superseded).
+    public static func savePhotos(
+        _ attachments: [MealPhotoAttachment],
+        forMealId mealId: UUID,
+        previousPhotoIds: [UUID] = []
+    ) {
+        guard let dir = photosDirectory else { return }
+        let keptIds = Set(attachments.map(\.id))
+
+        for oldId in previousPhotoIds where !keptIds.contains(oldId) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(oldId.uuidString).jpg"))
+        }
+
+        if attachments.isEmpty {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(mealId.uuidString).jpg"))
+            return
+        }
+
+        for attachment in attachments {
+            let url = dir.appendingPathComponent("\(attachment.id.uuidString).jpg")
+            try? attachment.jpegData.write(to: url, options: .atomic)
+        }
+
+        // Keep legacy mealId file removed when multi-photo IDs are stored cleanly (unless an attachment uses mealId).
+        if !keptIds.contains(mealId) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(mealId.uuidString).jpg"))
+        }
+    }
+
+    /// Loads all persisted photos for a meal, supporting both multi-photo `meal.photoIds` and legacy single `<meal.id>.jpg`.
+    public static func loadPhotos(for meal: Meal) -> [MealPhotoAttachment] {
+        guard let dir = photosDirectory else { return [] }
+        var results: [MealPhotoAttachment] = []
+
+        for photoId in meal.photoIds {
+            let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                results.append(MealPhotoAttachment(id: photoId, jpegData: data))
+            }
+        }
+
+        // Backwards compatibility for meals logged before multi-photo photoIds persistence.
+        if results.isEmpty {
+            let legacyURL = dir.appendingPathComponent("\(meal.id.uuidString).jpg")
+            if let data = try? Data(contentsOf: legacyURL), !data.isEmpty {
+                results.append(MealPhotoAttachment(id: meal.id, jpegData: data))
+            }
+        }
+
+        return results
+    }
+
+    /// Returns the first available photo bytes for compact meal row thumbnails.
+    public static func loadPrimaryPhotoData(for meal: Meal) -> Data? {
+        loadPhotos(for: meal).first?.jpegData
     }
 
     public static func loadUIImage(forMealId mealId: UUID) -> UIImage? {
@@ -353,35 +553,36 @@ public enum AppPhotoStorage {
         try? FileManager.default.removeItem(at: url)
     }
 
+    public static func deletePhotos(for meal: Meal) {
+        guard let dir = photosDirectory else { return }
+        for photoId in meal.photoIds {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(photoId.uuidString).jpg"))
+        }
+        try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(meal.id.uuidString).jpg"))
+    }
+
     /// Generates a calm photographic-tone placeholder plate image for Simulator testing when hardware camera is unavailable.
     public static func makeSimulatorSamplePlateJPEG() -> Data {
         let size = CGSize(width: 768, height: 768)
         let renderer = UIGraphicsImageRenderer(size: size)
         let image = renderer.image { ctx in
             let cg = ctx.cgContext
-            // Warm ceramic table
             UIColor(red: 0.90, green: 0.89, blue: 0.87, alpha: 1).setFill()
             cg.fill(CGRect(origin: .zero, size: size))
-            // Ceramic bowl shadow
             UIColor(red: 0.78, green: 0.76, blue: 0.73, alpha: 1).setFill()
             cg.fillEllipse(in: CGRect(x: 96, y: 112, width: 576, height: 576))
-            // Stone bowl
             UIColor(red: 0.97, green: 0.96, blue: 0.94, alpha: 1).setFill()
             cg.fillEllipse(in: CGRect(x: 96, y: 96, width: 576, height: 576))
-            // Rice bed
             UIColor(red: 0.95, green: 0.93, blue: 0.88, alpha: 1).setFill()
             cg.fillEllipse(in: CGRect(x: 160, y: 160, width: 448, height: 448))
-            // Grilled salmon fillet (persimmon-salmon tone)
             UIColor(red: 0.87, green: 0.44, blue: 0.25, alpha: 1).setFill()
             let salmon = UIBezierPath(roundedRect: CGRect(x: 210, y: 230, width: 220, height: 150), cornerRadius: 42)
             salmon.fill()
-            // Avocado slices (matcha green)
             UIColor(red: 0.43, green: 0.61, blue: 0.34, alpha: 1).setFill()
             for i in 0..<4 {
                 let slice = UIBezierPath(roundedRect: CGRect(x: 425 + CGFloat(i) * 18, y: 280 + CGFloat(i) * 32, width: 115, height: 42), cornerRadius: 21)
                 slice.fill()
             }
-            // Edamame + greens
             UIColor(red: 0.28, green: 0.49, blue: 0.26, alpha: 1).setFill()
             let greens = UIBezierPath(roundedRect: CGRect(x: 220, y: 420, width: 200, height: 120), cornerRadius: 48)
             greens.fill()

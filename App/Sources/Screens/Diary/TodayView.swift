@@ -16,6 +16,7 @@ public struct TodayView: View {
     @Environment(\.nnLayoutClass) private var layoutClass
     @State private var showDatePicker = false
     @State private var mealPhotoData: [UUID: Data] = [:]
+    @State private var mealPhotoSignatures: [UUID: String] = [:]
 
     public init(
         store: NomNomAppStore,
@@ -33,15 +34,25 @@ public struct TodayView: View {
         self.onOpenImport = onOpenImport
     }
 
+    nonisolated public static func chronologicalMeals(_ meals: [Meal]) -> [Meal] {
+        meals.sorted {
+            if $0.eatenAt != $1.eatenAt { return $0.eatenAt < $1.eatenAt }
+            return $0.createdAt < $1.createdAt
+        }
+    }
+
     private var sortedMeals: [Meal] {
-        store.todayMeals.sorted { $0.eatenAt > $1.eatenAt }
+        Self.chronologicalMeals(store.todayMeals)
+    }
+
+    private var isViewingToday: Bool {
+        Calendar.current.isDateInToday(store.selectedDate)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
                 largeTitle: headerTitle,
-                subtitle: layoutClass.isCompactCover ? nil : headerSubtitle,
                 leading: {
                     NNSyncPill(status: mapSyncStatus(from: store)) {
                         Task {
@@ -70,6 +81,8 @@ public struct TodayView: View {
             )
             .padding(.top, NNSpacing.s2)
 
+            dateNavigationRow
+
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
                     NNDailySummary(
@@ -94,7 +107,7 @@ public struct TodayView: View {
                     mealsSection
                 }
                 .padding(.horizontal, NNSpacing.screenMargin)
-                .padding(.top, NNSpacing.s4)
+                .padding(.top, NNSpacing.s3)
                 .padding(.bottom, layoutClass.isCompactCover ? 116 : 140)
             }
             .refreshable {
@@ -111,6 +124,7 @@ public struct TodayView: View {
 
                 NNCaptureDock(
                     compact: layoutClass.isCompactCover,
+                    primary: .manual,
                     onBarcode: { onOpenCapture(.barcode) },
                     onSnap: { onOpenCapture(.photo) },
                     onManual: { onOpenCapture(.manual) }
@@ -119,7 +133,7 @@ public struct TodayView: View {
             .padding(.horizontal, NNSpacing.screenMargin)
             .padding(.bottom, layoutClass.isCompactCover ? NNSpacing.s5 : NNSpacing.dockBottomOffset)
         }
-        .task(id: sortedMeals.map(\.id)) {
+        .task(id: sortedMeals.map { "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSince1970)-\($0.photoIds.count)" }) {
             await loadMealPhotos(for: sortedMeals)
         }
         .sheet(isPresented: $showDatePicker) {
@@ -127,17 +141,71 @@ public struct TodayView: View {
                 selectedDate: store.selectedDate,
                 onSelectDate: { date in
                     showDatePicker = false
-                    Task {
-                        try? await store.selectDate(date)
-                    }
+                    selectDate(date)
                 },
                 onClose: {
                     showDatePicker = false
                 }
             )
-            .presentationDetents([.medium, .large])
+            .presentationDetents([.large])
             .presentationDragIndicator(.hidden)
         }
+    }
+
+    private var dateNavigationRow: some View {
+        HStack(spacing: NNSpacing.s2) {
+            Button {
+                showDatePicker = true
+            } label: {
+                HStack(spacing: 6) {
+                    Text(layoutClass.isCompactCover || !isViewingToday ? compactDateSubtitle : headerSubtitle)
+                        .nnTextStyle(.subhead)
+                        .foregroundStyle(NNColor.textSecondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    NNIconView(.caretDown, size: 11, weight: .bold, color: NNColor.textTertiary)
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Choose date, \(headerSubtitle)")
+
+            Spacer(minLength: NNSpacing.s2)
+
+            if !isViewingToday {
+                NNButton("Today", variant: .secondary, size: .sm) {
+                    selectDate(Date())
+                }
+            }
+
+            HStack(spacing: 6) {
+                NNIconButton(
+                    icon: .back,
+                    label: "Previous day",
+                    variant: .filled,
+                    size: 32,
+                    iconSize: 13,
+                    weight: .bold
+                ) {
+                    stepDay(by: -1)
+                }
+
+                NNIconButton(
+                    icon: .chevronRight,
+                    label: "Next day",
+                    variant: .filled,
+                    size: 32,
+                    iconSize: 13,
+                    weight: .bold
+                ) {
+                    stepDay(by: 1)
+                }
+            }
+        }
+        .padding(.horizontal, NNSpacing.screenMargin)
+        .padding(.top, 2)
+        .padding(.bottom, NNSpacing.s1)
     }
 
     // MARK: - Meals Section
@@ -162,7 +230,7 @@ public struct TodayView: View {
                             .nnTextStyle(.title2)
                             .foregroundStyle(NNColor.textPrimary)
 
-                        Text("Tap the shutter below to photograph a meal, scan a barcode, or search.")
+                        Text("Tap + below to search or describe a meal, or attach a photo or barcode.")
                             .nnTextStyle(.subhead)
                             .foregroundStyle(NNColor.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -249,6 +317,24 @@ public struct TodayView: View {
         )
     }
 
+    private var compactDateSubtitle: String {
+        store.selectedDate.formatted(
+            .dateTime.weekday(.abbreviated).month(.abbreviated).day()
+        )
+    }
+
+    private func selectDate(_ date: Date) {
+        Task {
+            try? await store.selectDate(date)
+        }
+    }
+
+    private func stepDay(by delta: Int) {
+        if let target = Calendar.current.date(byAdding: .day, value: delta, to: store.selectedDate) {
+            selectDate(target)
+        }
+    }
+
     private var dailyMicros: [NNMicroValue] {
         guard !sortedMeals.isEmpty else { return [] }
         let totals = store.todayTotals
@@ -279,17 +365,19 @@ public struct TodayView: View {
     @MainActor
     private func loadMealPhotos(for meals: [Meal]) async {
         let activeIDs = Set(meals.map(\.id))
-        var updated = mealPhotoData.filter { activeIDs.contains($0.key) }
+        var updatedData = mealPhotoData.filter { activeIDs.contains($0.key) }
+        var updatedSignatures = mealPhotoSignatures.filter { activeIDs.contains($0.key) }
 
-        for meal in meals where updated[meal.id] == nil {
-            if let image = AppPhotoStorage.loadUIImage(forMealId: meal.id),
-               let data = image.jpegData(compressionQuality: 0.85)
-            {
-                updated[meal.id] = data
+        for meal in meals {
+            let signature = "\(meal.id.uuidString)-\(meal.updatedAt.timeIntervalSince1970)-\(meal.photoIds.count)-\(meal.photoIds.first?.uuidString ?? "")"
+            if updatedSignatures[meal.id] != signature {
+                updatedData[meal.id] = AppPhotoStorage.loadPrimaryPhotoData(for: meal)
+                updatedSignatures[meal.id] = signature
             }
         }
 
-        mealPhotoData = updated
+        mealPhotoData = updatedData
+        mealPhotoSignatures = updatedSignatures
     }
 }
 
@@ -311,61 +399,73 @@ private struct DiaryDatePickerSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: NNSpacing.s4) {
-            NNSheetHeader(title: "Choose a date") {
-                NNIconButton(
-                    icon: .close,
-                    label: "Close",
-                    variant: .filled,
-                    size: 36,
-                    iconSize: 16,
-                    weight: .bold,
-                    action: onClose
-                )
-            }
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                NNSheetHeader(title: "Choose a date") {
+                    NNIconButton(
+                        icon: .close,
+                        label: "Close",
+                        variant: .filled,
+                        size: 36,
+                        iconSize: 16,
+                        weight: .bold,
+                        action: onClose
+                    )
+                }
 
-            HStack(spacing: NNSpacing.s2) {
-                NNButton("Previous day", variant: .secondary, size: .sm, fullWidth: true) {
-                    if let prev = Calendar.current.date(byAdding: .day, value: -1, to: draftDate) {
-                        draftDate = prev
-                        onSelectDate(prev)
+                HStack(spacing: NNSpacing.s2) {
+                    NNIconButton(
+                        icon: .back,
+                        label: "Previous day",
+                        variant: .filled,
+                        size: 36,
+                        iconSize: 15,
+                        weight: .bold
+                    ) {
+                        if let prev = Calendar.current.date(byAdding: .day, value: -1, to: draftDate) {
+                            onSelectDate(prev)
+                        }
+                    }
+
+                    NNButton("Today", variant: .secondary, size: .sm, fullWidth: true) {
+                        onSelectDate(Date())
+                    }
+
+                    NNIconButton(
+                        icon: .chevronRight,
+                        label: "Next day",
+                        variant: .filled,
+                        size: 36,
+                        iconSize: 15,
+                        weight: .bold
+                    ) {
+                        if let next = Calendar.current.date(byAdding: .day, value: 1, to: draftDate) {
+                            onSelectDate(next)
+                        }
                     }
                 }
 
-                NNButton("Today", variant: .secondary, size: .sm) {
-                    let today = Date()
-                    draftDate = today
-                    onSelectDate(today)
-                }
-
-                NNButton("Next day", variant: .secondary, size: .sm, fullWidth: true) {
-                    if let next = Calendar.current.date(byAdding: .day, value: 1, to: draftDate) {
-                        draftDate = next
-                        onSelectDate(next)
+                NNCard(padding: .md) {
+                    DatePicker(
+                        "Diary date",
+                        selection: $draftDate,
+                        displayedComponents: [.date]
+                    )
+                    .datePickerStyle(.graphical)
+                    .tint(NNColor.ink)
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity)
+                    .onChange(of: draftDate) { oldDate, newDate in
+                        if !Calendar.current.isDate(oldDate, inSameDayAs: newDate) {
+                            onSelectDate(newDate)
+                        }
                     }
                 }
             }
-
-            NNCard(padding: .md) {
-                DatePicker(
-                    "Diary date",
-                    selection: $draftDate,
-                    displayedComponents: [.date]
-                )
-                .datePickerStyle(.graphical)
-                .tint(NNColor.ink)
-                .labelsHidden()
-            }
-
-            NNButton("View day", variant: .primary, size: .md, fullWidth: true) {
-                onSelectDate(draftDate)
-            }
-
-            Spacer(minLength: 0)
+            .padding(.top, NNSpacing.s3)
+            .padding(.horizontal, NNSpacing.screenMargin)
+            .padding(.bottom, NNSpacing.s6)
         }
-        .padding(.top, NNSpacing.s3)
-        .padding(.horizontal, NNSpacing.screenMargin)
-        .padding(.bottom, NNSpacing.s5)
         .background(NNColor.bgApp.ignoresSafeArea())
     }
 }

@@ -410,6 +410,7 @@ public final class NomNomAppStore {
     public func updateMeal(_ meal: Meal) async throws {
         lastErrorMessage = nil
         var updated = meal
+        updated.localDate = Self.localDateString(for: updated.eatenAt, timeZone: timeZone)
         updated.updatedAt = Date()
 
         if healthKitEnabled, healthKitService.isHealthDataAvailable {
@@ -435,17 +436,27 @@ public final class NomNomAppStore {
 
     // MARK: - AI Capture, Barcode & Food Search
 
-    /// Resizes and EXIF-strips the captured photo to <= 768px JPEG before submitting to Vision AI.
-    public func analyzePhoto(
-        jpegData: Data,
+    /// Resizes and EXIF-strips one or more captured photos to <= 768px JPEG before submitting to Vision AI.
+    public func analyzePhotos(
+        jpegs: [Data],
         hint: String? = nil,
         mealTypeHint: MealType? = nil
     ) async throws -> AnalyzeMealResponse {
         lastErrorMessage = nil
-        let processed = try PhotoProcessor.prepareVisionAICopy(from: jpegData)
+        guard let first = jpegs.first else {
+            return try await estimateTextMeal(hint ?? "", mealTypeHint: mealTypeHint)
+        }
+
+        let processedPrimary = try PhotoProcessor.prepareVisionAICopy(from: first)
+        let extraBase64: [String] = try jpegs.dropFirst().prefix(5).map { data in
+            let processed = try PhotoProcessor.prepareVisionAICopy(from: data)
+            return processed.data.base64EncodedString()
+        }
+
         let request = AnalyzeMealPhotoRequest(
-            imageBase64: processed.data.base64EncodedString(),
-            mimeType: processed.mimeType,
+            imageBase64: processedPrimary.data.base64EncodedString(),
+            additionalImagesBase64: extraBase64.isEmpty ? nil : extraBase64,
+            mimeType: processedPrimary.mimeType,
             contextHint: hint,
             mealTypeHint: mealTypeHint,
             locale: Locale.current.identifier
@@ -467,6 +478,15 @@ public final class NomNomAppStore {
             lastErrorMessage = apiError.localizedDescription
             throw apiError
         }
+    }
+
+    /// Resizes and EXIF-strips the captured photo to <= 768px JPEG before submitting to Vision AI.
+    public func analyzePhoto(
+        jpegData: Data,
+        hint: String? = nil,
+        mealTypeHint: MealType? = nil
+    ) async throws -> AnalyzeMealResponse {
+        try await analyzePhotos(jpegs: [jpegData], hint: hint, mealTypeHint: mealTypeHint)
     }
 
     public func estimateTextMeal(
@@ -789,7 +809,7 @@ public final class NomNomAppStore {
         }
     }
 
-    public static func localDateString(for date: Date, timeZone: TimeZone = .current) -> String {
+    public nonisolated static func localDateString(for date: Date, timeZone: TimeZone = .current) -> String {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let comps = calendar.dateComponents([.year, .month, .day], from: date)

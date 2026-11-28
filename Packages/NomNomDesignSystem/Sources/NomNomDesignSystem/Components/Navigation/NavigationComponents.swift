@@ -274,23 +274,34 @@ public extension NNListRow where Trailing == EmptyView {
 
 // MARK: - NNCaptureDock
 
+/// Primary center action emphasis for `NNCaptureDock`.
+public enum NNCaptureDockPrimary: Sendable, Hashable {
+    /// Camera-first shutter flanked by Barcode and Manual.
+    case camera
+    /// Manual/compose-first primary button (`+`) flanked by Photo and Barcode.
+    case manual
+}
+
 /// Floating translucent pill capture dock matching `design-system/components/navigation/CaptureDock.jsx`.
 ///
-/// The MVP has no tab bar: the bottom of Today belongs to the 72pt persimmon shutter flanked by Barcode and Manual.
-/// Pass `compact: true` on iPhone Duo Folded (5.4") for the 60pt shutter and 52pt side targets.
+/// The MVP has no tab bar: the bottom of Today belongs to the floating persimmon primary action flanked by two quick-entry actions.
+/// Pass `compact: true` on iPhone Duo Folded (5.4") for the 60pt primary circle and 52pt side targets.
 public struct NNCaptureDock: View {
     public let compact: Bool
+    public let primary: NNCaptureDockPrimary
     public let onBarcode: () -> Void
     public let onSnap: () -> Void
     public let onManual: () -> Void
 
     public init(
         compact: Bool = false,
+        primary: NNCaptureDockPrimary = .camera,
         onBarcode: @escaping () -> Void,
         onSnap: @escaping () -> Void,
         onManual: @escaping () -> Void
     ) {
         self.compact = compact
+        self.primary = primary
         self.onBarcode = onBarcode
         self.onSnap = onSnap
         self.onManual = onManual
@@ -299,21 +310,38 @@ public struct NNCaptureDock: View {
     public var body: some View {
         let sideHeight: CGFloat = compact ? 52 : 64
         let shutterSize: CGFloat = compact ? NNSpacing.shutterCompact : NNSpacing.shutter
-        let cameraIconSize: CGFloat = compact ? 24 : 28
+        let centerIconSize: CGFloat = compact ? 24 : 28
 
         HStack(spacing: 4) {
-            sideButton(icon: .barcode, label: "Barcode", height: sideHeight, action: onBarcode)
+            switch primary {
+            case .camera:
+                sideButton(icon: .barcode, label: "Barcode", height: sideHeight, action: onBarcode)
 
-            Button(action: onSnap) {
-                NNIconView(.camera, size: cameraIconSize, weight: .fill, color: NNColor.onAccent)
-                    .frame(width: shutterSize, height: shutterSize)
-                    .background(NNColor.accent, in: Circle())
+                Button(action: onSnap) {
+                    NNIconView(.camera, size: centerIconSize, weight: .fill, color: NNColor.onAccent)
+                        .frame(width: shutterSize, height: shutterSize)
+                        .background(NNColor.accent, in: Circle())
+                }
+                .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
+                .padding(.horizontal, 8)
+                .accessibilityLabel("Snap plate")
+
+                sideButton(icon: .manual, label: "Manual", height: sideHeight, action: onManual)
+
+            case .manual:
+                sideButton(icon: .camera, label: "Photo", height: sideHeight, action: onSnap)
+
+                Button(action: onManual) {
+                    NNIconView(.plus, size: centerIconSize, weight: .bold, color: NNColor.onAccent)
+                        .frame(width: shutterSize, height: shutterSize)
+                        .background(NNColor.accent, in: Circle())
+                }
+                .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
+                .padding(.horizontal, 8)
+                .accessibilityLabel("Log meal")
+
+                sideButton(icon: .barcode, label: "Barcode", height: sideHeight, action: onBarcode)
             }
-            .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
-            .padding(.horizontal, 8)
-            .accessibilityLabel("Snap plate")
-
-            sideButton(icon: .manual, label: "Manual", height: sideHeight, action: onManual)
         }
         .padding(compact ? 6 : 8)
         .background {

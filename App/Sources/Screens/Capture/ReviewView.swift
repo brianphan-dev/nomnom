@@ -3,10 +3,13 @@ import NomNomShared
 import NomNomCore
 import NomNomDesignSystem
 
-/// AI meal estimate review screen supporting per-item portion multipliers, collapsible sauces/oils,
-/// calm Atwater validation notes, and adaptive dual-pane layout on iPhone Duo unfolded and iPad.
+/// Meal estimate review & verification screen supporting editable time eaten, notes, multi-photo gallery,
+/// per-item portion multipliers, inline manual item editing, collapsible sauces/oils, calm Atwater validation,
+/// and adaptive dual-pane layout on iPhone Duo unfolded and iPad.
 public struct ReviewView: View {
     private let store: NomNomAppStore
+    private let originalPhotoIds: [UUID]
+    private let enteredAt: Date
     private let onBack: () -> Void
     private let onSaved: (Meal) -> Void
 
@@ -16,6 +19,8 @@ public struct ReviewView: View {
     @State private var isSaving: Bool = false
     @State private var saveErrorMessage: String?
     @State private var showAddItemSheet: Bool = false
+    @State private var showCustomItemEditor: Bool = false
+    @State private var editingItem: ReviewItemDraft?
 
     @Environment(\.nnLayoutClass) private var layoutClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -27,10 +32,21 @@ public struct ReviewView: View {
         onSaved: @escaping (Meal) -> Void
     ) {
         self.store = store
+        self.originalPhotoIds = draft.isEditingExistingMeal ? draft.photos.map(\.id) : []
+        self.enteredAt = draft.originalCreatedAt ?? Date()
         self._draft = State(initialValue: draft)
         self._expandedItemID = State(initialValue: draft.items.first(where: \.needsCheck)?.id)
         self.onBack = onBack
         self.onSaved = onSaved
+    }
+
+    private var notesBinding: Binding<String> {
+        Binding(
+            get: { draft.notes ?? "" },
+            set: { newValue in
+                draft.notes = newValue
+            }
+        )
     }
 
     private var combinedWarnings: [String] {
@@ -56,7 +72,24 @@ public struct ReviewView: View {
     }
 
     private var canSave: Bool {
-        !draft.items.isEmpty || draft.includedSauceCount > 0
+        !draft.items.isEmpty
+            || draft.includedSauceCount > 0
+            || !draft.photos.isEmpty
+            || !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private var saveButtonTitle: String {
+        let totalKcal = draft.totalNutrition.caloriesKcal
+        if draft.isEditingExistingMeal {
+            if draft.items.isEmpty && !draft.photos.isEmpty {
+                return "Save changes"
+            }
+            return "Save changes \u{00B7} \(NNFormatting.kcalWithUnit(totalKcal))"
+        }
+        if draft.items.isEmpty && draft.includedSauceCount == 0 && !draft.photos.isEmpty {
+            return "Save photo (pending AI)"
+        }
+        return NNFormatting.saveButtonTitle(kcal: totalKcal)
     }
 
     public var body: some View {
@@ -79,6 +112,42 @@ public struct ReviewView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.hidden)
         }
+        .sheet(isPresented: $showCustomItemEditor) {
+            ItemEditorSheet(
+                item: nil,
+                onSave: { created in
+                    draft.items.append(created)
+                    expandedItemID = created.id
+                    showCustomItemEditor = false
+                },
+                onClose: {
+                    showCustomItemEditor = false
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.hidden)
+        }
+        .sheet(item: $editingItem) { item in
+            ItemEditorSheet(
+                item: item,
+                onSave: { updated in
+                    if let idx = draft.items.firstIndex(where: { $0.id == updated.id }) {
+                        draft.items[idx] = updated
+                    }
+                    editingItem = nil
+                },
+                onDelete: {
+                    let targetId = item.id
+                    editingItem = nil
+                    removeItem(id: targetId)
+                },
+                onClose: {
+                    editingItem = nil
+                }
+            )
+            .presentationDetents([.large])
+            .presentationDragIndicator(.hidden)
+        }
     }
 
     // MARK: - Single-Column Layout (iPhone & Duo Folded)
@@ -90,14 +159,8 @@ public struct ReviewView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
-                    if let photoData = draft.photoJPEGData {
-                        NNMealPhoto(
-                            imageData: photoData,
-                            size: nil,
-                            cornerRadius: NNRadius.card
-                        )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 164)
+                    if !draft.photos.isEmpty {
+                        photoGallerySection(heroHeight: 164)
                     }
 
                     reviewHeaderSection
@@ -120,6 +183,8 @@ public struct ReviewView: View {
                     if !draft.sauces.isEmpty {
                         reviewSaucesSection
                     }
+
+                    notesSection
                 }
                 .padding(.horizontal, NNSpacing.screenMargin)
                 .padding(.top, NNSpacing.s4)
@@ -141,21 +206,13 @@ public struct ReviewView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: NNSpacing.s4) {
-                        if let photoData = draft.photoJPEGData {
-                            NNMealPhoto(
-                                imageData: photoData,
-                                size: nil,
-                                cornerRadius: NNRadius.card
-                            )
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 168)
+                        if !draft.photos.isEmpty {
+                            photoGallerySection(heroHeight: 168)
                         }
 
                         reviewHeaderSection
 
-                        if !combinedWarnings.isEmpty {
-                            warningsBanner
-                        }
+                        notesSection
 
                         if let saveErrorMessage {
                             NNBanner(
@@ -164,10 +221,6 @@ public struct ReviewView: View {
                                 title: "Couldn't save meal",
                                 message: saveErrorMessage
                             )
-                        }
-
-                        if !draft.sauces.isEmpty {
-                            reviewSaucesSection
                         }
                     }
                     .padding(.horizontal, NNSpacing.screenMargin)
@@ -181,7 +234,15 @@ public struct ReviewView: View {
         } right: {
             ScrollView {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                    if !combinedWarnings.isEmpty {
+                        warningsBanner
+                    }
+
                     reviewItemsSection
+
+                    if !draft.sauces.isEmpty {
+                        reviewSaucesSection
+                    }
                 }
                 .padding(.horizontal, NNSpacing.screenMargin)
                 .padding(.top, NNSpacing.s5)
@@ -194,7 +255,7 @@ public struct ReviewView: View {
 
     private var reviewNavBar: some View {
         NNNavBar(
-            title: "Review",
+            title: draft.isEditingExistingMeal ? "Edit meal" : "Review",
             leading: {
                 NNIconButton(
                     icon: .back,
@@ -207,58 +268,151 @@ public struct ReviewView: View {
                 )
             },
             trailing: {
-                if draft.captureMethod == .photoAI {
+                if !draft.isEditingExistingMeal && draft.captureMethod == .photoAI {
                     NNButton("Retake", variant: .ghost, size: .sm, action: onBack)
                 }
             }
         )
     }
 
+    @ViewBuilder
+    private func photoGallerySection(heroHeight: CGFloat) -> some View {
+        if draft.photos.count == 1, let photo = draft.photos.first {
+            ZStack(alignment: .topTrailing) {
+                NNMealPhoto(
+                    imageData: photo.jpegData,
+                    size: nil,
+                    cornerRadius: NNRadius.card
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: heroHeight)
+
+                Button {
+                    removePhoto(id: photo.id)
+                } label: {
+                    NNIconView(.close, size: 12, weight: .bold, color: NNColor.onPhoto)
+                        .frame(width: 28, height: 28)
+                        .background(Color.black.opacity(0.6), in: Circle())
+                        .padding(10)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove photo")
+            }
+        } else {
+            VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                HStack {
+                    Text("Photos")
+                        .nnOverlineStyle()
+                    Spacer()
+                    NNBadge("\(draft.photos.count) attached", tone: .neutral, icon: .image)
+                }
+                .padding(.horizontal, 4)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: NNSpacing.s2) {
+                        ForEach(draft.photos) { photo in
+                            ZStack(alignment: .topTrailing) {
+                                NNMealPhoto(
+                                    imageData: photo.jpegData,
+                                    size: nil,
+                                    cornerRadius: NNRadius.r20
+                                )
+                                .frame(width: 156, height: 132)
+
+                                Button {
+                                    removePhoto(id: photo.id)
+                                } label: {
+                                    NNIconView(.close, size: 11, weight: .bold, color: NNColor.onPhoto)
+                                        .frame(width: 24, height: 24)
+                                        .background(Color.black.opacity(0.65), in: Circle())
+                                        .padding(6)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Remove photo")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private var reviewHeaderSection: some View {
         let totals = draft.totalNutrition
 
-        return VStack(alignment: .leading, spacing: NNSpacing.s3) {
-            HStack(spacing: NNSpacing.s2) {
-                TextField(
-                    "",
-                    text: $draft.title,
-                    prompt: Text("Meal title").foregroundStyle(NNColor.textTertiary)
-                )
-                .font(NNFont.title1)
-                .tracking(-0.01 * NNTextStyle.title1.size)
-                .foregroundStyle(NNColor.textPrimary)
-                .textFieldStyle(.plain)
-                .accessibilityLabel("Meal title")
+        return NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                HStack(spacing: NNSpacing.s2) {
+                    TextField(
+                        "",
+                        text: $draft.title,
+                        prompt: Text("Meal title").foregroundStyle(NNColor.textTertiary)
+                    )
+                    .font(NNFont.title2)
+                    .tracking(NNTextStyle.title2.tracking)
+                    .foregroundStyle(NNColor.textPrimary)
+                    .textFieldStyle(.plain)
+                    .accessibilityLabel("Meal title")
 
-                NNIconView(.manual, size: 17, weight: .regular, color: NNColor.textTertiary)
-            }
-
-            NNSegmentedControl(
-                options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
-                selection: $draft.mealType,
-                size: .md
-            )
-
-            HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(NNFormatting.kcal(totals.caloriesKcal))
-                        .nnTextStyle(.numLg)
-                        .foregroundStyle(NNColor.textPrimary)
-                    Text("kcal")
-                        .nnTextStyle(.subhead)
-                        .foregroundStyle(NNColor.textSecondary)
+                    NNIconView(.manual, size: 16, weight: .regular, color: NNColor.textTertiary)
                 }
 
-                Spacer(minLength: 8)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Meal \u{00B7} Required")
+                        .nnOverlineStyle()
 
-                NNMacroLine(
-                    protein: totals.proteinG,
-                    carbs: totals.carbsG,
-                    fat: totals.fatG,
-                    size: .md
-                )
+                    NNSegmentedControl(
+                        options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
+                        selection: $draft.mealType,
+                        size: .sm
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Time eaten \u{00B7} Required")
+                        .nnOverlineStyle()
+
+                    DatePicker(
+                        "",
+                        selection: $draft.eatenAt,
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                    .datePickerStyle(.compact)
+                    .tint(NNColor.ink)
+                    .labelsHidden()
+                    .accessibilityLabel("Time eaten")
+
+                    if draft.isEditingExistingMeal || abs(draft.eatenAt.timeIntervalSince(enteredAt)) > 120 {
+                        Text("Entered at \(enteredAt.formatted(date: .abbreviated, time: .shortened))")
+                            .nnTextStyle(.caption)
+                            .foregroundStyle(NNColor.textTertiary)
+                    }
+                }
+
+                Rectangle()
+                    .fill(NNColor.borderHairline)
+                    .frame(height: 1)
+
+                HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(NNFormatting.kcal(totals.caloriesKcal))
+                            .nnTextStyle(.numLg)
+                            .foregroundStyle(NNColor.textPrimary)
+                        Text("kcal")
+                            .nnTextStyle(.subhead)
+                            .foregroundStyle(NNColor.textSecondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    NNMacroLine(
+                        protein: totals.proteinG,
+                        carbs: totals.carbsG,
+                        fat: totals.fatG,
+                        size: .md
+                    )
+                }
             }
-            .padding(.horizontal, 4)
         }
     }
 
@@ -277,14 +431,14 @@ public struct ReviewView: View {
                 Text("On the plate")
                     .nnOverlineStyle()
                 Spacer()
-                Text("Tap to adjust")
+                Text("Tap to adjust or edit")
                     .nnOverlineStyle()
             }
             .padding(.horizontal, 4)
 
             if draft.items.isEmpty {
                 NNCard(tone: .outline, padding: .md) {
-                    Text("No items remaining on this plate. Add an item below or return to capture.")
+                    Text("No items on this plate yet. Add a catalog food or a custom item below.")
                         .nnTextStyle(.subhead)
                         .foregroundStyle(NNColor.textSecondary)
                 }
@@ -292,32 +446,57 @@ public struct ReviewView: View {
                 NNCard(padding: .none) {
                     VStack(spacing: 0) {
                         ForEach(Array(draft.items.enumerated()), id: \.element.id) { index, item in
-                            NNFoodItemRow(
-                                name: item.displayName,
-                                serving: item.portionSubtitle,
-                                kcal: item.baseNutrition.caloriesKcal,
-                                confidence: item.confidence,
-                                multiplier: item.portionMultiplier,
-                                onMultiplier: { newMultiplier in
-                                    updateMultiplier(for: item.id, multiplier: newMultiplier)
-                                },
-                                expanded: expandedItemID == item.id,
-                                onToggle: {
-                                    expandedItemID = (expandedItemID == item.id) ? nil : item.id
-                                },
-                                onRemove: {
-                                    removeItem(id: item.id)
-                                },
-                                showSeparator: index > 0
-                            )
+                            VStack(spacing: 0) {
+                                NNFoodItemRow(
+                                    name: item.displayName,
+                                    serving: item.portionSubtitle,
+                                    kcal: item.baseNutrition.caloriesKcal,
+                                    confidence: item.confidence,
+                                    multiplier: item.portionMultiplier,
+                                    onMultiplier: { newMultiplier in
+                                        updateMultiplier(for: item.id, multiplier: newMultiplier)
+                                    },
+                                    expanded: expandedItemID == item.id,
+                                    onToggle: {
+                                        expandedItemID = (expandedItemID == item.id) ? nil : item.id
+                                    },
+                                    showSeparator: index > 0
+                                )
+
+                                if expandedItemID == item.id {
+                                    HStack(spacing: NNSpacing.s2) {
+                                        NNButton("Edit", variant: .ghost, size: .sm, icon: .manual) {
+                                            editingItem = item
+                                        }
+                                        NNButton("Remove", variant: .ghost, size: .sm, icon: .trash) {
+                                            removeItem(id: item.id)
+                                        }
+                                        Spacer(minLength: 4)
+                                        NNMacroLine(
+                                            protein: item.scaledNutrition.proteinG,
+                                            carbs: item.scaledNutrition.carbsG,
+                                            fat: item.scaledNutrition.fatG,
+                                            size: .sm
+                                        )
+                                    }
+                                    .padding(.horizontal, NNSpacing.s4)
+                                    .padding(.leading, -8)
+                                    .padding(.top, -10)
+                                    .padding(.bottom, 12)
+                                    .transition(.opacity)
+                                }
+                            }
                         }
                     }
                 }
             }
 
             HStack(spacing: NNSpacing.s2) {
-                NNButton("Add missing item", variant: .secondary, size: .sm, icon: .plus) {
+                NNButton("Add from catalog", variant: .secondary, size: .sm, icon: .search) {
                     showAddItemSheet = true
+                }
+                NNButton("Custom item", variant: .secondary, size: .sm, icon: .plus) {
+                    showCustomItemEditor = true
                 }
             }
             .padding(.top, 4)
@@ -389,10 +568,33 @@ public struct ReviewView: View {
         }
     }
 
+    private var notesSection: some View {
+        NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                Text("Notes")
+                    .nnOverlineStyle()
+
+                TextField(
+                    "",
+                    text: notesBinding,
+                    prompt: Text("Optional notes (cooking oil, restaurant, context)").foregroundStyle(NNColor.textTertiary),
+                    axis: .vertical
+                )
+                .nnTextStyle(.body)
+                .foregroundStyle(NNColor.textPrimary)
+                .lineLimit(2...5)
+                .textFieldStyle(.plain)
+                .padding(12)
+                .background(NNColor.fill1, in: RoundedRectangle(cornerRadius: NNRadius.r16, style: .continuous))
+                .accessibilityLabel("Meal notes")
+            }
+        }
+    }
+
     private var saveFooterBar: some View {
         VStack(spacing: 0) {
             NNButton(
-                NNFormatting.saveButtonTitle(kcal: draft.totalNutrition.caloriesKcal),
+                saveButtonTitle,
                 variant: .accent,
                 size: .lg,
                 fullWidth: true,
@@ -427,6 +629,12 @@ public struct ReviewView: View {
         }
     }
 
+    private func removePhoto(id: UUID) {
+        withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
+            draft.photos.removeAll { $0.id == id }
+        }
+    }
+
     private func bindingForSauce(id: UUID) -> Binding<Bool> {
         Binding(
             get: {
@@ -445,13 +653,19 @@ public struct ReviewView: View {
         saveErrorMessage = nil
         defer { isSaving = false }
 
-        let meal = draft.toMeal(localDate: store.selectedLocalDate, eatenAt: Date())
-        if let photoData = draft.photoJPEGData {
-            AppPhotoStorage.savePhoto(photoData, forMealId: meal.id)
-        }
+        let meal = draft.toMeal()
+        AppPhotoStorage.savePhotos(
+            draft.photos,
+            forMealId: meal.id,
+            previousPhotoIds: originalPhotoIds
+        )
 
         do {
-            try await store.logMeal(meal)
+            if draft.isEditingExistingMeal {
+                try await store.updateMeal(meal)
+            } else {
+                try await store.logMeal(meal)
+            }
             Task {
                 if store.isSignedIn && !store.isOffline {
                     _ = try? await store.syncNow()
@@ -476,7 +690,7 @@ private struct ReviewAddItemSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            NNSheetHeader(title: "Add missing item", showGrabber: true) {
+            NNSheetHeader(title: "Add from catalog", showGrabber: true) {
                 NNIconButton(icon: .close, label: "Close", variant: .filled, size: 36, action: onClose)
             }
             .padding(.top, NNSpacing.s3)
@@ -514,7 +728,9 @@ private struct ReviewAddItemSheet: View {
                                         showSeparator: index > 0,
                                         action: {
                                             let item = ReviewItemDraft(
+                                                foodItemId: food.id,
                                                 displayName: food.name,
+                                                brand: food.brand,
                                                 servingLabel: serving.label,
                                                 gramWeight: serving.gramWeight,
                                                 portionMultiplier: 1.0,

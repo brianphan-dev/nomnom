@@ -11,9 +11,10 @@ public struct MealDetailView: View {
     public let embedded: Bool
     public let showCloseButton: Bool
     public let onClose: () -> Void
+    public let onEdit: (Meal) -> Void
     public let onDeleted: () -> Void
 
-    @State private var photoData: Data?
+    @State private var photos: [MealPhotoAttachment] = []
     @State private var showDeleteConfirmation = false
     @State private var isDeleting = false
     @State private var deleteErrorMessage: String?
@@ -24,6 +25,7 @@ public struct MealDetailView: View {
         embedded: Bool = false,
         showCloseButton: Bool = true,
         onClose: @escaping () -> Void,
+        onEdit: @escaping (Meal) -> Void = { _ in },
         onDeleted: @escaping () -> Void
     ) {
         self.store = store
@@ -31,6 +33,7 @@ public struct MealDetailView: View {
         self.embedded = embedded
         self.showCloseButton = showCloseButton
         self.onClose = onClose
+        self.onEdit = onEdit
         self.onDeleted = onDeleted
     }
 
@@ -42,19 +45,22 @@ public struct MealDetailView: View {
         meal.totalNutrition
     }
 
-    private var shouldShowPhoto: Bool {
-        photoData != nil || meal.captureMethod == .photoAI || isPending
+    private var formattedEatenTime: String {
+        if Calendar.current.isDateInToday(meal.eatenAt) {
+            return meal.eatenAt.formatted(date: .omitted, time: .shortened)
+        }
+        return meal.eatenAt.formatted(date: .abbreviated, time: .shortened)
     }
 
-    private var formattedTime: String {
-        meal.eatenAt.formatted(date: .omitted, time: .shortened)
+    private var hasDistinctLoggedTime: Bool {
+        abs(meal.eatenAt.timeIntervalSince(meal.createdAt)) > 120
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
                 largeTitle: meal.title,
-                subtitle: NNFormatting.metadataLine(meal.mealType.displayName, formattedTime),
+                subtitle: NNFormatting.metadataLine(meal.mealType.displayName, formattedEatenTime),
                 leading: {
                     if showCloseButton {
                         NNIconButton(
@@ -74,25 +80,23 @@ public struct MealDetailView: View {
                     } else {
                         NNBadge(method: meal.captureMethod.nnLoggingMethod)
                     }
+
+                    NNIconButton(
+                        icon: .manual,
+                        label: "Edit meal",
+                        variant: .filled,
+                        size: 36
+                    ) {
+                        onEdit(meal)
+                    }
+                    .disabled(isDeleting)
                 }
             )
             .padding(.top, NNSpacing.s2)
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
-                    if shouldShowPhoto {
-                        NNMealPhoto(
-                            imageData: photoData,
-                            size: nil,
-                            cornerRadius: NNRadius.card,
-                            label: photoData == nil ? "Meal photo" : nil,
-                            tone: .light,
-                            dashedBorder: isPending
-                        )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: embedded ? 148 : 196)
-                        .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
-                    }
+                    photoGallerySection
 
                     if isPending {
                         NNBanner(
@@ -101,8 +105,17 @@ public struct MealDetailView: View {
                             title: "Saved on this device",
                             message: "We'll analyse this photo as soon as you're back online. Nothing else to do."
                         )
+
+                        if hasDistinctLoggedTime {
+                            loggedTimestampNote
+                        }
                     } else {
                         nutritionSummaryCard
+
+                        if hasDistinctLoggedTime {
+                            loggedTimestampNote
+                        }
+
                         itemsBreakdownSection
 
                         if !microValues.isEmpty {
@@ -125,15 +138,28 @@ public struct MealDetailView: View {
                         )
                     }
 
-                    NNButton(
-                        "Delete meal",
-                        variant: .destructive,
-                        size: .md,
-                        icon: .trash,
-                        fullWidth: true,
-                        loading: isDeleting
-                    ) {
-                        showDeleteConfirmation = true
+                    VStack(spacing: NNSpacing.s2) {
+                        NNButton(
+                            "Edit meal",
+                            variant: .secondary,
+                            size: .md,
+                            icon: .manual,
+                            fullWidth: true
+                        ) {
+                            onEdit(meal)
+                        }
+                        .disabled(isDeleting)
+
+                        NNButton(
+                            "Delete meal",
+                            variant: .destructive,
+                            size: .md,
+                            icon: .trash,
+                            fullWidth: true,
+                            loading: isDeleting
+                        ) {
+                            showDeleteConfirmation = true
+                        }
                     }
                     .padding(.top, NNSpacing.s2)
                 }
@@ -143,8 +169,8 @@ public struct MealDetailView: View {
             }
         }
         .background(NNColor.bgApp.ignoresSafeArea())
-        .task(id: meal.id) {
-            loadMealPhoto()
+        .task(id: "\(meal.id.uuidString)-\(meal.updatedAt.timeIntervalSince1970)-\(meal.photoIds.count)") {
+            loadMealPhotos()
         }
         .nnDialog(
             isPresented: $showDeleteConfirmation,
@@ -162,6 +188,83 @@ public struct MealDetailView: View {
     }
 
     // MARK: - Sections
+
+    @ViewBuilder
+    private var photoGallerySection: some View {
+        let height: CGFloat = embedded ? 156 : 204
+
+        if photos.count > 1 {
+            ZStack(alignment: .topTrailing) {
+                TabView {
+                    ForEach(photos) { attachment in
+                        NNMealPhoto(
+                            imageData: attachment.jpegData,
+                            size: nil,
+                            cornerRadius: NNRadius.card,
+                            tone: .light,
+                            dashedBorder: isPending
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
+                    }
+                }
+                .tabViewStyle(.page(indexDisplayMode: .automatic))
+                .frame(maxWidth: .infinity)
+                .frame(height: height)
+                .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
+
+                HStack(spacing: 4) {
+                    NNIconView(.photoLibrary, size: 11, weight: .bold, color: NNColor.onPhoto)
+                    Text("\(photos.count) photos")
+                        .nnTextStyle(.caption)
+                        .foregroundStyle(NNColor.onPhoto)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .overlay(Capsule().fill(NNColor.scrim))
+                }
+                .padding(NNSpacing.s3)
+                .allowsHitTesting(false)
+            }
+        } else if let primary = photos.first {
+            NNMealPhoto(
+                imageData: primary.jpegData,
+                size: nil,
+                cornerRadius: NNRadius.card,
+                tone: .light,
+                dashedBorder: isPending
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
+        } else if isPending {
+            NNMealPhoto(
+                imageData: nil,
+                size: nil,
+                cornerRadius: NNRadius.card,
+                label: "Meal photo",
+                tone: .light,
+                dashedBorder: true
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
+        }
+    }
+
+    private var loggedTimestampNote: some View {
+        HStack(spacing: 6) {
+            NNIconView(.pending, size: 13, weight: .regular, color: NNColor.textTertiary)
+            Text("Logged \(meal.createdAt.formatted(date: .abbreviated, time: .shortened))")
+                .nnTextStyle(.footnote)
+                .foregroundStyle(NNColor.textTertiary)
+        }
+        .padding(.horizontal, NNSpacing.s1)
+    }
 
     private var nutritionSummaryCard: some View {
         NNCard {
@@ -390,12 +493,8 @@ public struct MealDetailView: View {
         return list
     }
 
-    private func loadMealPhoto() {
-        if let image = AppPhotoStorage.loadUIImage(forMealId: meal.id) {
-            photoData = image.jpegData(compressionQuality: 0.9)
-        } else {
-            photoData = nil
-        }
+    private func loadMealPhotos() {
+        photos = AppPhotoStorage.loadPhotos(for: meal)
     }
 
     private func confirmDelete() {
@@ -408,7 +507,7 @@ public struct MealDetailView: View {
             defer { isDeleting = false }
             do {
                 try await store.deleteMeal(id: meal.id)
-                AppPhotoStorage.deletePhoto(forMealId: meal.id)
+                AppPhotoStorage.deletePhotos(for: meal)
                 if store.isSignedIn, !store.isOffline {
                     Task {
                         _ = try? await store.syncNow()

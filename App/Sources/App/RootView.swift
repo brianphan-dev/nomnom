@@ -85,6 +85,9 @@ public struct RootView: View {
                                     self.selectedMealId = nil
                                 }
                             },
+                            onEdit: { mealToEdit in
+                                presentEditMeal(mealToEdit, layoutClass: layoutClass)
+                            },
                             onDeleted: {
                                 handleDeletedMeal()
                             }
@@ -160,19 +163,28 @@ public struct RootView: View {
     private func fullScreenDestination(for route: FullScreenRoute, layoutClass: NNLayoutClass) -> some View {
         switch route {
         case let .capture(mode):
-            captureDestination(mode: mode, layoutClass: layoutClass)
+            captureDestination(mode: mode, editingMeal: nil, layoutClass: layoutClass)
+
+        case let .editMeal(meal):
+            captureDestination(mode: .manual, editingMeal: meal, layoutClass: layoutClass)
 
         case let .review(draft):
             ReviewView(
                 store: store,
                 draft: draft,
                 onBack: {
-                    queueCaptureAfterDismiss(mode: .photo, layoutClass: layoutClass)
+                    if let editingId = draft.editingMealId,
+                       let existingMeal = store.todayMeals.first(where: { $0.id == editingId })
+                    {
+                        queueEditMealAfterDismiss(existingMeal, layoutClass: layoutClass)
+                    } else {
+                        queueCaptureAfterDismiss(mode: .photo, layoutClass: layoutClass)
+                    }
                     activeFullScreenRoute = nil
                 },
                 onSaved: { meal in
                     activeFullScreenRoute = nil
-                    handleSavedMeal(meal, layoutClass: layoutClass)
+                    handleSavedMeal(meal, wasEdit: draft.isEditingExistingMeal, layoutClass: layoutClass)
                 }
             )
         }
@@ -182,7 +194,10 @@ public struct RootView: View {
     private func sheetDestination(for route: SheetRoute, layoutClass: NNLayoutClass) -> some View {
         switch route {
         case let .capture(mode):
-            captureDestination(mode: mode, layoutClass: layoutClass)
+            captureDestination(mode: mode, editingMeal: nil, layoutClass: layoutClass)
+
+        case let .editMeal(meal):
+            captureDestination(mode: .manual, editingMeal: meal, layoutClass: layoutClass)
 
         case let .serving(context):
             ServingSheetView(
@@ -193,7 +208,7 @@ public struct RootView: View {
                 },
                 onSaved: { meal in
                     activeSheetRoute = nil
-                    handleSavedMeal(meal, layoutClass: layoutClass)
+                    handleSavedMeal(meal, wasEdit: false, layoutClass: layoutClass)
                 }
             )
 
@@ -206,6 +221,10 @@ public struct RootView: View {
                     showCloseButton: true,
                     onClose: {
                         selectedMealId = nil
+                        activeSheetRoute = nil
+                    },
+                    onEdit: { mealToEdit in
+                        queueEditMealAfterDismiss(mealToEdit, layoutClass: layoutClass)
                         activeSheetRoute = nil
                     },
                     onDeleted: {
@@ -247,10 +266,15 @@ public struct RootView: View {
         }
     }
 
-    private func captureDestination(mode: CaptureMode, layoutClass: NNLayoutClass) -> some View {
+    private func captureDestination(
+        mode: CaptureMode,
+        editingMeal: Meal? = nil,
+        layoutClass: NNLayoutClass
+    ) -> some View {
         CaptureView(
             store: store,
             initialMode: mode,
+            editingMeal: editingMeal,
             onClose: {
                 dismissCapture()
             },
@@ -262,9 +286,20 @@ public struct RootView: View {
                 pendingSheetRoute = .serving(context)
                 dismissCapture()
             },
+            onSavedMeal: { savedMeal in
+                dismissCapture()
+                handleSavedMeal(savedMeal, wasEdit: editingMeal != nil, layoutClass: layoutClass)
+            },
             onSavedPendingMeal: { meal in
                 dismissCapture()
-                if layoutClass.isDualPane {
+                if meal.localDate != store.selectedLocalDate {
+                    Task {
+                        try? await store.selectDate(meal.eatenAt)
+                        if layoutClass.isDualPane {
+                            selectedMealId = meal.id
+                        }
+                    }
+                } else if layoutClass.isDualPane {
                     selectedMealId = meal.id
                 }
                 showToast(
@@ -291,6 +326,14 @@ public struct RootView: View {
         }
     }
 
+    private func presentEditMeal(_ meal: Meal, layoutClass: NNLayoutClass) {
+        if useSheetForCapture(layoutClass) {
+            activeSheetRoute = .editMeal(meal)
+        } else {
+            activeFullScreenRoute = .editMeal(meal)
+        }
+    }
+
     private func queueCaptureAfterDismiss(mode: CaptureMode, layoutClass: NNLayoutClass) {
         if useSheetForCapture(layoutClass) {
             pendingSheetRoute = .capture(mode)
@@ -299,12 +342,26 @@ public struct RootView: View {
         }
     }
 
-    private func dismissCapture() {
-        if case .capture = activeFullScreenRoute {
-            activeFullScreenRoute = nil
+    private func queueEditMealAfterDismiss(_ meal: Meal, layoutClass: NNLayoutClass) {
+        if useSheetForCapture(layoutClass) {
+            pendingSheetRoute = .editMeal(meal)
+        } else {
+            pendingFullScreenRoute = .editMeal(meal)
         }
-        if case .capture = activeSheetRoute {
+    }
+
+    private func dismissCapture() {
+        switch activeFullScreenRoute {
+        case .capture, .editMeal:
+            activeFullScreenRoute = nil
+        default:
+            break
+        }
+        switch activeSheetRoute {
+        case .capture, .editMeal:
             activeSheetRoute = nil
+        default:
+            break
         }
     }
 
@@ -346,8 +403,15 @@ public struct RootView: View {
         }
     }
 
-    private func handleSavedMeal(_ meal: Meal, layoutClass: NNLayoutClass) {
-        if layoutClass.isDualPane {
+    private func handleSavedMeal(_ meal: Meal, wasEdit: Bool, layoutClass: NNLayoutClass) {
+        if meal.localDate != store.selectedLocalDate {
+            Task {
+                try? await store.selectDate(meal.eatenAt)
+                if layoutClass.isDualPane {
+                    selectedMealId = meal.id
+                }
+            }
+        } else if layoutClass.isDualPane {
             selectedMealId = meal.id
         }
 
@@ -356,7 +420,7 @@ public struct RootView: View {
             NNFormatting.kcalWithUnit(meal.totalNutrition.caloriesKcal)
         )
         showToast(
-            title: "Saved to diary",
+            title: wasEdit ? "Changes saved" : "Saved to diary",
             message: summary,
             tone: .accent,
             icon: .checkCircle
@@ -445,11 +509,13 @@ public struct RootView: View {
 
 private enum FullScreenRoute: Identifiable, Sendable {
     case capture(CaptureMode)
+    case editMeal(Meal)
     case review(ReviewDraft)
 
     var id: String {
         switch self {
         case let .capture(mode): "capture-\(mode.rawValue)"
+        case let .editMeal(meal): "edit-meal-\(meal.id.uuidString)"
         case let .review(draft): "review-\(draft.id.uuidString)"
         }
     }
@@ -457,6 +523,7 @@ private enum FullScreenRoute: Identifiable, Sendable {
 
 private enum SheetRoute: Identifiable, Sendable {
     case capture(CaptureMode)
+    case editMeal(Meal)
     case serving(ServingSelectionContext)
     case mealDetail(UUID)
     case settings
@@ -465,6 +532,7 @@ private enum SheetRoute: Identifiable, Sendable {
     var id: String {
         switch self {
         case let .capture(mode): "sheet-capture-\(mode.rawValue)"
+        case let .editMeal(meal): "sheet-edit-meal-\(meal.id.uuidString)"
         case let .serving(context): "serving-\(context.id.uuidString)"
         case let .mealDetail(mealId): "meal-\(mealId.uuidString)"
         case .settings: "settings"

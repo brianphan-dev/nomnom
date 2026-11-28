@@ -18,6 +18,7 @@
 		26D8ACA4E84BA5BDB0042AE7 /* NomNomCore in Frameworks */ = {isa = PBXBuildFile; productRef = BB5748F76F816E85D5B48ECA /* NomNomCore */; };
 		2D145A7CD9EF64A18A4E1978 /* BarcodeScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 46D8BCB80B50EBD1E39A3F77 /* BarcodeScannerView.swift */; };
 		43232967AF38EEE6F657F72D /* NomNomDesignSystem in Frameworks */ = {isa = PBXBuildFile; productRef = 1AE9FC57755E9E32C43614DF /* NomNomDesignSystem */; };
+		6426CC3774BC3585F6F435E0 /* ItemEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB3F49C7D80A021F8EC156BB /* ItemEditorSheet.swift */; };
 		6B3444D68F26F5B4BB4EF315 /* NomNomCore in Frameworks */ = {isa = PBXBuildFile; productRef = 0CA792D2A532F272F9226D3F /* NomNomCore */; };
 		6C5FF8944AF4EA004C7D38C0 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3CF229F648AF1254A9F9EAEF /* SettingsView.swift */; };
 		83F91FF55E8EA681E8725512 /* ImportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45EB68E563E081EC2BFF7B80 /* ImportView.swift */; };
@@ -64,6 +65,7 @@
 		C7B184F1EFB3E551E9B129DA /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
 		CC1E0318780FD32B0D189928 /* TodayView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TodayView.swift; sourceTree = "<group>"; };
 		F0F0A03CA490B75E1B5BDE93 /* MealDetailView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MealDetailView.swift; sourceTree = "<group>"; };
+		FB3F49C7D80A021F8EC156BB /* ItemEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ItemEditorSheet.swift; sourceTree = "<group>"; };
 		FDD5FDD39AB3B64A1CD4146C /* ReviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -124,6 +126,7 @@
 				46D8BCB80B50EBD1E39A3F77 /* BarcodeScannerView.swift */,
 				A0974B3655EE6AD85F879EED /* CameraPreviewView.swift */,
 				87AE45A098413EA9692FFDF9 /* CaptureView.swift */,
+				FB3F49C7D80A021F8EC156BB /* ItemEditorSheet.swift */,
 				FDD5FDD39AB3B64A1CD4146C /* ReviewView.swift */,
 				8DF0273429B2C2FEC95AADEA /* ServingSheetView.swift */,
 			);
@@ -320,6 +323,7 @@
 				224E5B4E81087B242EF43787 /* CameraPreviewView.swift in Sources */,
 				EF5A64815B02FB17518D13E2 /* CaptureView.swift in Sources */,
 				83F91FF55E8EA681E8725512 /* ImportView.swift in Sources */,
+				6426CC3774BC3585F6F435E0 /* ItemEditorSheet.swift in Sources */,
 				16848EBD47403E17B405D257 /* MealDetailView.swift in Sources */,
 				0328618AC1DB48649E9C7DFA /* NomNomApp.swift in Sources */,
 				1C740503405C8C15729FE904 /* ReviewView.swift in Sources */,

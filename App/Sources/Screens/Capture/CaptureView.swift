@@ -5,761 +5,1249 @@ import NomNomShared
 import NomNomCore
 import NomNomDesignSystem
 
-/// Unified capture experience supporting Photo AI, Barcode + Label fallback, and Manual search / text AI estimation.
+/// Manual-first unified meal composer and full meal entry editor supporting required meal category
+/// and time eaten, live catalog search, manual custom/item editing, optional multi-photo and
+/// multi-barcode context, combined AI estimation, offline pending photo saving, and adaptive dual-pane layout.
 public struct CaptureView: View {
     private let store: NomNomAppStore
+    private let initialMode: CaptureMode
+    private let editingMeal: Meal?
+    private let originalPhotoIds: [UUID]
+    private let enteredAt: Date
     private let onClose: () -> Void
     private let onOpenReview: (ReviewDraft) -> Void
     private let onSelectFood: (ServingSelectionContext) -> Void
+    private let onSavedMeal: (Meal) -> Void
     private let onSavedPendingMeal: (Meal) -> Void
 
-    @State private var mode: CaptureMode
-    @State private var selectedMealType: MealType = .defaultForCurrentTime()
-    @State private var cameraController = CameraCaptureController()
+    // Core meal draft state
+    @State private var title: String
+    @State private var mealType: MealType
+    @State private var eatenAt: Date
+    @State private var notes: String
+    @State private var photos: [MealPhotoAttachment]
+    @State private var items: [ReviewItemDraft]
+    @State private var sauces: [ReviewSauceDraft]
+    @State private var aiWarnings: [String] = []
 
-    // Photo AI state
-    @State private var selectedHints: [String] = []
-    @State private var pickedPhotoItem: PhotosPickerItem?
-    @State private var capturedPreviewJPEG: Data?
-    @State private var isAnalyzingPhoto: Bool = false
-    @State private var photoErrorMessage: String?
-    @State private var isSavingPending: Bool = false
-
-    // Barcode & Label OCR state
-    @State private var isLookingUpBarcode: Bool = false
-    @State private var barcodeBannerTitle: String?
-    @State private var barcodeBannerMessage: String?
-    @State private var lastSearchedBarcode: String?
-    @State private var showLabelEntrySheet: Bool = false
-
-    // Manual search & text AI state
-    @State private var searchQuery: String = ""
+    // Search / describe & AI estimation state
+    @State private var mealDescription: String = ""
     @State private var searchResults: [FoodItem] = []
     @State private var isSearchingFoods: Bool = false
-    @State private var isEstimatingText: Bool = false
-    @State private var manualErrorMessage: String?
+    @State private var isEstimatingAI: Bool = false
+    @State private var aiErrorMessage: String?
 
-    private static let hintPresets: [String] = [
-        "light oil",
-        "half rice",
-        "no sauce",
-        "shared plate",
-    ]
+    // Provenance tracking for accurate captureMethod resolution
+    @State private var usedPhotoAI: Bool
+    @State private var usedTextAI: Bool
+    @State private var barcodeItemIds: Set<UUID>
+    @State private var labelItemIds: Set<UUID>
+
+    // Photo library picker & camera controller
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var cameraController = CameraCaptureController()
+
+    // UI expansion & presentation state
+    @State private var expandedItemID: UUID?
+    @State private var isSaucesExpanded: Bool = false
+    @State private var activeCaptureModal: CaptureModal?
+    @State private var activeComposerSheet: ComposerSheet?
+    @State private var pendingSheet: ComposerSheet?
+    @State private var hasHandledInitialMode: Bool = false
+
+    // Save state
+    @State private var isSaving: Bool = false
+    @State private var saveErrorMessage: String?
+
+    @FocusState private var isDescriptionFocused: Bool
+    @Environment(\.nnLayoutClass) private var layoutClass
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         store: NomNomAppStore,
-        initialMode: CaptureMode,
+        initialMode: CaptureMode = .manual,
+        editingMeal: Meal? = nil,
         onClose: @escaping () -> Void,
         onOpenReview: @escaping (ReviewDraft) -> Void,
         onSelectFood: @escaping (ServingSelectionContext) -> Void,
+        onSavedMeal: @escaping (Meal) -> Void,
         onSavedPendingMeal: @escaping (Meal) -> Void
     ) {
         self.store = store
-        self._mode = State(initialValue: initialMode)
+        self.initialMode = initialMode
+        self.editingMeal = editingMeal
         self.onClose = onClose
         self.onOpenReview = onOpenReview
         self.onSelectFood = onSelectFood
+        self.onSavedMeal = onSavedMeal
         self.onSavedPendingMeal = onSavedPendingMeal
+
+        if let editingMeal {
+            let loadedPhotos = AppPhotoStorage.loadPhotos(for: editingMeal)
+            let draft = ReviewDraft.from(meal: editingMeal, photos: loadedPhotos)
+            self.originalPhotoIds = editingMeal.photoIds
+            self.enteredAt = editingMeal.createdAt
+            self._title = State(initialValue: draft.title)
+            self._mealType = State(initialValue: draft.mealType)
+            self._eatenAt = State(initialValue: draft.eatenAt)
+            self._notes = State(initialValue: draft.notes ?? "")
+            self._photos = State(initialValue: draft.photos)
+            self._items = State(initialValue: draft.items)
+            self._sauces = State(initialValue: draft.sauces)
+            self._usedPhotoAI = State(initialValue: editingMeal.captureMethod == .photoAI)
+            self._usedTextAI = State(initialValue: editingMeal.captureMethod == .manualAI)
+            self._barcodeItemIds = State(
+                initialValue: editingMeal.captureMethod == .barcode ? Set(draft.items.map(\.id)) : []
+            )
+            self._labelItemIds = State(
+                initialValue: editingMeal.captureMethod == .labelOCR ? Set(draft.items.map(\.id)) : []
+            )
+            self._expandedItemID = State(initialValue: draft.items.first(where: \.needsCheck)?.id)
+            self._hasHandledInitialMode = State(initialValue: true)
+        } else {
+            let now = Date()
+            let defaultTime = Self.defaultEatenAt(selectedDate: store.selectedDate, now: now)
+            self.originalPhotoIds = []
+            self.enteredAt = now
+            self._title = State(initialValue: "")
+            self._mealType = State(initialValue: MealType.defaultForCurrentTime(defaultTime))
+            self._eatenAt = State(initialValue: defaultTime)
+            self._notes = State(initialValue: "")
+            self._photos = State(initialValue: [])
+            self._items = State(initialValue: [])
+            self._sauces = State(initialValue: [])
+            self._usedPhotoAI = State(initialValue: false)
+            self._usedTextAI = State(initialValue: false)
+            self._barcodeItemIds = State(initialValue: [])
+            self._labelItemIds = State(initialValue: [])
+            self._expandedItemID = State(initialValue: nil)
+            self._hasHandledInitialMode = State(initialValue: false)
+        }
     }
 
-    private var isDarkChrome: Bool {
-        mode != .manual
+    // MARK: - Computed State
+
+    private var isEditing: Bool {
+        editingMeal != nil
     }
 
-    private var activeHint: String? {
-        let ordered = Self.hintPresets.filter { selectedHints.contains($0) }
-        return ordered.isEmpty ? nil : ordered.joined(separator: ", ")
+    private var trimmedTitle: String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var modeOptions: [NNSegmentOption<CaptureMode>] {
-        [
-            NNSegmentOption(value: .photo, label: CaptureMode.photo.label, icon: .sparkle),
-            NNSegmentOption(value: .barcode, label: CaptureMode.barcode.label, icon: .barcode),
-            NNSegmentOption(value: .manual, label: CaptureMode.manual.label, icon: .manual),
-        ]
+    private var trimmedDescription: String {
+        mealDescription.trimmingCharacters(in: .whitespacesAndNewlines)
     }
+
+    private var trimmedNotes: String {
+        notes.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var totalNutrition: NutritionSnapshot {
+        let itemTotals = items.map(\.scaledNutrition)
+        let sauceTotals = sauces.filter(\.isIncluded).map(\.nutrition)
+        return NutritionSnapshot.sum(itemTotals + sauceTotals)
+    }
+
+    private var includedSauceCount: Int {
+        sauces.filter(\.isIncluded).count
+    }
+
+    private var includedSauceKcal: Double {
+        sauces.filter(\.isIncluded).reduce(0) { $0 + $1.nutrition.caloriesKcal }
+    }
+
+    private var activeBarcodeItemCount: Int {
+        let activeIds = Set(items.map(\.id))
+        return activeIds.intersection(barcodeItemIds).count
+    }
+
+    private var canEstimateWithAI: Bool {
+        !trimmedDescription.isEmpty || !photos.isEmpty
+    }
+
+    private var isPendingPhotoOnlySave: Bool {
+        items.isEmpty && includedSauceCount == 0 && !photos.isEmpty
+    }
+
+    private var canSave: Bool {
+        !items.isEmpty
+            || includedSauceCount > 0
+            || !photos.isEmpty
+            || !trimmedTitle.isEmpty
+            || !trimmedDescription.isEmpty
+    }
+
+    private var saveButtonTitle: String {
+        let totalKcal = totalNutrition.caloriesKcal
+        if isEditing {
+            if isPendingPhotoOnlySave {
+                return "Save changes"
+            }
+            return "Save changes \u{00B7} \(NNFormatting.kcalWithUnit(totalKcal))"
+        }
+        if isPendingPhotoOnlySave {
+            return "Save photo (pending AI)"
+        }
+        if items.isEmpty && includedSauceCount == 0 {
+            return "Save to diary"
+        }
+        return NNFormatting.saveButtonTitle(kcal: totalKcal)
+    }
+
+    private var combinedWarnings: [String] {
+        var messages: [String] = []
+        var seen = Set<String>()
+
+        for warning in aiWarnings {
+            let trimmed = warning.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed).inserted {
+                messages.append(trimmed)
+            }
+        }
+
+        let total = totalNutrition
+        if total.caloriesKcal > 0 || total.proteinG > 0 || total.carbsG > 0 || total.fatG > 0 {
+            let validation = AtwaterValidator.validate(total)
+            for warning in validation.warnings where seen.insert(warning).inserted {
+                messages.append(warning)
+            }
+        }
+
+        return messages
+    }
+
+    private var resolvedCaptureMethod: CaptureMethod {
+        let activeItemIds = Set(items.map(\.id))
+        let activeBarcodes = activeItemIds.intersection(barcodeItemIds).count
+        let activeLabels = activeItemIds.intersection(labelItemIds).count
+
+        if usedPhotoAI || isPendingPhotoOnlySave {
+            return .photoAI
+        }
+        if usedTextAI {
+            return .manualAI
+        }
+        if !items.isEmpty && activeBarcodes == items.count {
+            return .barcode
+        }
+        if !items.isEmpty && activeLabels == items.count {
+            return .labelOCR
+        }
+        if let existingMethod = editingMeal?.captureMethod {
+            if existingMethod == .importedMFP || existingMethod == .importedHealthKit {
+                return existingMethod
+            }
+            if existingMethod == .photoAI && !photos.isEmpty {
+                return .photoAI
+            }
+        }
+        return .manualDB
+    }
+
+    // MARK: - Body
 
     public var body: some View {
-        ZStack(alignment: .top) {
-            modeBackgroundContent
-
-            VStack(spacing: 0) {
-                topChromeBar
-
-                switch mode {
-                case .photo:
-                    photoOverlayControls
-                case .barcode:
-                    Spacer(minLength: 0)
-                    if let title = barcodeBannerTitle, let message = barcodeBannerMessage {
-                        barcodeAlertOverlay(title: title, message: message)
-                    }
-                case .manual:
-                    manualModeContent
-                }
+        Group {
+            if layoutClass.isDualPane {
+                dualPaneLayout
+            } else {
+                singleColumnLayout
             }
         }
-        .background(isDarkChrome ? NNColor.viewfinder.ignoresSafeArea() : NNColor.bgApp.ignoresSafeArea())
-        .onChange(of: pickedPhotoItem) { _, newItem in
-            guard let newItem else { return }
+        .background(NNColor.bgApp.ignoresSafeArea())
+        .task {
+            await handleInitialModeIfNeeded()
+        }
+        .task(id: mealDescription) {
+            await performDebouncedSearch(query: mealDescription)
+        }
+        .onChange(of: selectedPhotoItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
             Task {
-                await handlePickedLibraryItem(newItem)
+                await handlePickedLibraryItems(newItems)
             }
         }
-        .onChange(of: mode) { _, _ in
-            barcodeBannerTitle = nil
-            barcodeBannerMessage = nil
-            photoErrorMessage = nil
-            manualErrorMessage = nil
+        .fullScreenCover(item: $activeCaptureModal, onDismiss: drainPendingSheet) { modal in
+            captureModalContent(for: modal)
         }
-        .sheet(isPresented: $showLabelEntrySheet) {
-            NutritionLabelEntrySheet(
-                initialBarcode: lastSearchedBarcode,
-                onClose: { showLabelEntrySheet = false },
-                onCreateFood: { createdItem in
-                    showLabelEntrySheet = false
-                    Task {
-                        try? await store.store.saveFoodItem(createdItem, enqueueSync: true)
-                        onSelectFood(
-                            ServingSelectionContext(
-                                foodItem: createdItem,
-                                mealType: selectedMealType,
-                                captureMethod: .labelOCR
-                            )
+        .sheet(item: $activeComposerSheet, onDismiss: drainPendingSheet) { sheet in
+            composerSheetContent(for: sheet)
+                .presentationDragIndicator(.hidden)
+        }
+    }
+
+    // MARK: - Layouts
+
+    private var singleColumnLayout: some View {
+        VStack(spacing: 0) {
+            composerNavBar
+                .padding(.top, NNSpacing.s2)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                    requiredDetailsCard
+                    searchAndDescribeCard
+                    optionalContextCard
+
+                    if !combinedWarnings.isEmpty {
+                        warningsBanner
+                    }
+
+                    itemsSection
+
+                    if !sauces.isEmpty {
+                        saucesSection
+                    }
+
+                    notesCard
+
+                    if let saveErrorMessage {
+                        NNBanner(
+                            tone: .info,
+                            icon: .info,
+                            title: "Couldn't save meal",
+                            message: saveErrorMessage
                         )
                     }
                 }
-            )
-            .presentationDetents([.large])
-            .presentationDragIndicator(.hidden)
-        }
-    }
-
-    // MARK: - Background Content per Mode
-
-    @ViewBuilder
-    private var modeBackgroundContent: some View {
-        switch mode {
-        case .photo:
-            if let capturedPreviewJPEG,
-               (isAnalyzingPhoto || photoErrorMessage != nil),
-               let uiImage = UIImage(data: capturedPreviewJPEG)
-            {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-                    .ignoresSafeArea()
-                    .overlay(Color.black.opacity(0.32).ignoresSafeArea())
-            } else {
-                CameraPreviewView(controller: cameraController)
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.top, NNSpacing.s3)
+                .padding(.bottom, NNSpacing.s6)
             }
-        case .barcode:
-            BarcodeScannerView(
-                isScanning: mode == .barcode && !isLookingUpBarcode && !showLabelEntrySheet,
-                isLookingUp: isLookingUpBarcode,
-                onDetectedBarcode: { code in
-                    Task {
-                        await handleBarcodeLookup(code)
-                    }
-                },
-                onOpenLabelEntry: {
-                    showLabelEntrySheet = true
-                }
-            )
-        case .manual:
-            NNColor.bgApp.ignoresSafeArea()
+            .scrollDismissesKeyboard(.interactively)
+
+            saveFooterBar
         }
     }
 
-    // MARK: - Top Bar
+    private var dualPaneLayout: some View {
+        NNDualPaneContainer {
+            VStack(spacing: 0) {
+                composerNavBar
+                    .padding(.top, NNSpacing.s2)
 
-    private var topChromeBar: some View {
-        VStack(spacing: NNSpacing.s3) {
-            HStack(spacing: NNSpacing.s3) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                        requiredDetailsCard
+                        searchAndDescribeCard
+                        optionalContextCard
+                        notesCard
+
+                        if let saveErrorMessage {
+                            NNBanner(
+                                tone: .info,
+                                icon: .info,
+                                title: "Couldn't save meal",
+                                message: saveErrorMessage
+                            )
+                        }
+                    }
+                    .padding(.horizontal, NNSpacing.screenMargin)
+                    .padding(.top, NNSpacing.s3)
+                    .padding(.bottom, NNSpacing.s6)
+                }
+                .scrollDismissesKeyboard(.interactively)
+
+                saveFooterBar
+            }
+        } right: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                    dualPaneTotalsCard
+
+                    if !combinedWarnings.isEmpty {
+                        warningsBanner
+                    }
+
+                    itemsSection
+
+                    if !sauces.isEmpty {
+                        saucesSection
+                    }
+                }
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.top, NNSpacing.s5)
+                .padding(.bottom, NNSpacing.s8)
+            }
+            .scrollDismissesKeyboard(.interactively)
+        }
+    }
+
+    // MARK: - Nav Bar
+
+    private var composerNavBar: some View {
+        NNNavBar(
+            title: isEditing ? "Edit meal" : "Log meal",
+            leading: {
                 NNIconButton(
                     icon: .close,
                     label: "Close",
-                    variant: isDarkChrome ? .glass : .filled,
-                    size: 40,
+                    variant: .filled,
+                    size: 36,
+                    iconSize: 16,
+                    weight: .bold,
                     action: onClose
                 )
-
-                Spacer(minLength: 0)
-
-                if mode == .manual {
-                    Text("Add manually")
-                        .nnTextStyle(.headline)
-                        .foregroundStyle(NNColor.textPrimary)
-                }
-
-                Spacer(minLength: 0)
-
-                if mode == .photo && !cameraController.isSimulatorFallback && !isAnalyzingPhoto {
-                    NNIconButton(
-                        icon: cameraController.isFlashEnabled ? .flash : .flashOff,
-                        label: cameraController.isFlashEnabled ? "Turn flash off" : "Turn flash on",
-                        variant: .glass,
-                        size: 40,
-                        weight: cameraController.isFlashEnabled ? .fill : .regular
-                    ) {
-                        cameraController.toggleFlash()
-                    }
-                } else {
-                    Color.clear
-                        .frame(width: 40, height: 40)
-                }
-            }
-
-            if !isAnalyzingPhoto {
-                NNSegmentedControl(
-                    options: modeOptions,
-                    selection: $mode,
-                    size: .md,
-                    tone: isDarkChrome ? .dark : .default
-                )
-            }
-        }
-        .padding(.horizontal, NNSpacing.screenMargin)
-        .padding(.top, NNSpacing.s2)
-        .padding(.bottom, NNSpacing.s2)
-    }
-
-    // MARK: - Photo AI Overlay Controls
-
-    private var photoOverlayControls: some View {
-        VStack(spacing: NNSpacing.s3) {
-            Spacer(minLength: 0)
-
-            if isAnalyzingPhoto {
-                analyzingPlateCard
-            } else {
-                if let photoErrorMessage {
-                    photoFailureBanner(message: photoErrorMessage)
-                } else if store.isOffline {
-                    NNBanner(
+            },
+            trailing: {
+                if let remaining = store.quotaRemaining, remaining <= 3 {
+                    NNBadge(
+                        remaining == 1 ? "1 AI left" : "\(remaining) AI left",
                         tone: .neutral,
-                        icon: .cloudOffline,
-                        message: "Offline \u{00B7} photo will be saved as pending AI analysis"
+                        icon: .sparkle
                     )
-                    .environment(\.colorScheme, .dark)
-                    .padding(.horizontal, NNSpacing.screenMargin)
-                } else if let remaining = store.quotaRemaining, remaining <= 3 {
-                    quotaPill(remaining: remaining)
+                }
+            }
+        )
+    }
+
+    // MARK: - Card 1: Required Details
+
+    private var requiredDetailsCard: some View {
+        NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                TextField(
+                    "",
+                    text: $title,
+                    prompt: Text("Meal title (e.g. Salmon rice bowl)").foregroundStyle(NNColor.textTertiary)
+                )
+                .font(NNFont.title2)
+                .tracking(NNTextStyle.title2.tracking)
+                .foregroundStyle(NNColor.textPrimary)
+                .textFieldStyle(.plain)
+                .submitLabel(.done)
+                .accessibilityLabel("Meal title")
+
+                Rectangle()
+                    .fill(NNColor.borderHairline)
+                    .frame(height: 1)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Meal \u{00B7} Required")
+                        .nnOverlineStyle()
+
+                    NNSegmentedControl(
+                        options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
+                        selection: $mealType,
+                        size: .sm
+                    )
                 }
 
-                hintChipsRow
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Time eaten \u{00B7} Required")
+                        .nnOverlineStyle()
 
-                shutterControlRow
+                    DatePicker(
+                        "",
+                        selection: $eatenAt,
+                        displayedComponents: [.date, .hourAndMinute]
+                    )
+                    .datePickerStyle(.compact)
+                    .tint(NNColor.ink)
+                    .labelsHidden()
+                    .accessibilityLabel("Time eaten")
+
+                    if isEditing || abs(eatenAt.timeIntervalSince(enteredAt)) > 120 {
+                        Text("Entered at \(enteredAt.formatted(date: .abbreviated, time: .shortened))")
+                            .nnTextStyle(.caption)
+                            .foregroundStyle(NNColor.textTertiary)
+                    }
+                }
             }
         }
-        .padding(.bottom, NNSpacing.s6)
     }
 
-    private func quotaPill(remaining: Int) -> some View {
-        let suffix = remaining == 1 ? " scan left today" : " scans left today"
-        return (
-            Text("\(remaining)")
-                .font(NNFont.mono(size: 12, weight: .semibold, relativeTo: .caption))
-            + Text(suffix)
-                .font(NNFont.caption)
-        )
-        .foregroundStyle(NNColor.onPhoto)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay(Capsule().fill(Color.black.opacity(0.4)))
-        .environment(\.colorScheme, .dark)
-    }
+    // MARK: - Card 2: Search or Describe Meal + AI Estimate
 
-    private var hintChipsRow: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: NNSpacing.s2) {
-                ForEach(Self.hintPresets, id: \.self) { hint in
-                    let isSelected = selectedHints.contains(hint)
-                    NNChip(
-                        hint,
-                        selected: isSelected,
+    private var searchAndDescribeCard: some View {
+        let shouldShowCatalog = !trimmedDescription.isEmpty || isDescriptionFocused
+        let visibleResults = Array(searchResults.prefix(trimmedDescription.isEmpty ? 5 : 6))
+
+        return NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                HStack(alignment: .center, spacing: NNSpacing.s2) {
+                    Text("Search or describe meal")
+                        .nnOverlineStyle()
+                    Spacer(minLength: 8)
+                    if isSearchingFoods {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                }
+
+                HStack(alignment: .top, spacing: 10) {
+                    NNIconView(.search, size: 18, weight: .regular, color: NNColor.textTertiary)
+                        .padding(.top, 2)
+
+                    TextField(
+                        "",
+                        text: $mealDescription,
+                        prompt: Text("Search foods or describe your meal").foregroundStyle(NNColor.textTertiary),
+                        axis: .vertical
+                    )
+                    .nnTextStyle(.body)
+                    .foregroundStyle(NNColor.textPrimary)
+                    .lineLimit(1...4)
+                    .textFieldStyle(.plain)
+                    .focused($isDescriptionFocused)
+                    .accessibilityLabel("Search foods or describe your meal")
+
+                    if !mealDescription.isEmpty {
+                        Button {
+                            mealDescription = ""
+                        } label: {
+                            NNIconView(.clearCircle, size: 18, weight: .fill, color: NNColor.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.top, 2)
+                        .accessibilityLabel("Clear description")
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+                .background(
+                    NNColor.fill1,
+                    in: RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous)
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous)
+                        .strokeBorder(isDescriptionFocused ? NNColor.ink : .clear, lineWidth: 1.5)
+                }
+                .animation(NNMotion.easeStandard(duration: NNMotion.durFast), value: isDescriptionFocused)
+
+                if trimmedDescription.isEmpty && !isDescriptionFocused {
+                    Text("e.g. 2 eggs, toast with butter, iced latte")
+                        .nnTextStyle(.caption)
+                        .foregroundStyle(NNColor.textTertiary)
+                        .padding(.horizontal, 2)
+                }
+
+                HStack(spacing: NNSpacing.s2) {
+                    NNButton("Custom item", variant: .secondary, size: .sm, icon: .plus) {
+                        isDescriptionFocused = false
+                        activeComposerSheet = .newItem
+                    }
+
+                    NNButton(
+                        isEstimatingAI ? "Estimating\u{2026}" : "Estimate with AI",
+                        variant: .primary,
                         size: .sm,
-                        tone: .glass
+                        icon: .sparkle,
+                        fullWidth: true,
+                        loading: isEstimatingAI
                     ) {
-                        toggleHint(hint)
-                    }
-                }
-            }
-            .padding(.horizontal, NNSpacing.screenMargin)
-        }
-    }
-
-    private var shutterControlRow: some View {
-        HStack(spacing: 0) {
-            PhotosPicker(selection: $pickedPhotoItem, matching: .images, photoLibrary: .shared()) {
-                NNIconView(.photoLibrary, size: 22, weight: .regular, color: NNColor.onPhoto)
-                    .frame(width: 48, height: 48)
-                    .background {
-                        Circle()
-                            .fill(.ultraThinMaterial)
-                            .overlay(Circle().fill(NNColor.glassFill))
-                    }
-                    .environment(\.colorScheme, .dark)
-            }
-            .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.iconPressScale))
-            .accessibilityLabel("Photo library")
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button {
-                Task {
-                    await captureFromCamera()
-                }
-            } label: {
-                ZStack {
-                    Circle()
-                        .strokeBorder(NNColor.onPhoto, lineWidth: 3.5)
-                        .frame(width: NNSpacing.shutter, height: NNSpacing.shutter)
-
-                    Circle()
-                        .fill(NNColor.accent)
-                        .frame(width: NNSpacing.shutter - 12, height: NNSpacing.shutter - 12)
-                }
-                .contentShape(Circle())
-            }
-            .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
-            .disabled(isAnalyzingPhoto || isSavingPending)
-            .accessibilityLabel("Take photo")
-
-            Menu {
-                ForEach(MealType.allCases, id: \.self) { mealType in
-                    Button {
-                        selectedMealType = mealType
-                    } label: {
-                        if mealType == selectedMealType {
-                            Label(mealType.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(mealType.displayName)
+                        isDescriptionFocused = false
+                        Task {
+                            await runAIEstimate()
                         }
                     }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Text(selectedMealType.displayName)
-                        .font(NNFont.sans(size: 13, weight: .medium, relativeTo: .footnote))
-                        .foregroundStyle(NNColor.onPhoto)
-                        .lineLimit(1)
-                    NNIconView(.caretDown, size: 11, weight: .bold, color: NNColor.onPhoto.opacity(0.8))
-                }
-                .padding(.horizontal, 12)
-                .frame(minHeight: NNSpacing.tapMin)
-                .background {
-                    Capsule()
-                        .fill(.ultraThinMaterial)
-                        .overlay(Capsule().fill(NNColor.glassFill))
-                }
-                .environment(\.colorScheme, .dark)
-            }
-            .frame(maxWidth: .infinity, alignment: .trailing)
-            .accessibilityLabel("Meal type: \(selectedMealType.displayName)")
-        }
-        .padding(.horizontal, NNSpacing.screenMargin)
-        .padding(.top, NNSpacing.s1)
-    }
-
-    private var analyzingPlateCard: some View {
-        VStack(alignment: .leading, spacing: NNSpacing.s3) {
-            HStack(spacing: NNSpacing.s2) {
-                NNIconView(.sparkle, size: 18, weight: .fill, color: NNColor.accent)
-                Text("Analysing plate")
-                    .nnTextStyle(.headline)
-                    .foregroundStyle(NNColor.onPhoto)
-            }
-
-            shimmerBar(widthFraction: 0.78)
-            shimmerBar(widthFraction: 0.56)
-            shimmerBar(widthFraction: 0.66)
-        }
-        .padding(18)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
-                .fill(.ultraThinMaterial)
-                .overlay(
-                    RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
-                        .fill(Color.black.opacity(0.45))
-                )
-        }
-        .environment(\.colorScheme, .dark)
-        .padding(.horizontal, NNSpacing.screenMargin)
-    }
-
-    private func shimmerBar(widthFraction: CGFloat) -> some View {
-        GeometryReader { proxy in
-            Capsule()
-                .fill(Color.white.opacity(0.14))
-                .nnShimmer(
-                    baseColor: Color.white.opacity(0.10),
-                    highlightColor: Color.white.opacity(0.28)
-                )
-                .clipShape(Capsule())
-                .frame(width: proxy.size.width * widthFraction)
-        }
-        .frame(height: 14)
-    }
-
-    private func photoFailureBanner(message: String) -> some View {
-        VStack(alignment: .leading, spacing: NNSpacing.s3) {
-            NNBanner(
-                tone: .info,
-                icon: .info,
-                title: "Couldn't analyse plate",
-                message: message
-            )
-
-            HStack(spacing: NNSpacing.s2) {
-                NNButton(
-                    "Save as pending",
-                    variant: .secondary,
-                    size: .sm,
-                    icon: .pending,
-                    fullWidth: true,
-                    loading: isSavingPending
-                ) {
-                    Task {
-                        if let jpeg = capturedPreviewJPEG {
-                            await savePendingPhotoMeal(jpegData: jpeg)
-                        }
-                    }
+                    .disabled(!canEstimateWithAI || isEstimatingAI)
                 }
 
-                NNButton(
-                    "Estimate manually",
-                    variant: .primary,
-                    size: .sm,
-                    icon: .manual,
-                    fullWidth: true
-                ) {
-                    photoErrorMessage = nil
-                    capturedPreviewJPEG = nil
-                    mode = .manual
-                }
-            }
-        }
-        .padding(NNSpacing.s3)
-        .background(
-            NNColor.surfaceCard,
-            in: RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
-        )
-        .nnShadow(.float)
-        .padding(.horizontal, NNSpacing.screenMargin)
-    }
-
-    // MARK: - Barcode Alert Overlay
-
-    private func barcodeAlertOverlay(title: String, message: String) -> some View {
-        VStack(alignment: .leading, spacing: NNSpacing.s3) {
-            NNBanner(
-                tone: .info,
-                icon: .info,
-                title: title,
-                message: message
-            )
-
-            HStack(spacing: NNSpacing.s2) {
-                NNButton(
-                    "Enter nutrition label",
-                    variant: .accent,
-                    size: .sm,
-                    icon: .scan,
-                    fullWidth: true
-                ) {
-                    barcodeBannerTitle = nil
-                    barcodeBannerMessage = nil
-                    showLabelEntrySheet = true
+                if isEstimatingAI {
+                    estimatingShimmerBlock
                 }
 
-                NNButton("Dismiss", variant: .secondary, size: .sm) {
-                    barcodeBannerTitle = nil
-                    barcodeBannerMessage = nil
-                }
-            }
-        }
-        .padding(NNSpacing.s3)
-        .background(
-            NNColor.surfaceCard,
-            in: RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
-        )
-        .nnShadow(.float)
-        .padding(.horizontal, NNSpacing.screenMargin)
-        .padding(.bottom, NNSpacing.s6)
-    }
-
-    // MARK: - Manual Mode
-
-    private var manualModeContent: some View {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return ScrollView {
-            VStack(alignment: .leading, spacing: NNSpacing.s4) {
-                NNSegmentedControl(
-                    options: MealType.allCases.map { NNSegmentOption(value: $0, label: $0.displayName) },
-                    selection: $selectedMealType,
-                    size: .sm
-                )
-
-                NNTextField(
-                    "Search foods or describe a meal",
-                    text: $searchQuery,
-                    icon: .search,
-                    clearable: true,
-                    surface: .card
-                )
-                .submitLabel(.search)
-
-                if !trimmedQuery.isEmpty {
-                    estimateWithAIButton(query: trimmedQuery)
-                }
-
-                if let manualErrorMessage {
+                if let aiErrorMessage {
                     NNBanner(
                         tone: .info,
                         icon: .info,
                         title: "Couldn't estimate meal",
-                        message: manualErrorMessage
+                        message: aiErrorMessage
+                    )
+                } else if store.isOffline && !photos.isEmpty && items.isEmpty {
+                    NNBanner(
+                        tone: .neutral,
+                        icon: .cloudOffline,
+                        title: "Offline",
+                        message: "Save now as Pending AI analysis, or add items from your offline catalog."
                     )
                 }
 
-                VStack(alignment: .leading, spacing: NNSpacing.s2) {
-                    HStack {
-                        Text(trimmedQuery.isEmpty ? "Recent & staples" : "Results")
-                            .nnOverlineStyle()
-                        Spacer()
-                        if isSearchingFoods {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
-                    }
-                    .padding(.horizontal, 4)
+                if shouldShowCatalog {
+                    Rectangle()
+                        .fill(NNColor.borderHairline)
+                        .frame(height: 1)
 
-                    if searchResults.isEmpty {
-                        NNCard(tone: .outline, padding: .md) {
-                            VStack(alignment: .leading, spacing: NNSpacing.s2) {
-                                Text(
-                                    trimmedQuery.isEmpty
-                                        ? "No saved foods yet."
-                                        : "No saved foods match. Use Estimate with AI above, or enter a nutrition label."
-                                )
-                                .nnTextStyle(.subhead)
-                                .foregroundStyle(NNColor.textSecondary)
-
-                                NNButton("Enter nutrition label", variant: .secondary, size: .sm, icon: .scan) {
-                                    lastSearchedBarcode = nil
-                                    showLabelEntrySheet = true
+                    VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                        HStack {
+                            Text(trimmedDescription.isEmpty ? "Recent & staples" : "Catalog matches")
+                                .nnOverlineStyle()
+                            Spacer()
+                            if isDescriptionFocused {
+                                Button("Done") {
+                                    isDescriptionFocused = false
                                 }
+                                .font(NNFont.sans(size: 12, weight: .medium, relativeTo: .caption))
+                                .foregroundStyle(NNColor.textSecondary)
+                                .buttonStyle(.plain)
                             }
                         }
-                    } else {
-                        NNCard(padding: .none) {
+
+                        if visibleResults.isEmpty {
+                            Text(
+                                trimmedDescription.isEmpty
+                                    ? "No saved foods yet. Tap Custom item or Estimate with AI above."
+                                    : "No catalog match. Tap Estimate with AI or Custom item above."
+                            )
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+                            .padding(.vertical, 4)
+                        } else {
                             VStack(spacing: 0) {
-                                ForEach(Array(searchResults.enumerated()), id: \.element.id) { index, item in
-                                    let serving = defaultServing(for: item)
-                                    let servingKcal = item.nutrition(for: serving, quantity: 1.0).caloriesKcal
+                                ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, food in
+                                    let serving = defaultServing(for: food)
+                                    let servingKcal = food.nutrition(for: serving, quantity: 1.0).caloriesKcal
                                     NNListRow(
-                                        title: item.name,
-                                        subtitle: NNFormatting.metadataLine(item.brand, serving.label),
+                                        title: food.name,
+                                        subtitle: NNFormatting.metadataLine(food.brand, serving.label),
                                         value: NNFormatting.kcalWithUnit(servingKcal),
                                         monospacedValue: true,
                                         chevron: true,
                                         showSeparator: index > 0,
                                         action: {
-                                            onSelectFood(
+                                            isDescriptionFocused = false
+                                            activeComposerSheet = .serving(
                                                 ServingSelectionContext(
-                                                    foodItem: item,
-                                                    mealType: selectedMealType,
-                                                    captureMethod: .manualDB
+                                                    foodItem: food,
+                                                    mealType: mealType,
+                                                    captureMethod: .manualDB,
+                                                    eatenAt: eatenAt
                                                 )
                                             )
                                         }
                                     )
                                 }
                             }
+                            .background(
+                                NNColor.fill1.opacity(0.6),
+                                in: RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous))
                         }
                     }
                 }
             }
-            .padding(.horizontal, NNSpacing.screenMargin)
-            .padding(.top, NNSpacing.s2)
-            .padding(.bottom, NNSpacing.s8)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .task(id: searchQuery) {
-            await performDebouncedSearch(query: searchQuery)
         }
     }
 
-    private func estimateWithAIButton(query: String) -> some View {
-        Button {
-            Task {
-                await estimateTextMeal(query)
+    private var estimatingShimmerBlock: some View {
+        VStack(alignment: .leading, spacing: NNSpacing.s2) {
+            HStack(spacing: NNSpacing.s2) {
+                NNIconView(.sparkle, size: 15, weight: .fill, color: NNColor.accentText)
+                Text("Estimating meal")
+                    .nnTextStyle(.subhead)
+                    .foregroundStyle(NNColor.textPrimary)
             }
-        } label: {
-            HStack(spacing: NNSpacing.s3) {
-                NNIconView(.sparkle, size: 22, weight: .fill, color: NNColor.accentText)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(isEstimatingText ? "Estimating\u{2026}" : "Estimate \"\(query)\" with AI")
-                        .nnTextStyle(.headline)
-                        .foregroundStyle(NNColor.textPrimary)
-                        .lineLimit(1)
-
-                    Text("Break down items, portions, and macros from your description")
-                        .nnTextStyle(.footnote)
-                        .foregroundStyle(NNColor.textSecondary)
-                        .lineLimit(2)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isEstimatingText {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    NNIconView(.chevronRight, size: 14, weight: .bold, color: NNColor.accentText)
-                }
-            }
-            .padding(.vertical, 14)
-            .padding(.horizontal, NNSpacing.s4)
-            .background(
-                NNColor.accentSoft,
-                in: RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
-            )
+            shimmerBar(widthFraction: 0.82)
+            shimmerBar(widthFraction: 0.60)
         }
-        .buttonStyle(NNPressScaleButtonStyle(scale: 0.985))
-        .disabled(isEstimatingText)
-    }
-
-    // MARK: - Actions
-
-    private func toggleHint(_ hint: String) {
-        if let index = selectedHints.firstIndex(of: hint) {
-            selectedHints.remove(at: index)
-        } else {
-            selectedHints.append(hint)
-        }
-    }
-
-    private func captureFromCamera() async {
-        guard !isAnalyzingPhoto, !isSavingPending else { return }
-        photoErrorMessage = nil
-        let jpeg = await cameraController.capturePhoto()
-        await processCapturedJPEG(jpeg)
-    }
-
-    private func handlePickedLibraryItem(_ item: PhotosPickerItem) async {
-        defer { pickedPhotoItem = nil }
-        guard let rawData = try? await item.loadTransferable(type: Data.self),
-              !rawData.isEmpty
-        else {
-            photoErrorMessage = "Could not load the selected photo."
-            return
-        }
-
-        let jpegData: Data
-        if let uiImage = UIImage(data: rawData),
-           let converted = uiImage.jpegData(compressionQuality: 0.85)
-        {
-            jpegData = converted
-        } else {
-            jpegData = rawData
-        }
-
-        await processCapturedJPEG(jpegData)
-    }
-
-    private func processCapturedJPEG(_ jpegData: Data) async {
-        capturedPreviewJPEG = jpegData
-        photoErrorMessage = nil
-
-        if store.isOffline {
-            await savePendingPhotoMeal(jpegData: jpegData)
-            return
-        }
-
-        isAnalyzingPhoto = true
-        defer { isAnalyzingPhoto = false }
-
-        do {
-            let response = try await store.analyzePhoto(
-                jpegData: jpegData,
-                hint: activeHint,
-                mealTypeHint: selectedMealType
-            )
-            var draft = ReviewDraft.from(
-                response: response,
-                photoJPEGData: jpegData,
-                captureMethod: .photoAI,
-                hint: activeHint
-            )
-            if response.suggestedMealType == nil {
-                draft.mealType = selectedMealType
-            }
-            onOpenReview(draft)
-        } catch {
-            photoErrorMessage = error.localizedDescription
-        }
-    }
-
-    private func savePendingPhotoMeal(jpegData: Data) async {
-        guard !isSavingPending else { return }
-        isSavingPending = true
-        defer { isSavingPending = false }
-
-        let mealId = UUID()
-        AppPhotoStorage.savePhoto(jpegData, forMealId: mealId)
-
-        let meal = Meal(
-            id: mealId,
-            localDate: store.selectedLocalDate,
-            eatenAt: Date(),
-            timezoneId: TimeZone.current.identifier,
-            mealType: selectedMealType,
-            title: "Pending plate",
-            notes: activeHint,
-            captureMethod: .photoAI,
-            aiStatus: .pending,
-            items: []
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            NNColor.fill1,
+            in: RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous)
         )
+    }
 
-        do {
-            try await store.logMeal(meal)
-            onSavedPendingMeal(meal)
-        } catch {
-            photoErrorMessage = error.localizedDescription
+    private func shimmerBar(widthFraction: CGFloat) -> some View {
+        GeometryReader { proxy in
+            Capsule()
+                .fill(NNColor.fill2)
+                .nnShimmer(baseColor: NNColor.fill1, highlightColor: NNColor.fill2)
+                .clipShape(Capsule())
+                .frame(width: proxy.size.width * widthFraction)
+        }
+        .frame(height: 12)
+    }
+
+    // MARK: - Card 3: Optional Context (Multi-Photo & Multi-Barcode)
+
+    private var optionalContextCard: some View {
+        NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                HStack(alignment: .center, spacing: NNSpacing.s2) {
+                    Text("Optional context \u{00B7} Photos & barcodes")
+                        .nnOverlineStyle()
+                    Spacer(minLength: 8)
+                    if !photos.isEmpty {
+                        NNBadge(
+                            photos.count == 1 ? "1 photo" : "\(photos.count) photos",
+                            tone: .neutral,
+                            icon: .image
+                        )
+                    }
+                }
+
+                if !photos.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: NNSpacing.s2) {
+                            ForEach(photos) { attachment in
+                                ZStack(alignment: .topTrailing) {
+                                    NNMealPhoto(
+                                        imageData: attachment.jpegData,
+                                        size: 76,
+                                        cornerRadius: NNRadius.r16
+                                    )
+
+                                    Button {
+                                        removePhoto(id: attachment.id)
+                                    } label: {
+                                        NNIconView(.close, size: 10, weight: .bold, color: NNColor.onPhoto)
+                                            .frame(width: 22, height: 22)
+                                            .background(Color.black.opacity(0.65), in: Circle())
+                                            .padding(4)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove photo")
+                                }
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                HStack(spacing: NNSpacing.s2) {
+                    NNButton("Add photo", variant: .secondary, size: .sm, icon: .camera, fullWidth: true) {
+                        isDescriptionFocused = false
+                        activeCaptureModal = .camera(autoDismissOnFirstSnap: false)
+                    }
+
+                    PhotosPicker(
+                        selection: $selectedPhotoItems,
+                        maxSelectionCount: 6,
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        HStack(spacing: 6) {
+                            NNIconView(.photoLibrary, size: 16, weight: .bold, color: NNColor.textPrimary)
+                            Text("Photo library")
+                                .font(NNFont.sans(size: 14, weight: .semibold, relativeTo: .callout))
+                                .tracking(-0.01 * 14)
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(NNColor.textPrimary)
+                        .padding(.horizontal, 14)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: NNSpacing.controlSm)
+                        .background(NNColor.fill1, in: Capsule())
+                    }
+                    .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
+                    .accessibilityLabel("Choose from photo library")
+                }
+
+                HStack(spacing: NNSpacing.s2) {
+                    NNButton("Scan barcode", variant: .secondary, size: .sm, icon: .barcode, fullWidth: true) {
+                        isDescriptionFocused = false
+                        activeCaptureModal = .barcode
+                    }
+
+                    if activeBarcodeItemCount > 0 {
+                        NNBadge(
+                            "\(activeBarcodeItemCount) scanned",
+                            tone: .info,
+                            icon: .barcode
+                        )
+                    }
+                }
+            }
         }
     }
 
-    private func handleBarcodeLookup(_ code: String) async {
-        let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty, !isLookingUpBarcode else { return }
+    // MARK: - Card 4: Items in This Meal & Sauces
 
-        lastSearchedBarcode = cleaned
-        barcodeBannerTitle = nil
-        barcodeBannerMessage = nil
-        isLookingUpBarcode = true
-        defer { isLookingUpBarcode = false }
+    private var warningsBanner: some View {
+        NNBanner(
+            tone: .info,
+            icon: .info,
+            title: "Estimate note",
+            message: combinedWarnings.joined(separator: " ")
+        )
+    }
 
-        do {
-            let result = try await store.lookupBarcode(cleaned)
-            if result.found, let item = result.foodItem {
-                onSelectFood(
-                    ServingSelectionContext(
-                        foodItem: item,
-                        mealType: selectedMealType,
-                        captureMethod: .barcode
+    private var dualPaneTotalsCard: some View {
+        let totals = totalNutrition
+
+        return NNCard(padding: .lg) {
+            VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(NNFormatting.kcal(totals.caloriesKcal))
+                            .nnTextStyle(.numLg)
+                            .foregroundStyle(NNColor.textPrimary)
+                        Text("kcal")
+                            .nnTextStyle(.subhead)
+                            .foregroundStyle(NNColor.textSecondary)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    NNMacroLine(
+                        protein: totals.proteinG,
+                        carbs: totals.carbsG,
+                        fat: totals.fatG,
+                        size: .md
                     )
-                )
-            } else {
-                barcodeBannerTitle = "Not found in database"
-                barcodeBannerMessage = "No product matched barcode \(cleaned). Enter the nutrition label to log it now."
+                }
+
+                HStack(spacing: 14) {
+                    NNMacroBar(
+                        macro: .protein,
+                        value: totals.proteinG,
+                        target: Double(store.targets.proteinG)
+                    )
+                    NNMacroBar(
+                        macro: .carbs,
+                        value: totals.carbsG,
+                        target: Double(store.targets.carbsG)
+                    )
+                    NNMacroBar(
+                        macro: .fat,
+                        value: totals.fatG,
+                        target: Double(store.targets.fatG)
+                    )
+                }
             }
-        } catch {
-            barcodeBannerTitle = "Couldn't look up barcode"
-            barcodeBannerMessage = error.localizedDescription
+        }
+    }
+
+    private var itemsSection: some View {
+        let totals = totalNutrition
+
+        return VStack(alignment: .leading, spacing: NNSpacing.s2) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(items.isEmpty ? "Items" : "Items \u{00B7} \(items.count)")
+                    .nnOverlineStyle()
+                Spacer()
+                if !items.isEmpty {
+                    Text("Tap to adjust or edit")
+                        .nnOverlineStyle()
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if items.isEmpty {
+                NNCard(tone: .outline, padding: .md) {
+                    VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                        HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                Text("0")
+                                    .nnTextStyle(.numMd)
+                                    .foregroundStyle(NNColor.textPrimary)
+                                Text("kcal")
+                                    .nnTextStyle(.footnote)
+                                    .foregroundStyle(NNColor.textSecondary)
+                            }
+                            Spacer(minLength: 8)
+                            NNMacroLine(protein: 0, carbs: 0, fat: 0, size: .sm)
+                        }
+
+                        Text("Add items by searching above, scanning a barcode, entering a custom item, or estimating with AI.")
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } else {
+                NNCard(padding: .none) {
+                    VStack(spacing: 0) {
+                        if !layoutClass.isDualPane {
+                            HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                    Text(NNFormatting.kcal(totals.caloriesKcal))
+                                        .nnTextStyle(.numLg)
+                                        .foregroundStyle(NNColor.textPrimary)
+                                    Text("kcal")
+                                        .nnTextStyle(.subhead)
+                                        .foregroundStyle(NNColor.textSecondary)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                NNMacroLine(
+                                    protein: totals.proteinG,
+                                    carbs: totals.carbsG,
+                                    fat: totals.fatG,
+                                    size: .md
+                                )
+                            }
+                            .padding(.horizontal, NNSpacing.s4)
+                            .padding(.vertical, 14)
+
+                            Rectangle()
+                                .fill(NNColor.borderHairline)
+                                .frame(height: 1)
+                        }
+
+                        ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            VStack(spacing: 0) {
+                                NNFoodItemRow(
+                                    name: item.displayName,
+                                    serving: item.portionSubtitle,
+                                    kcal: item.baseNutrition.caloriesKcal,
+                                    confidence: item.confidence,
+                                    multiplier: item.portionMultiplier,
+                                    onMultiplier: { newMultiplier in
+                                        updateMultiplier(for: item.id, multiplier: newMultiplier)
+                                    },
+                                    expanded: expandedItemID == item.id,
+                                    onToggle: {
+                                        expandedItemID = (expandedItemID == item.id) ? nil : item.id
+                                    },
+                                    showSeparator: index > 0
+                                )
+
+                                if expandedItemID == item.id {
+                                    HStack(spacing: NNSpacing.s2) {
+                                        NNButton("Edit", variant: .ghost, size: .sm, icon: .manual) {
+                                            activeComposerSheet = .editItem(item)
+                                        }
+                                        NNButton("Remove", variant: .ghost, size: .sm, icon: .trash) {
+                                            removeItem(id: item.id)
+                                        }
+                                        Spacer(minLength: 4)
+                                        NNMacroLine(
+                                            protein: item.scaledNutrition.proteinG,
+                                            carbs: item.scaledNutrition.carbsG,
+                                            fat: item.scaledNutrition.fatG,
+                                            size: .sm
+                                        )
+                                    }
+                                    .padding(.horizontal, NNSpacing.s4)
+                                    .padding(.leading, -8)
+                                    .padding(.top, -10)
+                                    .padding(.bottom, 12)
+                                    .transition(.opacity)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var saucesSection: some View {
+        NNCard(padding: .none) {
+            VStack(spacing: 0) {
+                Button {
+                    withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
+                        isSaucesExpanded.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 10) {
+                        Text("Sauces, oils & seasonings")
+                            .nnTextStyle(.headline)
+                            .foregroundStyle(NNColor.textPrimary)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        Text(
+                            NNFormatting.extrasSummary(
+                                count: includedSauceCount,
+                                addedKcal: includedSauceKcal
+                            )
+                        )
+                        .nnTextStyle(.numSm)
+                        .foregroundStyle(NNColor.textSecondary)
+
+                        NNIconView(
+                            isSaucesExpanded ? .caretUp : .caretDown,
+                            size: 13,
+                            weight: .bold,
+                            color: NNColor.textTertiary
+                        )
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, NNSpacing.s4)
+                    .frame(minHeight: 56)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Sauces, oils and seasonings")
+
+                if isSaucesExpanded {
+                    Rectangle()
+                        .fill(NNColor.borderHairline)
+                        .frame(height: 1)
+                        .padding(.horizontal, NNSpacing.s4)
+
+                    VStack(spacing: 0) {
+                        ForEach(sauces) { sauce in
+                            NNCheckbox(
+                                isChecked: bindingForSauce(id: sauce.id),
+                                label: sauce.name,
+                                description: sauce.estimatedGrams.map { "~\(NNFormatting.grams($0))" },
+                                trailing: "+\(NNFormatting.kcal(sauce.nutrition.caloriesKcal))",
+                                dimUnchecked: true
+                            )
+                        }
+                    }
+                    .padding(.horizontal, NNSpacing.s4)
+                    .padding(.vertical, NNSpacing.s2)
+                    .transition(.opacity)
+                }
+            }
+        }
+    }
+
+    // MARK: - Card 5: Notes
+
+    private var notesCard: some View {
+        NNCard(padding: .md) {
+            VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                Text("Notes")
+                    .nnOverlineStyle()
+
+                TextField(
+                    "",
+                    text: $notes,
+                    prompt: Text("Optional notes (cooking oil, restaurant, context)").foregroundStyle(NNColor.textTertiary),
+                    axis: .vertical
+                )
+                .nnTextStyle(.body)
+                .foregroundStyle(NNColor.textPrimary)
+                .lineLimit(2...5)
+                .textFieldStyle(.plain)
+                .padding(12)
+                .background(NNColor.fill1, in: RoundedRectangle(cornerRadius: NNRadius.r16, style: .continuous))
+                .accessibilityLabel("Meal notes")
+            }
+        }
+    }
+
+    // MARK: - Bottom Save Bar
+
+    private var saveFooterBar: some View {
+        VStack(spacing: 0) {
+            NNButton(
+                saveButtonTitle,
+                variant: .accent,
+                size: .lg,
+                fullWidth: true,
+                loading: isSaving
+            ) {
+                Task {
+                    await saveMeal()
+                }
+            }
+            .disabled(!canSave || isSaving || isEstimatingAI)
+        }
+        .padding(.horizontal, NNSpacing.screenMargin)
+        .padding(.top, NNSpacing.s3)
+        .padding(.bottom, NNSpacing.s4)
+        .background(NNColor.bgApp)
+    }
+
+    // MARK: - Modal & Sheet Builders
+
+    @ViewBuilder
+    private func captureModalContent(for modal: CaptureModal) -> some View {
+        switch modal {
+        case let .camera(autoDismissOnFirstSnap):
+            ComposerCameraModal(
+                controller: cameraController,
+                attachedPhotos: photos,
+                autoDismissOnFirstSnap: autoDismissOnFirstSnap,
+                onCapturedPhotos: { jpegs, shouldDismiss in
+                    guard !jpegs.isEmpty else { return }
+                    photos.append(contentsOf: jpegs.map { MealPhotoAttachment(jpegData: $0) })
+                    aiErrorMessage = nil
+                    if shouldDismiss {
+                        activeCaptureModal = nil
+                    }
+                },
+                onClose: {
+                    activeCaptureModal = nil
+                }
+            )
+
+        case .barcode:
+            ComposerBarcodeModal(
+                store: store,
+                onFoundFood: { foodItem in
+                    pendingSheet = .serving(
+                        ServingSelectionContext(
+                            foodItem: foodItem,
+                            mealType: mealType,
+                            captureMethod: .barcode,
+                            eatenAt: eatenAt
+                        )
+                    )
+                    activeCaptureModal = nil
+                },
+                onOpenLabelEntry: { barcode in
+                    pendingSheet = .labelEntry(barcode: barcode)
+                    activeCaptureModal = nil
+                },
+                onClose: {
+                    activeCaptureModal = nil
+                }
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func composerSheetContent(for sheet: ComposerSheet) -> some View {
+        switch sheet {
+        case let .serving(context):
+            ServingSheetView(
+                store: store,
+                context: context,
+                onClose: {
+                    activeComposerSheet = nil
+                },
+                onAddItem: { entryItem in
+                    appendEntryItem(entryItem, captureMethod: context.captureMethod)
+                    activeComposerSheet = nil
+                }
+            )
+            .presentationDetents([.large])
+
+        case let .labelEntry(barcode):
+            NutritionLabelEntrySheet(
+                initialBarcode: barcode,
+                onClose: {
+                    activeComposerSheet = nil
+                },
+                onCreateFood: { createdFood in
+                    Task {
+                        try? await store.store.saveFoodItem(createdFood, enqueueSync: true)
+                        pendingSheet = .serving(
+                            ServingSelectionContext(
+                                foodItem: createdFood,
+                                mealType: mealType,
+                                captureMethod: .labelOCR,
+                                eatenAt: eatenAt
+                            )
+                        )
+                        activeComposerSheet = nil
+                    }
+                }
+            )
+            .presentationDetents([.large])
+
+        case .newItem:
+            ItemEditorSheet(
+                item: nil,
+                onSave: { created in
+                    items.append(created)
+                    expandedItemID = created.id
+                    activeComposerSheet = nil
+                },
+                onClose: {
+                    activeComposerSheet = nil
+                }
+            )
+            .presentationDetents([.large])
+
+        case let .editItem(item):
+            ItemEditorSheet(
+                item: item,
+                onSave: { updated in
+                    if let idx = items.firstIndex(where: { $0.id == updated.id }) {
+                        items[idx] = updated
+                    }
+                    activeComposerSheet = nil
+                },
+                onDelete: {
+                    let targetId = item.id
+                    activeComposerSheet = nil
+                    removeItem(id: targetId)
+                },
+                onClose: {
+                    activeComposerSheet = nil
+                }
+            )
+            .presentationDetents([.large])
+        }
+    }
+
+    // MARK: - Actions & Logic
+
+    private func handleInitialModeIfNeeded() async {
+        guard !hasHandledInitialMode, editingMeal == nil else { return }
+        hasHandledInitialMode = true
+
+        switch initialMode {
+        case .manual:
+            break
+        case .photo:
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            activeCaptureModal = .camera(autoDismissOnFirstSnap: true)
+        case .barcode:
+            try? await Task.sleep(for: .milliseconds(320))
+            guard !Task.isCancelled else { return }
+            activeCaptureModal = .barcode
+        }
+    }
+
+    private func drainPendingSheet() {
+        guard activeCaptureModal == nil, activeComposerSheet == nil, let next = pendingSheet else {
+            return
+        }
+        pendingSheet = nil
+        activeComposerSheet = next
+    }
+
+    private func appendEntryItem(_ entryItem: MealEntryItem, captureMethod: CaptureMethod) {
+        let draftItem = ReviewItemDraft.from(entryItem: entryItem)
+        items.append(draftItem)
+        expandedItemID = draftItem.id
+
+        if captureMethod == .barcode {
+            barcodeItemIds.insert(draftItem.id)
+        } else if captureMethod == .labelOCR {
+            labelItemIds.insert(draftItem.id)
+        } else {
+            // Clear short single-food search query after selecting from catalog, while preserving longer meal descriptions.
+            if !mealDescription.contains(","), !mealDescription.contains("\n"), trimmedDescription.count <= 32 {
+                mealDescription = ""
+            }
+        }
+    }
+
+    private func handlePickedLibraryItems(_ pickerItems: [PhotosPickerItem]) async {
+        defer { selectedPhotoItems = [] }
+        var added: [MealPhotoAttachment] = []
+        var failedCount = 0
+
+        for pickerItem in pickerItems {
+            if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
+               !rawData.isEmpty
+            {
+                let jpegData: Data
+                if let uiImage = UIImage(data: rawData),
+                   let converted = uiImage.jpegData(compressionQuality: 0.85)
+                {
+                    jpegData = converted
+                } else {
+                    jpegData = rawData
+                }
+                added.append(MealPhotoAttachment(jpegData: jpegData))
+            } else {
+                failedCount += 1
+            }
+        }
+
+        if !added.isEmpty {
+            photos.append(contentsOf: added)
+            aiErrorMessage = nil
+        }
+        if failedCount > 0 {
+            aiErrorMessage = failedCount == 1
+                ? "Could not load one selected photo."
+                : "Could not load \(failedCount) selected photos."
+        }
+    }
+
+    private func removePhoto(id: UUID) {
+        withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
+            photos.removeAll { $0.id == id }
         }
     }
 
@@ -783,26 +1271,233 @@ public struct CaptureView: View {
         }
     }
 
-    private func estimateTextMeal(_ description: String) async {
-        guard !isEstimatingText else { return }
-        manualErrorMessage = nil
-        isEstimatingText = true
-        defer { isEstimatingText = false }
+    private func buildAIContextHint() -> String? {
+        var parts: [String] = []
+
+        if !trimmedDescription.isEmpty {
+            parts.append("Meal description: \(trimmedDescription)")
+        }
+
+        if !trimmedNotes.isEmpty {
+            parts.append("Notes: \(trimmedNotes)")
+        }
+
+        if !items.isEmpty {
+            let existingSummary = items.map { item -> String in
+                let detail = NNFormatting.metadataLine(item.brand, item.servingLabel)
+                return detail.isEmpty ? item.displayName : "\(item.displayName) (\(detail))"
+            }.joined(separator: "; ")
+            parts.append(
+                "Already logged items in this meal (do not duplicate these packaged or manual items; estimate only remaining items or combine context): \(existingSummary)"
+            )
+        }
+
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
+    }
+
+    private func runAIEstimate() async {
+        guard !isEstimatingAI, canEstimateWithAI else { return }
+        aiErrorMessage = nil
+        isEstimatingAI = true
+        defer { isEstimatingAI = false }
+
+        let combinedContext = buildAIContextHint()
 
         do {
-            let response = try await store.estimateTextMeal(description, mealTypeHint: selectedMealType)
-            var draft = ReviewDraft.from(
-                response: response,
-                photoJPEGData: nil,
-                captureMethod: .manualAI,
-                hint: description
-            )
-            if response.suggestedMealType == nil {
-                draft.mealType = selectedMealType
+            let response: AnalyzeMealResponse
+            if !photos.isEmpty {
+                response = try await store.analyzePhotos(
+                    jpegs: photos.map(\.jpegData),
+                    hint: combinedContext,
+                    mealTypeHint: mealType
+                )
+                usedPhotoAI = true
+            } else {
+                let textInput = combinedContext ?? trimmedDescription
+                response = try await store.estimateTextMeal(
+                    textInput,
+                    mealTypeHint: mealType
+                )
+                usedTextAI = true
             }
-            onOpenReview(draft)
+
+            let mergedDraft = ReviewDraft.from(
+                response: response,
+                photos: photos,
+                captureMethod: !photos.isEmpty ? .photoAI : .manualAI,
+                mealType: mealType,
+                eatenAt: eatenAt,
+                hint: combinedContext,
+                notes: trimmedNotes.isEmpty ? nil : trimmedNotes,
+                existingItems: items
+            )
+
+            let previousIds = Set(items.map(\.id))
+            items = mergedDraft.items
+
+            var existingSauceNames = Set(sauces.map { $0.name.lowercased() })
+            for sauce in mergedDraft.sauces {
+                let key = sauce.name.lowercased()
+                if existingSauceNames.insert(key).inserted {
+                    sauces.append(sauce)
+                }
+            }
+
+            if !response.warnings.isEmpty {
+                var existingWarnings = Set(aiWarnings)
+                for warning in response.warnings where existingWarnings.insert(warning).inserted {
+                    aiWarnings.append(warning)
+                }
+            }
+
+            let suggested = response.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedTitle.isEmpty, !suggested.isEmpty {
+                title = suggested
+            }
+
+            let newlyAdded = items.filter { !previousIds.contains($0.id) }
+            if let needsCheckItem = newlyAdded.first(where: \.needsCheck) {
+                expandedItemID = needsCheckItem.id
+            } else if expandedItemID == nil {
+                expandedItemID = newlyAdded.first?.id
+            }
         } catch {
-            manualErrorMessage = error.localizedDescription
+            aiErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func updateMultiplier(for id: UUID, multiplier: Double) {
+        guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
+        items[idx].portionMultiplier = multiplier
+    }
+
+    private func removeItem(id: UUID) {
+        withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
+            items.removeAll { $0.id == id }
+            barcodeItemIds.remove(id)
+            labelItemIds.remove(id)
+            if expandedItemID == id {
+                expandedItemID = nil
+            }
+        }
+    }
+
+    private func bindingForSauce(id: UUID) -> Binding<Bool> {
+        Binding(
+            get: {
+                sauces.first(where: { $0.id == id })?.isIncluded ?? false
+            },
+            set: { newValue in
+                guard let idx = sauces.firstIndex(where: { $0.id == id }) else { return }
+                sauces[idx].isIncluded = newValue
+            }
+        )
+    }
+
+    private func resolvedTitleForSave() -> String {
+        if !trimmedTitle.isEmpty {
+            return trimmedTitle
+        }
+        if items.count == 1 {
+            return items[0].displayName
+        }
+        if items.count == 2 {
+            return "\(items[0].displayName) & \(items[1].displayName)"
+        }
+        if items.count > 2 {
+            return "\(items[0].displayName) + \(items.count - 1) more"
+        }
+        if !trimmedDescription.isEmpty {
+            let firstLine = trimmedDescription
+                .components(separatedBy: .newlines)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmedDescription
+            if firstLine.count <= 48 {
+                return firstLine
+            }
+            return String(firstLine.prefix(47)).trimmingCharacters(in: .whitespaces) + "\u{2026}"
+        }
+        if !photos.isEmpty {
+            return "Pending plate"
+        }
+        return mealType.displayName
+    }
+
+    private func resolvedNotesForSave(resolvedTitle: String) -> String? {
+        if !trimmedNotes.isEmpty {
+            return trimmedNotes
+        }
+        if items.isEmpty && !trimmedDescription.isEmpty && trimmedDescription != resolvedTitle {
+            return trimmedDescription
+        }
+        return nil
+    }
+
+    private func saveMeal() async {
+        guard !isSaving, canSave else { return }
+        isSaving = true
+        saveErrorMessage = nil
+        defer { isSaving = false }
+
+        let finalTitle = resolvedTitleForSave()
+        let finalNotes = resolvedNotesForSave(resolvedTitle: finalTitle)
+        let captureMethod = resolvedCaptureMethod
+
+        let draft = ReviewDraft(
+            editingMealId: editingMeal?.id,
+            originalCreatedAt: editingMeal?.createdAt,
+            title: finalTitle,
+            mealType: mealType,
+            eatenAt: eatenAt,
+            captureMethod: captureMethod,
+            photos: photos,
+            items: items,
+            sauces: sauces,
+            warnings: aiWarnings,
+            userHint: trimmedDescription.isEmpty ? nil : trimmedDescription,
+            notes: finalNotes
+        )
+
+        var meal = draft.toMeal(
+            localDate: NomNomAppStore.localDateString(for: eatenAt),
+            eatenAt: eatenAt,
+            mealId: editingMeal?.id
+        )
+
+        if meal.items.isEmpty && !photos.isEmpty {
+            meal.aiStatus = .pending
+        } else if usedPhotoAI || usedTextAI {
+            meal.aiStatus = .analyzed
+        } else {
+            meal.aiStatus = .none
+        }
+
+        AppPhotoStorage.savePhotos(
+            photos,
+            forMealId: meal.id,
+            previousPhotoIds: originalPhotoIds
+        )
+
+        do {
+            if isEditing {
+                try await store.updateMeal(meal)
+            } else {
+                try await store.logMeal(meal)
+            }
+
+            Task {
+                if store.isSignedIn && !store.isOffline {
+                    _ = try? await store.syncNow()
+                }
+            }
+
+            if meal.aiStatus == .pending {
+                onSavedPendingMeal(meal)
+            } else {
+                onSavedMeal(meal)
+            }
+        } catch {
+            saveErrorMessage = error.localizedDescription
         }
     }
 
@@ -814,5 +1509,344 @@ public struct CaptureView: View {
             return first
         }
         return ServingOption(label: "100 g", gramWeight: 100, isDefault: true)
+    }
+
+    private static func defaultEatenAt(selectedDate: Date, now: Date) -> Date {
+        let calendar = Calendar.current
+        if calendar.isDate(selectedDate, inSameDayAs: now) {
+            return now
+        }
+        var dateComponents = calendar.dateComponents([.year, .month, .day], from: selectedDate)
+        let timeComponents = calendar.dateComponents([.hour, .minute, .second], from: now)
+        dateComponents.hour = timeComponents.hour
+        dateComponents.minute = timeComponents.minute
+        dateComponents.second = timeComponents.second
+        return calendar.date(from: dateComponents) ?? now
+    }
+}
+
+// MARK: - Modal & Sheet Descriptors
+
+private enum CaptureModal: Identifiable {
+    case camera(autoDismissOnFirstSnap: Bool)
+    case barcode
+
+    var id: String {
+        switch self {
+        case let .camera(autoDismiss): "camera-\(autoDismiss)"
+        case .barcode: "barcode"
+        }
+    }
+}
+
+private enum ComposerSheet: Identifiable {
+    case serving(ServingSelectionContext)
+    case labelEntry(barcode: String?)
+    case newItem
+    case editItem(ReviewItemDraft)
+
+    var id: String {
+        switch self {
+        case let .serving(context): "serving-\(context.id.uuidString)"
+        case let .labelEntry(barcode): "label-\(barcode ?? "none")"
+        case .newItem: "new-item"
+        case let .editItem(item): "edit-\(item.id.uuidString)"
+        }
+    }
+}
+
+// MARK: - Camera Attachment Modal
+
+private struct ComposerCameraModal: View {
+    let controller: CameraCaptureController
+    let attachedPhotos: [MealPhotoAttachment]
+    let autoDismissOnFirstSnap: Bool
+    let onCapturedPhotos: ([Data], Bool) -> Void
+    let onClose: () -> Void
+
+    @State private var isCapturing: Bool = false
+    @State private var pickedLibraryItems: [PhotosPickerItem] = []
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            CameraPreviewView(controller: controller)
+
+            VStack(spacing: 0) {
+                HStack(spacing: NNSpacing.s3) {
+                    NNIconButton(
+                        icon: .close,
+                        label: "Close camera",
+                        variant: .glass,
+                        size: 40,
+                        action: onClose
+                    )
+
+                    Spacer(minLength: 0)
+
+                    if !attachedPhotos.isEmpty {
+                        Text(attachedPhotos.count == 1 ? "1 photo attached" : "\(attachedPhotos.count) photos attached")
+                            .nnTextStyle(.caption)
+                            .foregroundStyle(NNColor.onPhoto)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .overlay(Capsule().fill(Color.black.opacity(0.35)))
+                            .environment(\.colorScheme, .dark)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if !controller.isSimulatorFallback {
+                        NNIconButton(
+                            icon: controller.isFlashEnabled ? .flash : .flashOff,
+                            label: controller.isFlashEnabled ? "Turn flash off" : "Turn flash on",
+                            variant: .glass,
+                            size: 40,
+                            weight: controller.isFlashEnabled ? .fill : .regular
+                        ) {
+                            controller.toggleFlash()
+                        }
+                    } else {
+                        Color.clear
+                            .frame(width: 40, height: 40)
+                    }
+                }
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.top, NNSpacing.s2)
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 0) {
+                    PhotosPicker(
+                        selection: $pickedLibraryItems,
+                        maxSelectionCount: 6,
+                        matching: .images,
+                        photoLibrary: .shared()
+                    ) {
+                        NNIconView(.photoLibrary, size: 22, weight: .regular, color: NNColor.onPhoto)
+                            .frame(width: 48, height: 48)
+                            .background {
+                                Circle()
+                                    .fill(.ultraThinMaterial)
+                                    .overlay(Circle().fill(NNColor.glassFill))
+                            }
+                            .environment(\.colorScheme, .dark)
+                    }
+                    .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.iconPressScale))
+                    .accessibilityLabel("Photo library")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    Button {
+                        Task {
+                            await captureNow()
+                        }
+                    } label: {
+                        ZStack {
+                            Circle()
+                                .strokeBorder(NNColor.onPhoto, lineWidth: 3.5)
+                                .frame(width: NNSpacing.shutter, height: NNSpacing.shutter)
+
+                            Circle()
+                                .fill(NNColor.accent)
+                                .frame(width: NNSpacing.shutter - 12, height: NNSpacing.shutter - 12)
+                        }
+                        .contentShape(Circle())
+                    }
+                    .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
+                    .disabled(isCapturing)
+                    .accessibilityLabel("Take photo")
+
+                    Group {
+                        if !attachedPhotos.isEmpty {
+                            Button(action: onClose) {
+                                HStack(spacing: 6) {
+                                    if let latest = attachedPhotos.last {
+                                        NNMealPhoto(
+                                            imageData: latest.jpegData,
+                                            size: 28,
+                                            cornerRadius: NNRadius.r8
+                                        )
+                                    }
+                                    Text("Done")
+                                        .font(NNFont.sans(size: 14, weight: .semibold, relativeTo: .callout))
+                                        .foregroundStyle(NNColor.stone950)
+                                }
+                                .padding(.leading, 6)
+                                .padding(.trailing, 14)
+                                .frame(height: 40)
+                                .background(NNColor.stone0, in: Capsule())
+                            }
+                            .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
+                            .accessibilityLabel("Done adding photos")
+                        } else {
+                            Color.clear
+                                .frame(width: 48, height: 48)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.bottom, NNSpacing.s6)
+            }
+        }
+        .background(NNColor.viewfinder.ignoresSafeArea())
+        .onChange(of: pickedLibraryItems) { _, newItems in
+            guard !newItems.isEmpty else { return }
+            Task {
+                await handlePickedItems(newItems)
+            }
+        }
+    }
+
+    private func captureNow() async {
+        guard !isCapturing else { return }
+        isCapturing = true
+        defer { isCapturing = false }
+
+        let jpeg = await controller.capturePhoto()
+        onCapturedPhotos([jpeg], autoDismissOnFirstSnap)
+    }
+
+    private func handlePickedItems(_ items: [PhotosPickerItem]) async {
+        defer { pickedLibraryItems = [] }
+        var jpegs: [Data] = []
+        for item in items {
+            if let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty {
+                let jpeg: Data
+                if let uiImage = UIImage(data: raw),
+                   let converted = uiImage.jpegData(compressionQuality: 0.85)
+                {
+                    jpeg = converted
+                } else {
+                    jpeg = raw
+                }
+                jpegs.append(jpeg)
+            }
+        }
+        if !jpegs.isEmpty {
+            onCapturedPhotos(jpegs, true)
+        }
+    }
+}
+
+// MARK: - Barcode Scanner Modal
+
+private struct ComposerBarcodeModal: View {
+    let store: NomNomAppStore
+    let onFoundFood: (FoodItem) -> Void
+    let onOpenLabelEntry: (String?) -> Void
+    let onClose: () -> Void
+
+    @State private var isLookingUp: Bool = false
+    @State private var bannerTitle: String?
+    @State private var bannerMessage: String?
+    @State private var lastSearchedBarcode: String?
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            BarcodeScannerView(
+                isScanning: !isLookingUp && bannerTitle == nil,
+                isLookingUp: isLookingUp,
+                onDetectedBarcode: { code in
+                    Task {
+                        await lookupBarcode(code)
+                    }
+                },
+                onOpenLabelEntry: {
+                    onOpenLabelEntry(lastSearchedBarcode)
+                }
+            )
+
+            VStack(spacing: 0) {
+                HStack(spacing: NNSpacing.s3) {
+                    NNIconButton(
+                        icon: .close,
+                        label: "Close scanner",
+                        variant: .glass,
+                        size: 40,
+                        action: onClose
+                    )
+
+                    Spacer(minLength: 0)
+
+                    Text("Scan barcode")
+                        .nnTextStyle(.headline)
+                        .foregroundStyle(NNColor.onPhoto)
+
+                    Spacer(minLength: 0)
+
+                    Color.clear
+                        .frame(width: 40, height: 40)
+                }
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.top, NNSpacing.s2)
+
+                Spacer(minLength: 0)
+
+                if let bannerTitle, let bannerMessage {
+                    VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                        NNBanner(
+                            tone: .info,
+                            icon: .info,
+                            title: bannerTitle,
+                            message: bannerMessage
+                        )
+
+                        HStack(spacing: NNSpacing.s2) {
+                            NNButton(
+                                "Enter nutrition label",
+                                variant: .accent,
+                                size: .sm,
+                                icon: .scan,
+                                fullWidth: true
+                            ) {
+                                let code = lastSearchedBarcode
+                                self.bannerTitle = nil
+                                self.bannerMessage = nil
+                                onOpenLabelEntry(code)
+                            }
+
+                            NNButton("Dismiss", variant: .secondary, size: .sm) {
+                                self.bannerTitle = nil
+                                self.bannerMessage = nil
+                            }
+                        }
+                    }
+                    .padding(NNSpacing.s3)
+                    .background(
+                        NNColor.surfaceCard,
+                        in: RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous)
+                    )
+                    .nnShadow(.float)
+                    .padding(.horizontal, NNSpacing.screenMargin)
+                    .padding(.bottom, NNSpacing.s6)
+                }
+            }
+        }
+        .background(NNColor.viewfinder.ignoresSafeArea())
+    }
+
+    private func lookupBarcode(_ code: String) async {
+        let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty, !isLookingUp else { return }
+
+        lastSearchedBarcode = cleaned
+        bannerTitle = nil
+        bannerMessage = nil
+        isLookingUp = true
+        defer { isLookingUp = false }
+
+        do {
+            let result = try await store.lookupBarcode(cleaned)
+            if result.found, let item = result.foodItem {
+                onFoundFood(item)
+            } else {
+                bannerTitle = "Not found in database"
+                bannerMessage = "No product matched barcode \(cleaned). Enter the nutrition label to add it to this meal."
+            }
+        } catch {
+            bannerTitle = "Couldn't look up barcode"
+            bannerMessage = error.localizedDescription
+        }
     }
 }
