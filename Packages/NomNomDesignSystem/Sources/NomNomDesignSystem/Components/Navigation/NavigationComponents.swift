@@ -280,15 +280,19 @@ public enum NNCaptureDockPrimary: Sendable, Hashable {
     case camera
     /// Manual/compose-first primary button (`+`) flanked by Photo and Barcode.
     case manual
+    /// Unified single-button floating pill CTA (`+ Log meal`).
+    case unified
 }
 
 /// Floating translucent pill capture dock matching `design-system/components/navigation/CaptureDock.jsx`.
 ///
-/// The MVP has no tab bar: the bottom of Today belongs to the floating persimmon primary action flanked by two quick-entry actions.
-/// Pass `compact: true` on iPhone Duo Folded (5.4") for the 60pt primary circle and 52pt side targets.
+/// The MVP has no tab bar: the bottom of Today belongs to either the floating persimmon primary action flanked by
+/// two quick-entry actions, or the unified single-button pill CTA (`NNCaptureDockPrimary.unified`).
+/// Pass `compact: true` on iPhone Duo Folded (5.4") for tighter vertical sizing.
 public struct NNCaptureDock: View {
     public let compact: Bool
     public let primary: NNCaptureDockPrimary
+    public let unifiedLabel: String
     public let onBarcode: () -> Void
     public let onSnap: () -> Void
     public let onManual: () -> Void
@@ -302,9 +306,23 @@ public struct NNCaptureDock: View {
     ) {
         self.compact = compact
         self.primary = primary
+        self.unifiedLabel = "Log meal"
         self.onBarcode = onBarcode
         self.onSnap = onSnap
         self.onManual = onManual
+    }
+
+    public init(
+        compact: Bool = false,
+        label: String = "Log meal",
+        onLogMeal: @escaping () -> Void
+    ) {
+        self.compact = compact
+        self.primary = .unified
+        self.unifiedLabel = label
+        self.onBarcode = {}
+        self.onSnap = {}
+        self.onManual = onLogMeal
     }
 
     public var body: some View {
@@ -312,9 +330,12 @@ public struct NNCaptureDock: View {
         let shutterSize: CGFloat = compact ? NNSpacing.shutterCompact : NNSpacing.shutter
         let centerIconSize: CGFloat = compact ? 24 : 28
 
-        HStack(spacing: 4) {
-            switch primary {
-            case .camera:
+        switch primary {
+        case .unified:
+            unifiedBody
+
+        case .camera:
+            multiActionDock {
                 sideButton(icon: .barcode, label: "Barcode", height: sideHeight, action: onBarcode)
 
                 Button(action: onSnap) {
@@ -327,8 +348,10 @@ public struct NNCaptureDock: View {
                 .accessibilityLabel("Snap plate")
 
                 sideButton(icon: .manual, label: "Manual", height: sideHeight, action: onManual)
+            }
 
-            case .manual:
+        case .manual:
+            multiActionDock {
                 sideButton(icon: .camera, label: "Photo", height: sideHeight, action: onSnap)
 
                 Button(action: onManual) {
@@ -342,6 +365,43 @@ public struct NNCaptureDock: View {
 
                 sideButton(icon: .barcode, label: "Barcode", height: sideHeight, action: onBarcode)
             }
+        }
+    }
+
+    private var unifiedBody: some View {
+        let fontSize: CGFloat = compact ? 15 : 16
+        let iconSize: CGFloat = compact ? 16 : 18
+        let pillHeight: CGFloat = compact ? 52 : 58
+        let horizontalPadding: CGFloat = compact ? 22 : 28
+
+        return Button(action: onManual) {
+            HStack(spacing: 8) {
+                NNIconView(.plus, size: iconSize, weight: .bold, color: NNColor.onAccent)
+                Text(unifiedLabel)
+                    .font(NNFont.sans(size: fontSize, weight: .semibold, relativeTo: .callout))
+                    .tracking(-0.01 * fontSize)
+                    .foregroundStyle(NNColor.onAccent)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, horizontalPadding)
+            .frame(height: pillHeight)
+            .background(NNColor.accent, in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.shutterPressScale))
+        .accessibilityLabel(unifiedLabel)
+        .padding(compact ? 5 : 6)
+        .background {
+            Capsule()
+                .fill(.ultraThinMaterial)
+                .overlay(Capsule().fill(NNColor.surfaceChrome))
+        }
+        .nnShadow(.float)
+    }
+
+    private func multiActionDock<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 4) {
+            content()
         }
         .padding(compact ? 6 : 8)
         .background {

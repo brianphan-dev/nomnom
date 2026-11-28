@@ -490,7 +490,8 @@ public struct NNDailySummary: View {
 
 /// Logged meal row matching `design-system/components/nutrition/MealRow.jsx`.
 ///
-/// Supports offline pending AI analysis (dashed thumbnail + outlined badge) and Duo unfolded selection (`fill1`).
+/// Supports offline pending AI analysis (dashed thumbnail + outlined badge), live background AI analysis
+/// (`pending: true, analyzing: true`), and Duo unfolded selection (`fill1`).
 public struct NNMealRow: View {
     public let title: String
     public let mealType: String?
@@ -502,6 +503,7 @@ public struct NNMealRow: View {
     public let method: NNLoggingMethod
     public let photoData: Data?
     public let pending: Bool
+    public let analyzing: Bool
     public let selected: Bool
     public let onTap: () -> Void
 
@@ -516,6 +518,7 @@ public struct NNMealRow: View {
         method: NNLoggingMethod = .photoAI,
         photoData: Data? = nil,
         pending: Bool = false,
+        analyzing: Bool = false,
         selected: Bool = false,
         onTap: @escaping () -> Void
     ) {
@@ -529,6 +532,7 @@ public struct NNMealRow: View {
         self.method = method
         self.photoData = photoData
         self.pending = pending
+        self.analyzing = analyzing
         self.selected = selected
         self.onTap = onTap
     }
@@ -559,7 +563,15 @@ public struct NNMealRow: View {
 
                     HStack(spacing: 8) {
                         if pending {
-                            NNBadge("Pending AI analysis", tone: .pending, icon: .pending)
+                            if analyzing {
+                                NNBadge("Analyzing\u{2026}", tone: .accent, icon: .sparkle)
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(NNColor.accentText)
+                                    .accessibilityHidden(true)
+                            } else {
+                                NNBadge("Pending AI analysis", tone: .pending, icon: .pending)
+                            }
                         } else {
                             NNBadge(method: method)
                             NNMacroLine(protein: protein, carbs: carbs, fat: fat, size: .sm)

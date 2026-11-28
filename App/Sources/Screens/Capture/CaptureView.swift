@@ -30,14 +30,14 @@ public struct CaptureView: View {
     @State private var snackPeriod: SnackPeriod
     @State private var notes: String
     @State private var photos: [MealPhotoAttachment]
-    @State private var attachedBarcodes: [FoodItem] = []
+    @State private var attachedBarcodes: [FoodItem]
     @State private var aiUsedBarcodeIds: Set<UUID> = []
     @State private var items: [ReviewItemDraft]
     @State private var sauces: [ReviewSauceDraft]
     @State private var aiWarnings: [String] = []
 
     // Search / describe & AI estimation state
-    @State private var mealDescription: String = ""
+    @State private var mealDescription: String
     @State private var searchResults: [FoodItem] = []
     @State private var isSearchingFoods: Bool = false
     @State private var isEstimatingAI: Bool = false
@@ -91,18 +91,36 @@ public struct CaptureView: View {
         if let editingMeal {
             let tz = TimeZone(identifier: editingMeal.timezoneId) ?? .current
             let loadedPhotos = AppPhotoStorage.loadPhotos(for: editingMeal)
+            let savedPendingContext = editingMeal.aiStatus == .pending
+                ? PendingAIContextStorage.load(forMealId: editingMeal.id)
+                : nil
             let draft = ReviewDraft.from(meal: editingMeal, photos: loadedPhotos)
             let editingHasExactTime = !MealTimeSchedule.isAssumedInterval(editingMeal.eatenAt, timeZone: tz)
             let editingSnackPeriod = MealTimeSchedule.snackPeriod(for: editingMeal.eatenAt, timeZone: tz)
             self.originalPhotoIds = editingMeal.photoIds
             self.enteredAt = editingMeal.createdAt
-            self._title = State(initialValue: draft.title)
-            if editingMeal.aiStatus == .pending,
-               draft.items.isEmpty,
-               !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-               draft.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "pending plate"
-            {
-                self._mealDescription = State(initialValue: draft.title)
+            if let savedPendingContext {
+                self._title = State(initialValue: savedPendingContext.hasCustomTitle ? draft.title : "")
+                self._mealDescription = State(initialValue: savedPendingContext.description ?? "")
+                self._attachedBarcodes = State(initialValue: savedPendingContext.attachedBarcodes)
+            } else {
+                self._title = State(initialValue: draft.title)
+                let trimmedDraftTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowerTitle = trimmedDraftTitle.lowercased()
+                let isPlaceholderTitle = lowerTitle == "pending plate"
+                    || lowerTitle == "meal photo"
+                    || lowerTitle == "analyzing meal\u{2026}"
+                    || lowerTitle == "analyzing meal..."
+                if editingMeal.aiStatus == .pending,
+                   draft.items.isEmpty,
+                   !trimmedDraftTitle.isEmpty,
+                   !isPlaceholderTitle
+                {
+                    self._mealDescription = State(initialValue: draft.title)
+                } else {
+                    self._mealDescription = State(initialValue: "")
+                }
+                self._attachedBarcodes = State(initialValue: [])
             }
             self._mealType = State(initialValue: draft.mealType)
             self._eatenDate = State(initialValue: editingMeal.eatenAt)
@@ -128,6 +146,8 @@ public struct CaptureView: View {
             self.originalPhotoIds = []
             self.enteredAt = now
             self._title = State(initialValue: "")
+            self._mealDescription = State(initialValue: "")
+            self._attachedBarcodes = State(initialValue: [])
             self._mealType = State(initialValue: MealType.defaultForCurrentTime(now))
             self._eatenDate = State(initialValue: store.selectedDate)
             self._hasExactTime = State(initialValue: false)
@@ -221,7 +241,55 @@ public struct CaptureView: View {
         !trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty
     }
 
+    private var shouldQueueBackgroundAIOnCreate: Bool {
+        !isEditing
+            && (!trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty)
+            && !usedPhotoAI
+            && !usedTextAI
+    }
+
     private var aiFusionCaption: String? {
+        if !isEditing {
+            guard shouldQueueBackgroundAIOnCreate else { return nil }
+            if store.isOffline {
+                return "Offline \u{00B7} Your entry will be analyzed automatically once you're back online."
+            }
+
+            var signals: [String] = []
+            if !trimmedDescription.isEmpty {
+                signals.append("your description")
+            }
+            if !photos.isEmpty {
+                signals.append(photos.count == 1 ? "1 photo" : "\(photos.count) photos")
+            }
+            if !attachedBarcodes.isEmpty {
+                signals.append(
+                    attachedBarcodes.count == 1
+                        ? "1 barcode"
+                        : "\(attachedBarcodes.count) barcodes"
+                )
+            }
+
+            switch signals.count {
+            case 0:
+                return nil
+            case 1:
+                if !trimmedDescription.isEmpty {
+                    return "AI will estimate your meal from your description in the background after you log."
+                }
+                if !photos.isEmpty {
+                    return "AI will analyze \(signals[0]) in the background after you log."
+                }
+                return "AI will estimate serving sizes from \(signals[0]) in the background after you log."
+            case 2:
+                return "AI will combine \(signals[0]) and \(signals[1]) in the background after you log."
+            default:
+                let head = signals.dropLast().joined(separator: ", ")
+                let tail = signals.last ?? ""
+                return "AI will combine \(head), and \(tail) in the background after you log."
+            }
+        }
+
         guard !photos.isEmpty || !attachedBarcodes.isEmpty else { return nil }
         var signals: [String] = []
         if !trimmedDescription.isEmpty {
@@ -243,7 +311,7 @@ public struct CaptureView: View {
             return nil
         case 1:
             if !photos.isEmpty {
-                return "AI will analyse \(signals[0]) to estimate the meal and serving sizes."
+                return "AI will analyze \(signals[0]) to estimate the meal and serving sizes."
             }
             return "AI will use \(signals[0]) to estimate the meal and serving sizes."
         case 2:
@@ -259,10 +327,6 @@ public struct CaptureView: View {
         items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0 && !photos.isEmpty
     }
 
-    private var shouldEstimateFromFooter: Bool {
-        !isEditing && !store.isOffline && isPendingPhotoOnlySave && canEstimateWithAI
-    }
-
     private var canSave: Bool {
         !items.isEmpty
             || !attachedBarcodes.isEmpty
@@ -272,21 +336,25 @@ public struct CaptureView: View {
             || !trimmedDescription.isEmpty
     }
 
+    private var saveButtonIcon: NNIcon? {
+        shouldQueueBackgroundAIOnCreate ? .sparkle : nil
+    }
+
     private var saveButtonTitle: String {
-        let totalKcal = effectiveTotalNutritionForSave.caloriesKcal
         if isEditing {
-            if isPendingPhotoOnlySave {
+            let totalKcal = effectiveTotalNutritionForSave.caloriesKcal
+            if isPendingPhotoOnlySave || (items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0) {
                 return "Save changes"
             }
             return "Save changes \u{00B7} \(NNFormatting.kcalWithUnit(totalKcal))"
         }
-        if isPendingPhotoOnlySave {
-            return "Save photo (pending AI)"
+        if shouldQueueBackgroundAIOnCreate {
+            return "Log meal"
         }
-        if items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0 {
-            return "Save to diary"
+        if !items.isEmpty || includedSauceCount > 0 {
+            return "Log meal \u{00B7} \(NNFormatting.kcalWithUnit(totalNutrition.caloriesKcal))"
         }
-        return NNFormatting.saveButtonTitle(kcal: totalKcal)
+        return "Log meal"
     }
 
     private var combinedWarnings: [String] {
@@ -721,26 +789,36 @@ public struct CaptureView: View {
                         .padding(.horizontal, 2)
                 }
 
-                HStack(spacing: NNSpacing.s2) {
-                    NNButton("Custom item", variant: .secondary, size: .sm, icon: .plus) {
-                        isDescriptionFocused = false
-                        activeComposerSheet = .newItem
-                    }
-
-                    NNButton(
-                        isEstimatingAI ? "Estimating\u{2026}" : "Estimate with AI",
-                        variant: .primary,
-                        size: .sm,
-                        icon: .sparkle,
-                        fullWidth: true,
-                        loading: isEstimatingAI
-                    ) {
-                        isDescriptionFocused = false
-                        Task {
-                            await runAIEstimate()
+                if isEditing {
+                    HStack(spacing: NNSpacing.s2) {
+                        NNButton("Custom item", variant: .secondary, size: .sm, icon: .plus) {
+                            isDescriptionFocused = false
+                            activeComposerSheet = .newItem
                         }
+
+                        NNButton(
+                            isEstimatingAI ? "Estimating\u{2026}" : "Re-estimate with AI",
+                            variant: .secondary,
+                            size: .sm,
+                            icon: .sparkle,
+                            fullWidth: true,
+                            loading: isEstimatingAI
+                        ) {
+                            isDescriptionFocused = false
+                            Task {
+                                await runAIEstimate()
+                            }
+                        }
+                        .disabled(!canEstimateWithAI || isEstimatingAI)
                     }
-                    .disabled(!canEstimateWithAI || isEstimatingAI)
+                } else {
+                    HStack(spacing: NNSpacing.s2) {
+                        NNButton("Custom item", variant: .secondary, size: .sm, icon: .plus) {
+                            isDescriptionFocused = false
+                            activeComposerSheet = .newItem
+                        }
+                        Spacer(minLength: 0)
+                    }
                 }
 
                 if isEstimatingAI {
@@ -754,7 +832,7 @@ public struct CaptureView: View {
                         title: "Couldn't estimate meal",
                         message: aiErrorMessage
                     )
-                } else if store.isOffline && !photos.isEmpty && items.isEmpty && attachedBarcodes.isEmpty {
+                } else if isEditing && store.isOffline && !photos.isEmpty && items.isEmpty && attachedBarcodes.isEmpty {
                     NNBanner(
                         tone: .neutral,
                         icon: .cloudOffline,
@@ -784,14 +862,10 @@ public struct CaptureView: View {
                         }
 
                         if visibleResults.isEmpty {
-                            Text(
-                                trimmedDescription.isEmpty
-                                    ? "No saved foods yet. Tap Custom item or Estimate with AI above."
-                                    : "No catalog match. Tap Estimate with AI or Custom item above."
-                            )
-                            .nnTextStyle(.footnote)
-                            .foregroundStyle(NNColor.textSecondary)
-                            .padding(.vertical, 4)
+                            Text(emptyCatalogHintText)
+                                .nnTextStyle(.footnote)
+                                .foregroundStyle(NNColor.textSecondary)
+                                .padding(.vertical, 4)
                         } else {
                             VStack(spacing: 0) {
                                 ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, food in
@@ -1110,14 +1184,10 @@ public struct CaptureView: View {
                             NNMacroLine(protein: 0, carbs: 0, fat: 0, size: .sm)
                         }
 
-                        Text(
-                            !attachedBarcodes.isEmpty
-                                ? "Tap Estimate with AI to size from your description or photos, or tap Add directly on a barcode."
-                                : "Add items by searching above, scanning a barcode, entering a custom item, or estimating with AI."
-                        )
-                        .nnTextStyle(.footnote)
-                        .foregroundStyle(NNColor.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        Text(emptyItemsHintText)
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else {
@@ -1291,37 +1361,48 @@ public struct CaptureView: View {
 
     // MARK: - Bottom Save Bar
 
+    private var emptyCatalogHintText: String {
+        if isEditing {
+            return trimmedDescription.isEmpty
+                ? "No saved foods yet. Tap Custom item or Re-estimate with AI above."
+                : "No catalog match. Tap Re-estimate with AI or Custom item above."
+        }
+        return trimmedDescription.isEmpty
+            ? "No saved foods yet. Describe your meal, attach a photo or barcode, or tap Custom item."
+            : "No catalog match. Tap Log meal below to estimate with AI, or tap Custom item."
+    }
+
+    private var emptyItemsHintText: String {
+        if isEditing {
+            return !attachedBarcodes.isEmpty
+                ? "Tap Re-estimate with AI to size from your description or photos, or tap Add directly on a barcode."
+                : "Add items by searching above, scanning a barcode, entering a custom item, or re-estimating with AI."
+        }
+        if !attachedBarcodes.isEmpty {
+            return "Tap Log meal below to estimate portions in the background, or tap Add directly on a barcode."
+        }
+        if shouldQueueBackgroundAIOnCreate {
+            return "Nutrition will be estimated in the background when you tap Log meal below."
+        }
+        return "Search foods above, enter a custom item, or describe your meal with photos or barcodes."
+    }
+
     private var saveFooterBar: some View {
         VStack(spacing: 0) {
-            if shouldEstimateFromFooter {
-                NNButton(
-                    isEstimatingAI ? "Estimating\u{2026}" : "Estimate with AI",
-                    variant: .accent,
-                    size: .lg,
-                    icon: .sparkle,
-                    fullWidth: true,
-                    loading: isEstimatingAI
-                ) {
-                    isDescriptionFocused = false
-                    Task {
-                        await runAIEstimate()
-                    }
+            NNButton(
+                saveButtonTitle,
+                variant: .accent,
+                size: .lg,
+                icon: saveButtonIcon,
+                fullWidth: true,
+                loading: isSaving
+            ) {
+                isDescriptionFocused = false
+                Task {
+                    await saveMeal()
                 }
-                .disabled(isEstimatingAI || isSaving)
-            } else {
-                NNButton(
-                    saveButtonTitle,
-                    variant: .accent,
-                    size: .lg,
-                    fullWidth: true,
-                    loading: isSaving
-                ) {
-                    Task {
-                        await saveMeal()
-                    }
-                }
-                .disabled(!canSave || isSaving || isEstimatingAI)
             }
+            .disabled(!canSave || isSaving || isEstimatingAI)
         }
         .padding(.horizontal, NNSpacing.screenMargin)
         .padding(.top, NNSpacing.s3)
@@ -1819,6 +1900,28 @@ public struct CaptureView: View {
         )
     }
 
+    private func pendingTitleForBackgroundAI() -> String {
+        if !trimmedTitle.isEmpty {
+            return trimmedTitle
+        }
+        if !trimmedDescription.isEmpty {
+            let firstLine = trimmedDescription
+                .components(separatedBy: .newlines)
+                .first?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmedDescription
+            if firstLine.count <= 48 {
+                return firstLine
+            }
+            return String(firstLine.prefix(47)).trimmingCharacters(in: .whitespaces) + "\u{2026}"
+        }
+        if let firstBarcode = attachedBarcodes.first?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !firstBarcode.isEmpty
+        {
+            return firstBarcode
+        }
+        return "Meal photo"
+    }
+
     private func resolvedTitleForSave(items finalItems: [ReviewItemDraft]) -> String {
         if !trimmedTitle.isEmpty {
             return trimmedTitle
@@ -1843,7 +1946,7 @@ public struct CaptureView: View {
             return String(firstLine.prefix(47)).trimmingCharacters(in: .whitespaces) + "\u{2026}"
         }
         if !photos.isEmpty {
-            return "Pending plate"
+            return "Meal photo"
         }
         return mealType.displayName
     }
@@ -1863,6 +1966,72 @@ public struct CaptureView: View {
         isSaving = true
         saveErrorMessage = nil
         defer { isSaving = false }
+
+        if shouldQueueBackgroundAIOnCreate {
+            let effectiveEatenAt = resolvedEatenAt
+            let finalTitle = pendingTitleForBackgroundAI()
+            let finalNotes = trimmedNotes.isEmpty ? nil : trimmedNotes
+            let captureMethod: CaptureMethod = !photos.isEmpty
+                ? .photoAI
+                : (!attachedBarcodes.isEmpty ? .barcode : .manualAI)
+
+            let draft = ReviewDraft(
+                editingMealId: nil,
+                originalCreatedAt: nil,
+                title: finalTitle,
+                mealType: mealType,
+                eatenAt: effectiveEatenAt,
+                hasExactTime: hasExactTime,
+                snackPeriod: snackPeriod,
+                captureMethod: captureMethod,
+                photos: photos,
+                items: items,
+                sauces: sauces,
+                warnings: aiWarnings,
+                userHint: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                notes: finalNotes
+            )
+
+            var meal = draft.toMeal(
+                localDate: NomNomAppStore.localDateString(for: effectiveEatenAt),
+                eatenAt: effectiveEatenAt,
+                mealId: nil
+            )
+            meal.aiStatus = .pending
+            meal.captureMethod = captureMethod
+
+            AppPhotoStorage.savePhotos(
+                photos,
+                forMealId: meal.id,
+                previousPhotoIds: originalPhotoIds
+            )
+
+            let pendingContext = PendingAIContext(
+                mealId: meal.id,
+                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                notes: finalNotes,
+                attachedBarcodes: attachedBarcodes,
+                combinedPromptContext: buildCombinedAIContext(),
+                hasCustomTitle: !trimmedTitle.isEmpty
+            )
+            PendingAIContextStorage.save(pendingContext)
+
+            do {
+                try await store.logMeal(meal)
+
+                Task {
+                    if store.isSignedIn && !store.isOffline {
+                        _ = try? await store.syncNow()
+                    }
+                }
+
+                onSavedPendingMeal(meal)
+            } catch {
+                PendingAIContextStorage.delete(forMealId: meal.id)
+                saveErrorMessage = error.localizedDescription
+            }
+            return
+        }
 
         let fallbackBarcodes = pendingFallbackBarcodes
         var fallbackItems: [ReviewItemDraft] = []
@@ -1928,6 +2097,20 @@ public struct CaptureView: View {
             forMealId: meal.id,
             previousPhotoIds: originalPhotoIds
         )
+
+        if meal.aiStatus == .pending {
+            let pendingContext = PendingAIContext(
+                mealId: meal.id,
+                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                notes: trimmedNotes.isEmpty ? nil : trimmedNotes,
+                attachedBarcodes: attachedBarcodes,
+                combinedPromptContext: buildCombinedAIContext(),
+                hasCustomTitle: !trimmedTitle.isEmpty
+            )
+            PendingAIContextStorage.save(pendingContext)
+        } else {
+            PendingAIContextStorage.delete(forMealId: meal.id)
+        }
 
         do {
             if isEditing {

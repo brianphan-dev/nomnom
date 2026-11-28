@@ -10,6 +10,7 @@ public struct MealDetailView: View {
     public let meal: Meal
     public let embedded: Bool
     public let showCloseButton: Bool
+    public let isAnalyzingExternally: Bool
     public let onClose: () -> Void
     public let onEdit: (Meal) -> Void
     public let onDeleted: () -> Void
@@ -26,6 +27,7 @@ public struct MealDetailView: View {
         meal: Meal,
         embedded: Bool = false,
         showCloseButton: Bool = true,
+        isAnalyzingExternally: Bool = false,
         onClose: @escaping () -> Void,
         onEdit: @escaping (Meal) -> Void = { _ in },
         onDeleted: @escaping () -> Void
@@ -34,6 +36,7 @@ public struct MealDetailView: View {
         self.meal = meal
         self.embedded = embedded
         self.showCloseButton = showCloseButton
+        self.isAnalyzingExternally = isAnalyzingExternally
         self.onClose = onClose
         self.onEdit = onEdit
         self.onDeleted = onDeleted
@@ -45,6 +48,10 @@ public struct MealDetailView: View {
 
     private var isPending: Bool {
         currentMeal.aiStatus == .pending
+    }
+
+    private var activelyAnalyzing: Bool {
+        isAnalyzing || isAnalyzingExternally
     }
 
     private var totals: NutritionSnapshot {
@@ -91,7 +98,11 @@ public struct MealDetailView: View {
                 },
                 trailing: {
                     if isPending {
-                        NNBadge("Pending AI analysis", tone: .pending, icon: .pending)
+                        if activelyAnalyzing {
+                            NNBadge("Analyzing\u{2026}", tone: .info, icon: .sparkle)
+                        } else {
+                            NNBadge("Pending AI analysis", tone: .pending, icon: .pending)
+                        }
                     } else {
                         NNBadge(method: currentMeal.captureMethod.nnLoggingMethod)
                     }
@@ -104,7 +115,7 @@ public struct MealDetailView: View {
                     ) {
                         onEdit(currentMeal)
                     }
-                    .disabled(isDeleting || isAnalyzing)
+                    .disabled(isDeleting || activelyAnalyzing)
                 }
             )
             .padding(.top, NNSpacing.s2)
@@ -119,17 +130,38 @@ public struct MealDetailView: View {
                                 tone: .neutral,
                                 icon: .cloudOffline,
                                 title: "Saved on this device",
-                                message: "We'll analyze this photo as soon as you're back online."
+                                message: "We'll analyze this meal as soon as you're back online."
                             )
+                        } else if activelyAnalyzing {
+                            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                                NNBanner(
+                                    tone: .info,
+                                    icon: .sparkle,
+                                    title: "Analyzing meal\u{2026}",
+                                    message: "Estimating portions and nutrition in the background."
+                                )
+
+                                NNCard(padding: .md) {
+                                    HStack(spacing: NNSpacing.s3) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(NNColor.accentText)
+
+                                        Text("Estimating nutrition\u{2026}")
+                                            .nnTextStyle(.subhead)
+                                            .foregroundStyle(NNColor.textSecondary)
+
+                                        Spacer(minLength: 0)
+                                    }
+                                }
+                            }
                         } else {
                             VStack(alignment: .leading, spacing: NNSpacing.s3) {
                                 NNBanner(
                                     tone: .info,
                                     icon: .sparkle,
-                                    title: isAnalyzing ? "Analyzing meal\u{2026}" : "Pending AI analysis",
-                                    message: isAnalyzing
-                                        ? "Estimating portions and nutrition from your photo and notes."
-                                        : "Ready to estimate nutrition from your photo and notes."
+                                    title: "Pending AI analysis",
+                                    message: "Ready to estimate nutrition from your photo, description, and barcodes."
                                 )
 
                                 if let analyzeErrorMessage, !analyzeErrorMessage.isEmpty {
@@ -142,18 +174,18 @@ public struct MealDetailView: View {
                                 }
 
                                 NNButton(
-                                    isAnalyzing ? "Analyzing\u{2026}" : "Analyze now",
+                                    "Analyze now",
                                     variant: .primary,
                                     size: .md,
                                     icon: .sparkle,
                                     fullWidth: true,
-                                    loading: isAnalyzing
+                                    loading: false
                                 ) {
                                     Task {
                                         await analyzePendingMeal()
                                     }
                                 }
-                                .disabled(isDeleting || isAnalyzing)
+                                .disabled(isDeleting || activelyAnalyzing)
                             }
                         }
 
@@ -199,7 +231,7 @@ public struct MealDetailView: View {
                         ) {
                             onEdit(currentMeal)
                         }
-                        .disabled(isDeleting || isAnalyzing)
+                        .disabled(isDeleting || activelyAnalyzing)
 
                         NNButton(
                             "Delete meal",
@@ -211,7 +243,7 @@ public struct MealDetailView: View {
                         ) {
                             showDeleteConfirmation = true
                         }
-                        .disabled(isAnalyzing)
+                        .disabled(activelyAnalyzing)
                     }
                     .padding(.top, NNSpacing.s2)
                 }
@@ -293,7 +325,7 @@ public struct MealDetailView: View {
             .frame(maxWidth: .infinity)
             .frame(height: height)
             .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
-        } else if isPending {
+        } else if isPending && !currentMeal.photoIds.isEmpty {
             NNMealPhoto(
                 imageData: nil,
                 size: nil,
@@ -550,7 +582,7 @@ public struct MealDetailView: View {
     }
 
     private func analyzePendingMeal() async {
-        guard !isAnalyzing else { return }
+        guard !activelyAnalyzing else { return }
         isAnalyzing = true
         analyzeErrorMessage = nil
         defer { isAnalyzing = false }
@@ -574,6 +606,7 @@ public struct MealDetailView: View {
                 let target = currentMeal
                 try await store.deleteMeal(id: target.id)
                 AppPhotoStorage.deletePhotos(for: target)
+                PendingAIContextStorage.delete(forMealId: target.id)
                 if store.isSignedIn, !store.isOffline {
                     Task {
                         _ = try? await store.syncNow()

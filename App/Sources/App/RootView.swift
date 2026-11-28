@@ -21,7 +21,9 @@ public struct RootView: View {
     @State private var activeToast: ToastNotice?
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var attemptedPendingMealIds: Set<UUID> = []
+    @State private var analyzingMealIds: Set<UUID> = []
     @State private var isProcessingPendingMeals = false
+    @State private var pendingProcessingTask: Task<Void, Never>?
 
     private var pendingAutoAnalyzeKey: String {
         let ids = store.todayMeals
@@ -73,10 +75,11 @@ public struct RootView: View {
             .onChange(of: store.isOffline) { wasOffline, isOffline in
                 if wasOffline && !isOffline {
                     attemptedPendingMealIds.removeAll()
+                    schedulePendingMealProcessing()
                 }
             }
-            .task(id: pendingAutoAnalyzeKey) {
-                await processPendingMealsIfOnline()
+            .onChange(of: pendingAutoAnalyzeKey, initial: true) { _, _ in
+                schedulePendingMealProcessing()
             }
         }
     }
@@ -98,6 +101,7 @@ public struct RootView: View {
                             meal: meal,
                             embedded: true,
                             showCloseButton: true,
+                            isAnalyzingExternally: analyzingMealIds.contains(meal.id),
                             onClose: {
                                 withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
                                     self.selectedMealId = nil
@@ -155,6 +159,7 @@ public struct RootView: View {
         TodayView(
             store: store,
             selectedMealId: layoutClass.isDualPane ? selectedMealId : nil,
+            analyzingMealIds: analyzingMealIds,
             onSelectMeal: { meal in
                 withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
                     selectedMealId = meal.id
@@ -237,6 +242,7 @@ public struct RootView: View {
                     meal: meal,
                     embedded: false,
                     showCloseButton: true,
+                    isAnalyzingExternally: analyzingMealIds.contains(meal.id),
                     onClose: {
                         selectedMealId = nil
                         activeSheetRoute = nil
@@ -310,22 +316,36 @@ public struct RootView: View {
             },
             onSavedPendingMeal: { meal in
                 dismissCapture()
+                attemptedPendingMealIds.remove(meal.id)
                 if meal.localDate != store.selectedLocalDate {
                     Task {
                         try? await store.selectDate(meal.eatenAt)
                         if layoutClass.isDualPane {
                             selectedMealId = meal.id
                         }
+                        schedulePendingMealProcessing()
                     }
-                } else if layoutClass.isDualPane {
-                    selectedMealId = meal.id
+                } else {
+                    if layoutClass.isDualPane {
+                        selectedMealId = meal.id
+                    }
+                    schedulePendingMealProcessing()
                 }
-                showToast(
-                    title: "Saved offline",
-                    message: "We'll analyse this photo as soon as you're back online.",
-                    tone: .neutral,
-                    icon: .pending
-                )
+                if store.isOffline {
+                    showToast(
+                        title: "Saved offline",
+                        message: "We'll analyze this meal as soon as you're back online.",
+                        tone: .neutral,
+                        icon: .pending
+                    )
+                } else {
+                    showToast(
+                        title: "Logged",
+                        message: "Estimating nutrition in the background\u{2026}",
+                        tone: .accent,
+                        icon: .sparkle
+                    )
+                }
             }
         )
     }
@@ -498,6 +518,10 @@ public struct RootView: View {
         pendingFullScreenRoute = nil
         pendingSheetRoute = nil
         selectedMealId = nil
+        pendingProcessingTask?.cancel()
+        pendingProcessingTask = nil
+        analyzingMealIds.removeAll()
+        attemptedPendingMealIds.removeAll()
         dismissToast()
     }
 
@@ -522,35 +546,61 @@ public struct RootView: View {
         }
     }
 
+    private func schedulePendingMealProcessing() {
+        guard store.isSignedIn, !store.isOffline, !isProcessingPendingMeals, pendingProcessingTask == nil else {
+            return
+        }
+        let hasCandidates = store.todayMeals.contains {
+            $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
+        }
+        guard hasCandidates else { return }
+
+        pendingProcessingTask = Task { @MainActor in
+            defer { pendingProcessingTask = nil }
+            await processPendingMealsIfOnline()
+        }
+    }
+
     @MainActor
     private func processPendingMealsIfOnline() async {
         guard store.isSignedIn, !store.isOffline, !isProcessingPendingMeals else { return }
-        let candidates = store.todayMeals.filter {
-            $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
-        }
-        guard !candidates.isEmpty else { return }
 
         isProcessingPendingMeals = true
         defer { isProcessingPendingMeals = false }
 
-        for pendingMeal in candidates {
-            guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
-            attemptedPendingMealIds.insert(pendingMeal.id)
-            do {
-                let analyzed = try await PendingMealAnalyzer.analyze(meal: pendingMeal, store: store)
-                let summary = NNFormatting.metadataLine(
-                    analyzed.title,
-                    NNFormatting.kcalWithUnit(analyzed.totalNutrition.caloriesKcal)
-                )
-                showToast(
-                    title: "Analysis complete",
-                    message: summary,
-                    tone: .accent,
-                    icon: .sparkle
-                )
-            } catch {
-                // Leave meal pending so the user can tap Analyze now or retry on reconnect.
+        while !Task.isCancelled, store.isSignedIn, !store.isOffline {
+            let candidates = store.todayMeals.filter {
+                $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
             }
+            guard !candidates.isEmpty else { break }
+
+            for pendingMeal in candidates {
+                guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
+                await analyzeSinglePendingMeal(pendingMeal)
+            }
+        }
+    }
+
+    @MainActor
+    private func analyzeSinglePendingMeal(_ pendingMeal: Meal) async {
+        attemptedPendingMealIds.insert(pendingMeal.id)
+        analyzingMealIds.insert(pendingMeal.id)
+        defer { analyzingMealIds.remove(pendingMeal.id) }
+
+        do {
+            let analyzed = try await PendingMealAnalyzer.analyze(meal: pendingMeal, store: store)
+            let summary = NNFormatting.metadataLine(
+                analyzed.title,
+                NNFormatting.kcalWithUnit(analyzed.totalNutrition.caloriesKcal)
+            )
+            showToast(
+                title: "Analysis complete",
+                message: summary,
+                tone: .accent,
+                icon: .sparkle
+            )
+        } catch {
+            // Leave meal pending so the user can tap Analyze now or retry on reconnect.
         }
     }
 }

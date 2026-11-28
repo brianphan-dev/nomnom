@@ -337,4 +337,101 @@ struct NomNomDesignSystemTests {
         )
         _ = Text("Analyzing").modifier(NNShimmer())
     }
+
+    @Test("NNCaptureDock supports unified single-button pill mode alongside legacy camera and manual modes")
+    @MainActor
+    func captureDockUnifiedAndLegacyModes() {
+        var didTapLogMeal = false
+        let unifiedRegular = NNCaptureDock(compact: false, label: "Log meal") {
+            didTapLogMeal = true
+        }
+        #expect(unifiedRegular.primary == .unified)
+        #expect(unifiedRegular.compact == false)
+        #expect(unifiedRegular.unifiedLabel == "Log meal")
+        #expect(!unifiedRegular.unifiedLabel.contains("!"))
+        for scalar in unifiedRegular.unifiedLabel.unicodeScalars {
+            #expect(!scalar.properties.isEmojiPresentation)
+        }
+        unifiedRegular.onManual()
+        #expect(didTapLogMeal)
+        _ = unifiedRegular.body
+
+        let unifiedCompact = NNCaptureDock(compact: true, label: "Log meal", onLogMeal: {})
+        #expect(unifiedCompact.primary == .unified)
+        #expect(unifiedCompact.compact == true)
+        #expect(unifiedCompact.unifiedLabel == "Log meal")
+        _ = unifiedCompact.body
+
+        let unifiedDefaultLabel = NNCaptureDock(compact: true, onLogMeal: {})
+        #expect(unifiedDefaultLabel.primary == .unified)
+        #expect(unifiedDefaultLabel.unifiedLabel == "Log meal")
+        _ = unifiedDefaultLabel.body
+
+        let cameraDock = NNCaptureDock(
+            compact: false,
+            primary: .camera,
+            onBarcode: {},
+            onSnap: {},
+            onManual: {}
+        )
+        #expect(cameraDock.primary == .camera)
+        #expect(cameraDock.unifiedLabel == "Log meal")
+        _ = cameraDock.body
+
+        let manualDock = NNCaptureDock(
+            compact: true,
+            primary: .manual,
+            onBarcode: {},
+            onSnap: {},
+            onManual: {}
+        )
+        #expect(manualDock.primary == .manual)
+        #expect(manualDock.unifiedLabel == "Log meal")
+        _ = manualDock.body
+    }
+
+    @Test("NNMealRow supports live analyzing state while preserving offline pending and logged states")
+    @MainActor
+    func mealRowAnalyzingAndPendingStates() {
+        let analyzingRow = NNMealRow(
+            title: "Salmon rice bowl",
+            mealType: "Lunch",
+            time: "12:40",
+            kcal: 0,
+            method: .photoAI,
+            pending: true,
+            analyzing: true,
+            onTap: {}
+        )
+        #expect(analyzingRow.pending == true)
+        #expect(analyzingRow.analyzing == true)
+        #expect(analyzingRow.selected == false)
+        _ = analyzingRow.body
+
+        let offlinePendingRow = NNMealRow(
+            title: "Matcha latte",
+            mealType: "Snack",
+            time: "15:10",
+            pending: true,
+            onTap: {}
+        )
+        #expect(offlinePendingRow.pending == true)
+        #expect(offlinePendingRow.analyzing == false)
+        _ = offlinePendingRow.body
+
+        let loggedRow = NNMealRow(
+            title: "Salmon rice bowl",
+            mealType: "Lunch",
+            time: "12:40",
+            kcal: 642,
+            protein: 38,
+            carbs: 58,
+            fat: 24,
+            method: .photoAI,
+            onTap: {}
+        )
+        #expect(loggedRow.pending == false)
+        #expect(loggedRow.analyzing == false)
+        _ = loggedRow.body
+    }
 }

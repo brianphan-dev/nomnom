@@ -485,4 +485,105 @@ struct NomNomAppTests {
         #expect(restored.snackPeriod == .evening)
         #expect(restored.eatenAt == meal.eatenAt)
     }
+
+    @Test("PendingAIContextStorage round-trips attached barcodes, description, notes, custom title flag, and deletes cleanly")
+    func pendingAIContextStorageRoundTrip() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-pending-ai-tests-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let mealId = UUID()
+        let fixedTimestamp = Date(timeIntervalSince1970: 1_764_320_400)
+        let servingId = UUID()
+        let foodId = UUID()
+        let barcodeFood = FoodItem(
+            id: foodId,
+            name: "Fairlife Nutrition Plan Chocolate Shake",
+            brand: "Fairlife",
+            barcode: "0811620022163",
+            source: .openFoodFacts,
+            externalId: "0811620022163",
+            nutritionPer100g: NutritionSnapshot(
+                caloriesKcal: 44.1,
+                proteinG: 8.8,
+                carbsG: 1.2,
+                fatG: 0.7,
+                sugarG: 0.6,
+                sodiumMg: 70.6
+            ),
+            servingOptions: [
+                ServingOption(
+                    id: servingId,
+                    label: "1 bottle",
+                    gramWeight: 340,
+                    isDefault: true
+                ),
+            ],
+            isFavorite: false,
+            lastUsedAt: fixedTimestamp,
+            createdAt: fixedTimestamp,
+            updatedAt: fixedTimestamp
+        )
+
+        let combinedPrompt = """
+        Meal category: Breakfast
+
+        Meal description: avocado toast with fairlife shake
+
+        Notes: light butter on sourdough
+
+        Scanned barcode products (verified nutrition facts):
+        - Fairlife Nutrition Plan Chocolate Shake | brand: Fairlife | barcode: 0811620022163
+        """
+
+        let context = PendingAIContext(
+            mealId: mealId,
+            description: "avocado toast with fairlife shake",
+            notes: "light butter on sourdough",
+            attachedBarcodes: [barcodeFood],
+            combinedPromptContext: combinedPrompt,
+            hasCustomTitle: true
+        )
+
+        #expect(PendingAIContextStorage.load(forMealId: mealId, in: tempDir) == nil)
+
+        PendingAIContextStorage.save(context, in: tempDir)
+
+        let loaded = try #require(PendingAIContextStorage.load(forMealId: mealId, in: tempDir))
+        #expect(loaded == context)
+        #expect(loaded.mealId == mealId)
+        #expect(loaded.description == "avocado toast with fairlife shake")
+        #expect(loaded.notes == "light butter on sourdough")
+        #expect(loaded.hasCustomTitle == true)
+        #expect(loaded.combinedPromptContext == combinedPrompt)
+        #expect(loaded.attachedBarcodes.count == 1)
+        #expect(loaded.attachedBarcodes[0] == barcodeFood)
+        #expect(loaded.attachedBarcodes[0].barcode == "0811620022163")
+        #expect(loaded.attachedBarcodes[0].servingOptions.first?.gramWeight == 340)
+
+        PendingAIContextStorage.delete(forMealId: mealId, in: tempDir)
+        #expect(PendingAIContextStorage.load(forMealId: mealId, in: tempDir) == nil)
+
+        // Verify minimal photo-only context with nil optional fields and hasCustomTitle == false.
+        let minimalMealId = UUID()
+        let minimalContext = PendingAIContext(
+            mealId: minimalMealId,
+            description: nil,
+            notes: nil,
+            attachedBarcodes: [],
+            combinedPromptContext: "Meal category: Lunch",
+            hasCustomTitle: false
+        )
+        PendingAIContextStorage.save(minimalContext, in: tempDir)
+        let loadedMinimal = try #require(PendingAIContextStorage.load(forMealId: minimalMealId, in: tempDir))
+        #expect(loadedMinimal == minimalContext)
+        #expect(loadedMinimal.description == nil)
+        #expect(loadedMinimal.notes == nil)
+        #expect(loadedMinimal.attachedBarcodes.isEmpty)
+        #expect(loadedMinimal.hasCustomTitle == false)
+        PendingAIContextStorage.delete(forMealId: minimalMealId, in: tempDir)
+        #expect(PendingAIContextStorage.load(forMealId: minimalMealId, in: tempDir) == nil)
+    }
 }

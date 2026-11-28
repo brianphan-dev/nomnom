@@ -786,6 +786,83 @@ public enum AppPhotoStorage {
     }
 }
 
+// MARK: - Pending AI Context Sidecar Storage
+
+public struct PendingAIContext: Codable, Sendable, Equatable {
+    public let mealId: UUID
+    public let description: String?
+    public let notes: String?
+    public let attachedBarcodes: [FoodItem]
+    public let combinedPromptContext: String
+    public let hasCustomTitle: Bool
+
+    public init(
+        mealId: UUID,
+        description: String? = nil,
+        notes: String? = nil,
+        attachedBarcodes: [FoodItem] = [],
+        combinedPromptContext: String,
+        hasCustomTitle: Bool = false
+    ) {
+        self.mealId = mealId
+        self.description = description
+        self.notes = notes
+        self.attachedBarcodes = attachedBarcodes
+        self.combinedPromptContext = combinedPromptContext
+        self.hasCustomTitle = hasCustomTitle
+    }
+}
+
+public enum PendingAIContextStorage: Sendable {
+    private static var defaultDirectory: URL? {
+        guard let appSupport = try? FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) else {
+            return nil
+        }
+        let dir = appSupport
+            .appendingPathComponent("NomNom", isDirectory: true)
+            .appendingPathComponent("PendingAI", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func resolvedDirectory(_ directory: URL?, createIfNeeded: Bool) -> URL? {
+        if let directory {
+            if createIfNeeded {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            return directory
+        }
+        return defaultDirectory
+    }
+
+    public static func save(_ context: PendingAIContext, in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: true) else { return }
+        let url = dir.appendingPathComponent("\(context.mealId.uuidString).json")
+        let encoder = NomNomJSON.makeEncoder()
+        guard let data = try? encoder.encode(context) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
+    public static func load(forMealId mealId: UUID, in directory: URL? = nil) -> PendingAIContext? {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return nil }
+        let url = dir.appendingPathComponent("\(mealId.uuidString).json")
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let decoder = NomNomJSON.makeDecoder()
+        return try? decoder.decode(PendingAIContext.self, from: data)
+    }
+
+    public static func delete(forMealId mealId: UUID, in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return }
+        let url = dir.appendingPathComponent("\(mealId.uuidString).json")
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
 // MARK: - Pending Meal AI Analyzer
 
 public enum PendingMealAnalysisError: Error, LocalizedError, Sendable {
@@ -800,24 +877,40 @@ public enum PendingMealAnalysisError: Error, LocalizedError, Sendable {
 }
 
 public enum PendingMealAnalyzer {
+    private static let placeholderTitles: Set<String> = [
+        "pending plate",
+        "meal photo",
+        "analyzing meal\u{2026}",
+        "analyzing meal...",
+    ]
+
     @MainActor
     public static func analyze(meal: Meal, store: NomNomAppStore) async throws -> Meal {
+        let savedContext = PendingAIContextStorage.load(forMealId: meal.id)
         let photos = AppPhotoStorage.loadPhotos(for: meal)
+
         let trimmedTitle = meal.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let meaningfulTitle = (!trimmedTitle.isEmpty && trimmedTitle.lowercased() != "pending plate")
+        let meaningfulTitle = (!trimmedTitle.isEmpty && !placeholderTitles.contains(trimmedTitle.lowercased()))
             ? trimmedTitle
             : nil
         let trimmedNotes = meal.notes?.trimmingCharacters(in: .whitespacesAndNewlines)
         let meaningfulNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
 
-        var contextParts: [String] = ["Meal category: \(meal.mealType.displayName)"]
-        if let meaningfulTitle {
-            contextParts.append("Meal description: \(meaningfulTitle)")
+        let hint: String
+        if let saved = savedContext?.combinedPromptContext.trimmingCharacters(in: .whitespacesAndNewlines),
+           !saved.isEmpty
+        {
+            hint = saved
+        } else {
+            var contextParts: [String] = ["Meal category: \(meal.mealType.displayName)"]
+            if let meaningfulTitle {
+                contextParts.append("Meal description: \(meaningfulTitle)")
+            }
+            if let meaningfulNotes {
+                contextParts.append("Notes: \(meaningfulNotes)")
+            }
+            hint = contextParts.joined(separator: "\n\n")
         }
-        if let meaningfulNotes {
-            contextParts.append("Notes: \(meaningfulNotes)")
-        }
-        let hint = contextParts.joined(separator: "\n\n")
 
         let response: AnalyzeMealResponse
         let method: CaptureMethod
@@ -828,13 +921,14 @@ public enum PendingMealAnalyzer {
                 mealTypeHint: meal.mealType
             )
             method = .photoAI
-        } else if meaningfulTitle != nil || meaningfulNotes != nil {
+        } else if savedContext != nil || meaningfulTitle != nil || meaningfulNotes != nil {
             response = try await store.estimateTextMeal(hint, mealTypeHint: meal.mealType)
-            method = .manualAI
+            method = !((savedContext?.attachedBarcodes ?? []).isEmpty) ? .barcode : .manualAI
         } else {
             throw PendingMealAnalysisError.missingContent
         }
 
+        let existingDraftItems = meal.items.map { ReviewItemDraft.from(entryItem: $0) }
         let draft = ReviewDraft.from(
             response: response,
             photos: photos,
@@ -842,7 +936,8 @@ public enum PendingMealAnalyzer {
             mealType: meal.mealType,
             eatenAt: meal.eatenAt,
             hint: hint,
-            notes: meaningfulNotes
+            notes: meal.notes,
+            existingItems: existingDraftItems
         )
 
         let converted = draft.toMeal(
@@ -853,7 +948,7 @@ public enum PendingMealAnalyzer {
 
         var updated = meal
         let suggested = response.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if meaningfulTitle == nil, !suggested.isEmpty {
+        if savedContext?.hasCustomTitle != true, !suggested.isEmpty {
             updated.title = suggested
         }
         updated.captureMethod = method
@@ -862,6 +957,7 @@ public enum PendingMealAnalyzer {
         updated.updatedAt = Date()
 
         try await store.updateMeal(updated)
+        PendingAIContextStorage.delete(forMealId: meal.id)
 
         if store.isSignedIn, !store.isOffline {
             Task {

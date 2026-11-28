@@ -8,6 +8,7 @@ import NomNomShared
 public struct TodayView: View {
     public let store: NomNomAppStore
     public let selectedMealId: UUID?
+    public let analyzingMealIds: Set<UUID>
     public let onSelectMeal: (Meal) -> Void
     public let onOpenCapture: (CaptureMode) -> Void
     public let onOpenSettings: () -> Void
@@ -21,6 +22,7 @@ public struct TodayView: View {
     public init(
         store: NomNomAppStore,
         selectedMealId: UUID? = nil,
+        analyzingMealIds: Set<UUID> = [],
         onSelectMeal: @escaping (Meal) -> Void,
         onOpenCapture: @escaping (CaptureMode) -> Void,
         onOpenSettings: @escaping () -> Void,
@@ -28,6 +30,7 @@ public struct TodayView: View {
     ) {
         self.store = store
         self.selectedMealId = selectedMealId
+        self.analyzingMealIds = analyzingMealIds
         self.onSelectMeal = onSelectMeal
         self.onOpenCapture = onOpenCapture
         self.onOpenSettings = onOpenSettings
@@ -122,13 +125,9 @@ public struct TodayView: View {
                     quotaPill(remaining: remaining)
                 }
 
-                NNCaptureDock(
-                    compact: layoutClass.isCompactCover,
-                    primary: .manual,
-                    onBarcode: { onOpenCapture(.barcode) },
-                    onSnap: { onOpenCapture(.photo) },
-                    onManual: { onOpenCapture(.manual) }
-                )
+                NNCaptureDock(compact: layoutClass.isCompactCover, label: "Log meal") {
+                    onOpenCapture(.manual)
+                }
             }
             .padding(.horizontal, NNSpacing.screenMargin)
             .padding(.bottom, layoutClass.isCompactCover ? NNSpacing.s5 : NNSpacing.dockBottomOffset)
@@ -230,7 +229,7 @@ public struct TodayView: View {
                             .nnTextStyle(.title2)
                             .foregroundStyle(NNColor.textPrimary)
 
-                        Text("Tap + below to search or describe a meal, or attach a photo or barcode.")
+                        Text("Tap Log meal below to describe your meal, add photos, or scan barcodes.")
                             .nnTextStyle(.subhead)
                             .foregroundStyle(NNColor.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -263,6 +262,7 @@ public struct TodayView: View {
                                 method: meal.captureMethod.nnLoggingMethod,
                                 photoData: mealPhotoData[meal.id],
                                 pending: isPending,
+                                analyzing: analyzingMealIds.contains(meal.id),
                                 selected: layoutClass.isDualPane && selectedMealId == meal.id,
                                 onTap: { onSelectMeal(meal) }
                             )
