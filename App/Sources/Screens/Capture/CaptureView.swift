@@ -97,6 +97,13 @@ public struct CaptureView: View {
             self.originalPhotoIds = editingMeal.photoIds
             self.enteredAt = editingMeal.createdAt
             self._title = State(initialValue: draft.title)
+            if editingMeal.aiStatus == .pending,
+               draft.items.isEmpty,
+               !draft.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               draft.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "pending plate"
+            {
+                self._mealDescription = State(initialValue: draft.title)
+            }
             self._mealType = State(initialValue: draft.mealType)
             self._eatenDate = State(initialValue: editingMeal.eatenAt)
             self._hasExactTime = State(initialValue: editingHasExactTime)
@@ -250,6 +257,10 @@ public struct CaptureView: View {
 
     private var isPendingPhotoOnlySave: Bool {
         items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0 && !photos.isEmpty
+    }
+
+    private var shouldEstimateFromFooter: Bool {
+        !isEditing && !store.isOffline && isPendingPhotoOnlySave && canEstimateWithAI
     }
 
     private var canSave: Bool {
@@ -1282,18 +1293,35 @@ public struct CaptureView: View {
 
     private var saveFooterBar: some View {
         VStack(spacing: 0) {
-            NNButton(
-                saveButtonTitle,
-                variant: .accent,
-                size: .lg,
-                fullWidth: true,
-                loading: isSaving
-            ) {
-                Task {
-                    await saveMeal()
+            if shouldEstimateFromFooter {
+                NNButton(
+                    isEstimatingAI ? "Estimating\u{2026}" : "Estimate with AI",
+                    variant: .accent,
+                    size: .lg,
+                    icon: .sparkle,
+                    fullWidth: true,
+                    loading: isEstimatingAI
+                ) {
+                    isDescriptionFocused = false
+                    Task {
+                        await runAIEstimate()
+                    }
                 }
+                .disabled(isEstimatingAI || isSaving)
+            } else {
+                NNButton(
+                    saveButtonTitle,
+                    variant: .accent,
+                    size: .lg,
+                    fullWidth: true,
+                    loading: isSaving
+                ) {
+                    Task {
+                        await saveMeal()
+                    }
+                }
+                .disabled(!canSave || isSaving || isEstimatingAI)
             }
-            .disabled(!canSave || isSaving || isEstimatingAI)
         }
         .padding(.horizontal, NNSpacing.screenMargin)
         .padding(.top, NNSpacing.s3)

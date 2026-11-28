@@ -20,6 +20,16 @@ public struct RootView: View {
 
     @State private var activeToast: ToastNotice?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var attemptedPendingMealIds: Set<UUID> = []
+    @State private var isProcessingPendingMeals = false
+
+    private var pendingAutoAnalyzeKey: String {
+        let ids = store.todayMeals
+            .filter { $0.aiStatus == .pending }
+            .map { $0.id.uuidString }
+            .joined(separator: ",")
+        return "\(store.isSignedIn)-\(store.isOffline)-\(ids)"
+    }
 
     public init(store: NomNomAppStore) {
         self.store = store
@@ -59,6 +69,14 @@ public struct RootView: View {
             }
             .onChange(of: store.todayMeals.map(\.id)) { _, _ in
                 pruneSelectedMealIfMissing()
+            }
+            .onChange(of: store.isOffline) { wasOffline, isOffline in
+                if wasOffline && !isOffline {
+                    attemptedPendingMealIds.removeAll()
+                }
+            }
+            .task(id: pendingAutoAnalyzeKey) {
+                await processPendingMealsIfOnline()
             }
         }
     }
@@ -501,6 +519,38 @@ public struct RootView: View {
         toastDismissTask = nil
         withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
             activeToast = nil
+        }
+    }
+
+    @MainActor
+    private func processPendingMealsIfOnline() async {
+        guard store.isSignedIn, !store.isOffline, !isProcessingPendingMeals else { return }
+        let candidates = store.todayMeals.filter {
+            $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
+        }
+        guard !candidates.isEmpty else { return }
+
+        isProcessingPendingMeals = true
+        defer { isProcessingPendingMeals = false }
+
+        for pendingMeal in candidates {
+            guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
+            attemptedPendingMealIds.insert(pendingMeal.id)
+            do {
+                let analyzed = try await PendingMealAnalyzer.analyze(meal: pendingMeal, store: store)
+                let summary = NNFormatting.metadataLine(
+                    analyzed.title,
+                    NNFormatting.kcalWithUnit(analyzed.totalNutrition.caloriesKcal)
+                )
+                showToast(
+                    title: "Analysis complete",
+                    message: summary,
+                    tone: .accent,
+                    icon: .sparkle
+                )
+            } catch {
+                // Leave meal pending so the user can tap Analyze now or retry on reconnect.
+            }
         }
     }
 }

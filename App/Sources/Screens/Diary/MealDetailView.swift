@@ -18,6 +18,8 @@ public struct MealDetailView: View {
     @State private var showDeleteConfirmation = false
     @State private var isDeleting = false
     @State private var deleteErrorMessage: String?
+    @State private var isAnalyzing = false
+    @State private var analyzeErrorMessage: String?
 
     public init(
         store: NomNomAppStore,
@@ -37,38 +39,42 @@ public struct MealDetailView: View {
         self.onDeleted = onDeleted
     }
 
+    private var currentMeal: Meal {
+        store.todayMeals.first(where: { $0.id == meal.id }) ?? meal
+    }
+
     private var isPending: Bool {
-        meal.aiStatus == .pending
+        currentMeal.aiStatus == .pending
     }
 
     private var totals: NutritionSnapshot {
-        meal.totalNutrition
+        currentMeal.totalNutrition
     }
 
     private var mealSubtitle: String {
-        let parts = MealTimeSchedule.displayParts(for: meal, includeDateIfNotToday: true)
+        let parts = MealTimeSchedule.displayParts(for: currentMeal, includeDateIfNotToday: true)
         return NNFormatting.metadataLine(parts.category, parts.time)
     }
 
     private var shouldShowLoggedAtNote: Bool {
-        let tz = TimeZone(identifier: meal.timezoneId) ?? .current
-        return MealTimeSchedule.isAssumedInterval(meal.eatenAt, timeZone: tz)
-            || abs(meal.eatenAt.timeIntervalSince(meal.createdAt)) > 120
+        let tz = TimeZone(identifier: currentMeal.timezoneId) ?? .current
+        return MealTimeSchedule.isAssumedInterval(currentMeal.eatenAt, timeZone: tz)
+            || abs(currentMeal.eatenAt.timeIntervalSince(currentMeal.createdAt)) > 120
     }
 
     private var formattedLoggedAt: String {
-        if Calendar.current.isDateInToday(meal.createdAt),
-           Calendar.current.isDateInToday(meal.eatenAt)
+        if Calendar.current.isDateInToday(currentMeal.createdAt),
+           Calendar.current.isDateInToday(currentMeal.eatenAt)
         {
-            return meal.createdAt.formatted(date: .omitted, time: .shortened)
+            return currentMeal.createdAt.formatted(date: .omitted, time: .shortened)
         }
-        return meal.createdAt.formatted(date: .abbreviated, time: .shortened)
+        return currentMeal.createdAt.formatted(date: .abbreviated, time: .shortened)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
-                largeTitle: meal.title,
+                largeTitle: currentMeal.title,
                 subtitle: mealSubtitle,
                 leading: {
                     if showCloseButton {
@@ -87,7 +93,7 @@ public struct MealDetailView: View {
                     if isPending {
                         NNBadge("Pending AI analysis", tone: .pending, icon: .pending)
                     } else {
-                        NNBadge(method: meal.captureMethod.nnLoggingMethod)
+                        NNBadge(method: currentMeal.captureMethod.nnLoggingMethod)
                     }
 
                     NNIconButton(
@@ -96,9 +102,9 @@ public struct MealDetailView: View {
                         variant: .filled,
                         size: 36
                     ) {
-                        onEdit(meal)
+                        onEdit(currentMeal)
                     }
-                    .disabled(isDeleting)
+                    .disabled(isDeleting || isAnalyzing)
                 }
             )
             .padding(.top, NNSpacing.s2)
@@ -108,12 +114,48 @@ public struct MealDetailView: View {
                     photoGallerySection
 
                     if isPending {
-                        NNBanner(
-                            tone: .neutral,
-                            icon: .cloudOffline,
-                            title: "Saved on this device",
-                            message: "We'll analyse this photo as soon as you're back online. Nothing else to do."
-                        )
+                        if store.isOffline {
+                            NNBanner(
+                                tone: .neutral,
+                                icon: .cloudOffline,
+                                title: "Saved on this device",
+                                message: "We'll analyze this photo as soon as you're back online."
+                            )
+                        } else {
+                            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                                NNBanner(
+                                    tone: .info,
+                                    icon: .sparkle,
+                                    title: isAnalyzing ? "Analyzing meal\u{2026}" : "Pending AI analysis",
+                                    message: isAnalyzing
+                                        ? "Estimating portions and nutrition from your photo and notes."
+                                        : "Ready to estimate nutrition from your photo and notes."
+                                )
+
+                                if let analyzeErrorMessage, !analyzeErrorMessage.isEmpty {
+                                    NNBanner(
+                                        tone: .check,
+                                        icon: .info,
+                                        title: "Could not analyze meal",
+                                        message: analyzeErrorMessage
+                                    )
+                                }
+
+                                NNButton(
+                                    isAnalyzing ? "Analyzing\u{2026}" : "Analyze now",
+                                    variant: .primary,
+                                    size: .md,
+                                    icon: .sparkle,
+                                    fullWidth: true,
+                                    loading: isAnalyzing
+                                ) {
+                                    Task {
+                                        await analyzePendingMeal()
+                                    }
+                                }
+                                .disabled(isDeleting || isAnalyzing)
+                            }
+                        }
 
                         if shouldShowLoggedAtNote {
                             loggedTimestampNote
@@ -132,7 +174,7 @@ public struct MealDetailView: View {
                         }
                     }
 
-                    if let notes = meal.notes?.trimmingCharacters(in: .whitespacesAndNewlines),
+                    if let notes = currentMeal.notes?.trimmingCharacters(in: .whitespacesAndNewlines),
                        !notes.isEmpty
                     {
                         notesSection(notes)
@@ -155,9 +197,9 @@ public struct MealDetailView: View {
                             icon: .manual,
                             fullWidth: true
                         ) {
-                            onEdit(meal)
+                            onEdit(currentMeal)
                         }
-                        .disabled(isDeleting)
+                        .disabled(isDeleting || isAnalyzing)
 
                         NNButton(
                             "Delete meal",
@@ -169,6 +211,7 @@ public struct MealDetailView: View {
                         ) {
                             showDeleteConfirmation = true
                         }
+                        .disabled(isAnalyzing)
                     }
                     .padding(.top, NNSpacing.s2)
                 }
@@ -178,13 +221,13 @@ public struct MealDetailView: View {
             }
         }
         .background(NNColor.bgApp.ignoresSafeArea())
-        .task(id: "\(meal.id.uuidString)-\(meal.updatedAt.timeIntervalSince1970)-\(meal.photoIds.count)") {
+        .task(id: "\(currentMeal.id.uuidString)-\(currentMeal.updatedAt.timeIntervalSince1970)-\(currentMeal.photoIds.count)") {
             loadMealPhotos()
         }
         .nnDialog(
             isPresented: $showDeleteConfirmation,
             title: "Delete this meal?",
-            message: "This removes \"\(meal.title)\" from your diary on this device and across sync.",
+            message: "This removes \"\(currentMeal.title)\" from your diary on this device and across sync.",
             actions: [
                 NNDialogAction(label: "Delete meal", variant: .destructive) {
                     confirmDelete()
@@ -314,22 +357,22 @@ public struct MealDetailView: View {
                 Text("Items")
                     .nnOverlineStyle()
                 Spacer()
-                if !meal.items.isEmpty {
-                    Text("\(meal.items.count)")
+                if !currentMeal.items.isEmpty {
+                    Text("\(currentMeal.items.count)")
                         .nnOverlineStyle()
                 }
             }
             .padding(.horizontal, NNSpacing.s1)
 
             NNCard(padding: .none) {
-                if meal.items.isEmpty {
+                if currentMeal.items.isEmpty {
                     Text("No itemized breakdown recorded.")
                         .nnTextStyle(.subhead)
                         .foregroundStyle(NNColor.textSecondary)
                         .padding(NNSpacing.s4)
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(Array(meal.items.enumerated()), id: \.element.id) { index, item in
+                        ForEach(Array(currentMeal.items.enumerated()), id: \.element.id) { index, item in
                             itemRow(item, showSeparator: index > 0)
                         }
                     }
@@ -503,7 +546,20 @@ public struct MealDetailView: View {
     }
 
     private func loadMealPhotos() {
-        photos = AppPhotoStorage.loadPhotos(for: meal)
+        photos = AppPhotoStorage.loadPhotos(for: currentMeal)
+    }
+
+    private func analyzePendingMeal() async {
+        guard !isAnalyzing else { return }
+        isAnalyzing = true
+        analyzeErrorMessage = nil
+        defer { isAnalyzing = false }
+
+        do {
+            _ = try await PendingMealAnalyzer.analyze(meal: currentMeal, store: store)
+        } catch {
+            analyzeErrorMessage = error.localizedDescription
+        }
     }
 
     private func confirmDelete() {
@@ -515,8 +571,9 @@ public struct MealDetailView: View {
         Task {
             defer { isDeleting = false }
             do {
-                try await store.deleteMeal(id: meal.id)
-                AppPhotoStorage.deletePhotos(for: meal)
+                let target = currentMeal
+                try await store.deleteMeal(id: target.id)
+                AppPhotoStorage.deletePhotos(for: target)
                 if store.isSignedIn, !store.isOffline {
                     Task {
                         _ = try? await store.syncNow()

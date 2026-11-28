@@ -785,3 +785,90 @@ public enum AppPhotoStorage {
         return image.jpegData(compressionQuality: 0.85) ?? Data()
     }
 }
+
+// MARK: - Pending Meal AI Analyzer
+
+public enum PendingMealAnalysisError: Error, LocalizedError, Sendable {
+    case missingContent
+
+    public var errorDescription: String? {
+        switch self {
+        case .missingContent:
+            "This entry has no photo or description available to analyze."
+        }
+    }
+}
+
+public enum PendingMealAnalyzer {
+    @MainActor
+    public static func analyze(meal: Meal, store: NomNomAppStore) async throws -> Meal {
+        let photos = AppPhotoStorage.loadPhotos(for: meal)
+        let trimmedTitle = meal.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meaningfulTitle = (!trimmedTitle.isEmpty && trimmedTitle.lowercased() != "pending plate")
+            ? trimmedTitle
+            : nil
+        let trimmedNotes = meal.notes?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meaningfulNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
+
+        var contextParts: [String] = ["Meal category: \(meal.mealType.displayName)"]
+        if let meaningfulTitle {
+            contextParts.append("Meal description: \(meaningfulTitle)")
+        }
+        if let meaningfulNotes {
+            contextParts.append("Notes: \(meaningfulNotes)")
+        }
+        let hint = contextParts.joined(separator: "\n\n")
+
+        let response: AnalyzeMealResponse
+        let method: CaptureMethod
+        if !photos.isEmpty {
+            response = try await store.analyzePhotos(
+                jpegs: photos.map(\.jpegData),
+                hint: hint,
+                mealTypeHint: meal.mealType
+            )
+            method = .photoAI
+        } else if meaningfulTitle != nil || meaningfulNotes != nil {
+            response = try await store.estimateTextMeal(hint, mealTypeHint: meal.mealType)
+            method = .manualAI
+        } else {
+            throw PendingMealAnalysisError.missingContent
+        }
+
+        let draft = ReviewDraft.from(
+            response: response,
+            photos: photos,
+            captureMethod: method,
+            mealType: meal.mealType,
+            eatenAt: meal.eatenAt,
+            hint: hint,
+            notes: meaningfulNotes
+        )
+
+        let converted = draft.toMeal(
+            localDate: meal.localDate,
+            eatenAt: meal.eatenAt,
+            mealId: meal.id
+        )
+
+        var updated = meal
+        let suggested = response.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if meaningfulTitle == nil, !suggested.isEmpty {
+            updated.title = suggested
+        }
+        updated.captureMethod = method
+        updated.aiStatus = .analyzed
+        updated.items = converted.items
+        updated.updatedAt = Date()
+
+        try await store.updateMeal(updated)
+
+        if store.isSignedIn, !store.isOffline {
+            Task {
+                _ = try? await store.syncNow()
+            }
+        }
+
+        return updated
+    }
+}
