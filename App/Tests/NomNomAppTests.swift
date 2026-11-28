@@ -111,7 +111,7 @@ struct NomNomAppTests {
     @Test("ReviewDraft.from(meal:photos:) round-trips editing metadata, photos, multipliers, and preserves createdAt")
     func reviewDraftRoundTripsExistingMeal() {
         let mealId = UUID()
-        let eatenAt = Date(timeIntervalSince1970: 1_764_320_000)
+        let eatenAt = Date(timeIntervalSince1970: 1_764_320_400) // exact minute (:00 seconds)
         let originalCreatedAt = Date(timeIntervalSince1970: 1_764_350_000)
 
         let photo1 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x01]))
@@ -220,5 +220,269 @@ struct NomNomAppTests {
 
         let ordered = TodayView.chronologicalMeals([dinner, lunchB, breakfast, lunchA])
         #expect(ordered.map(\.title) == ["Oatmeal", "Salad", "Sparkling water", "Salmon bowl"])
+    }
+
+    @Test("Assumed meal intervals order chronologically across a single day with :59 second marker")
+    func assumedMealIntervalsOrderChronologically() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        let day = try #require(
+            calendar.date(from: DateComponents(timeZone: utc, year: 2026, month: 11, day: 28, hour: 14, minute: 0))
+        )
+
+        let breakfast = MealTimeSchedule.assumedDate(on: day, mealType: .breakfast, timeZone: utc)
+        let morningSnack = MealTimeSchedule.assumedDate(on: day, mealType: .snack, snackPeriod: .morning, timeZone: utc)
+        let lunch = MealTimeSchedule.assumedDate(on: day, mealType: .lunch, timeZone: utc)
+        let afternoonSnack = MealTimeSchedule.assumedDate(on: day, mealType: .snack, snackPeriod: .afternoon, timeZone: utc)
+        let dinner = MealTimeSchedule.assumedDate(on: day, mealType: .dinner, timeZone: utc)
+        let eveningSnack = MealTimeSchedule.assumedDate(on: day, mealType: .snack, snackPeriod: .evening, timeZone: utc)
+
+        let expected: [(Date, Int, Int, Int)] = [
+            (breakfast, 8, 30, 59),
+            (morningSnack, 10, 30, 59),
+            (lunch, 12, 30, 59),
+            (afternoonSnack, 15, 30, 59),
+            (dinner, 18, 30, 59),
+            (eveningSnack, 21, 0, 59),
+        ]
+
+        for (date, hour, minute, second) in expected {
+            let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+            #expect(comps.year == 2026)
+            #expect(comps.month == 11)
+            #expect(comps.day == 28)
+            #expect(comps.hour == hour)
+            #expect(comps.minute == minute)
+            #expect(comps.second == second)
+            #expect(MealTimeSchedule.isAssumedInterval(date, timeZone: utc))
+        }
+
+        #expect(breakfast < morningSnack)
+        #expect(morningSnack < lunch)
+        #expect(lunch < afternoonSnack)
+        #expect(afternoonSnack < dinner)
+        #expect(dinner < eveningSnack)
+
+        let shuffledMeals = [
+            Meal(localDate: "2026-11-28", eatenAt: eveningSnack, timezoneId: "UTC", mealType: .snack, title: "Evening snack", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: lunch, timezoneId: "UTC", mealType: .lunch, title: "Lunch", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: breakfast, timezoneId: "UTC", mealType: .breakfast, title: "Breakfast", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: dinner, timezoneId: "UTC", mealType: .dinner, title: "Dinner", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: afternoonSnack, timezoneId: "UTC", mealType: .snack, title: "Afternoon snack", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: morningSnack, timezoneId: "UTC", mealType: .snack, title: "Morning snack", captureMethod: .manualDB),
+        ]
+        #expect(
+            TodayView.chronologicalMeals(shuffledMeals).map(\.title)
+                == ["Breakfast", "Morning snack", "Lunch", "Afternoon snack", "Dinner", "Evening snack"]
+        )
+    }
+
+    @Test("Exact clock time clamps seconds to :00 and interleaves chronologically with assumed intervals")
+    func exactClockTimeClampsSecondsAndInterleaves() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        let day = try #require(
+            calendar.date(from: DateComponents(timeZone: utc, year: 2026, month: 11, day: 28, hour: 12, minute: 0))
+        )
+        let rawClockTime = try #require(
+            calendar.date(from: DateComponents(timeZone: utc, year: 2026, month: 11, day: 28, hour: 9, minute: 15, second: 59))
+        )
+
+        let exact = MealTimeSchedule.exactDate(rawClockTime, timeZone: utc)
+        let combined = MealTimeSchedule.combine(day: day, clockTime: rawClockTime, timeZone: utc)
+
+        let exactComps = calendar.dateComponents([.hour, .minute, .second], from: exact)
+        #expect(exactComps.hour == 9)
+        #expect(exactComps.minute == 15)
+        #expect(exactComps.second == 0)
+        #expect(exact == combined)
+        #expect(MealTimeSchedule.isAssumedInterval(exact, timeZone: utc) == false)
+
+        let assumedBreakfast = MealTimeSchedule.assumedDate(on: day, mealType: .breakfast, timeZone: utc)
+        let assumedMorningSnack = MealTimeSchedule.assumedDate(on: day, mealType: .snack, snackPeriod: .morning, timeZone: utc)
+
+        #expect(assumedBreakfast < exact)
+        #expect(exact < assumedMorningSnack)
+
+        let ordered = TodayView.chronologicalMeals([
+            Meal(localDate: "2026-11-28", eatenAt: assumedMorningSnack, timezoneId: "UTC", mealType: .snack, title: "Apple", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: assumedBreakfast, timezoneId: "UTC", mealType: .breakfast, title: "Oatmeal", captureMethod: .manualDB),
+            Meal(localDate: "2026-11-28", eatenAt: exact, timezoneId: "UTC", mealType: .snack, title: "Latte", captureMethod: .manualDB),
+        ])
+        #expect(ordered.map(\.title) == ["Oatmeal", "Latte", "Apple"])
+    }
+
+    @Test("MealTimeSchedule.displayParts formats assumed meals, assumed snacks, and explicit clock times")
+    func mealTimeScheduleDisplayParts() throws {
+        let tz = TimeZone.current
+        let calendar: Calendar = {
+            var cal = Calendar(identifier: .gregorian)
+            cal.timeZone = tz
+            return cal
+        }()
+        let today = Date()
+
+        func localDateKey(_ date: Date) -> String {
+            let parts = calendar.dateComponents([.year, .month, .day], from: date)
+            return String(format: "%04d-%02d-%02d", parts.year ?? 2026, parts.month ?? 1, parts.day ?? 1)
+        }
+
+        let todayStr = localDateKey(today)
+
+        func makeMeal(type: MealType, eatenAt: Date, localDate: String = todayStr) -> Meal {
+            Meal(
+                localDate: localDate,
+                eatenAt: eatenAt,
+                timezoneId: tz.identifier,
+                mealType: type,
+                title: "Test meal",
+                captureMethod: .manualDB
+            )
+        }
+
+        let assumedBreakfast = makeMeal(
+            type: .breakfast,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .breakfast, timeZone: tz)
+        )
+        let breakfastParts = MealTimeSchedule.displayParts(for: assumedBreakfast)
+        #expect(breakfastParts.category == "Breakfast")
+        #expect(breakfastParts.time == "Morning")
+
+        let assumedLunch = makeMeal(
+            type: .lunch,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .lunch, timeZone: tz)
+        )
+        let lunchParts = MealTimeSchedule.displayParts(for: assumedLunch)
+        #expect(lunchParts.category == "Lunch")
+        #expect(lunchParts.time == "Midday")
+
+        let assumedDinner = makeMeal(
+            type: .dinner,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .dinner, timeZone: tz)
+        )
+        let dinnerParts = MealTimeSchedule.displayParts(for: assumedDinner)
+        #expect(dinnerParts.category == "Dinner")
+        #expect(dinnerParts.time == "Evening")
+
+        let morningSnack = makeMeal(
+            type: .snack,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .snack, snackPeriod: .morning, timeZone: tz)
+        )
+        let morningSnackParts = MealTimeSchedule.displayParts(for: morningSnack)
+        #expect(morningSnackParts.category == "Morning snack")
+        #expect(morningSnackParts.time == "")
+
+        let afternoonSnack = makeMeal(
+            type: .snack,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .snack, snackPeriod: .afternoon, timeZone: tz)
+        )
+        let afternoonSnackParts = MealTimeSchedule.displayParts(for: afternoonSnack)
+        #expect(afternoonSnackParts.category == "Afternoon snack")
+        #expect(afternoonSnackParts.time == "")
+
+        let eveningSnack = makeMeal(
+            type: .snack,
+            eatenAt: MealTimeSchedule.assumedDate(on: today, mealType: .snack, snackPeriod: .evening, timeZone: tz)
+        )
+        let eveningSnackParts = MealTimeSchedule.displayParts(for: eveningSnack)
+        #expect(eveningSnackParts.category == "Evening snack")
+        #expect(eveningSnackParts.time == "")
+
+        var explicitBreakfastComps = calendar.dateComponents([.year, .month, .day], from: today)
+        explicitBreakfastComps.hour = 8
+        explicitBreakfastComps.minute = 15
+        explicitBreakfastComps.second = 0
+        explicitBreakfastComps.timeZone = tz
+        let explicitBreakfastDate = MealTimeSchedule.exactDate(try #require(calendar.date(from: explicitBreakfastComps)), timeZone: tz)
+        let explicitBreakfastParts = MealTimeSchedule.displayParts(for: makeMeal(type: .breakfast, eatenAt: explicitBreakfastDate))
+        #expect(explicitBreakfastParts.category == "Breakfast")
+        #expect(explicitBreakfastParts.time == explicitBreakfastDate.formatted(date: .omitted, time: .shortened))
+        #expect(!explicitBreakfastParts.time.isEmpty)
+
+        var explicitSnackComps = calendar.dateComponents([.year, .month, .day], from: today)
+        explicitSnackComps.hour = 15
+        explicitSnackComps.minute = 40
+        explicitSnackComps.second = 0
+        explicitSnackComps.timeZone = tz
+        let explicitSnackDate = MealTimeSchedule.exactDate(try #require(calendar.date(from: explicitSnackComps)), timeZone: tz)
+        let explicitSnackParts = MealTimeSchedule.displayParts(for: makeMeal(type: .snack, eatenAt: explicitSnackDate))
+        #expect(explicitSnackParts.category == "Snack")
+        #expect(explicitSnackParts.time == explicitSnackDate.formatted(date: .omitted, time: .shortened))
+
+        // Verify includeDateIfNotToday omits date for today and includes date prefix for prior days.
+        let todaySnackWithDateFlag = MealTimeSchedule.displayParts(for: morningSnack, includeDateIfNotToday: true)
+        #expect(todaySnackWithDateFlag.category == "Morning snack")
+        #expect(todaySnackWithDateFlag.time == "")
+
+        let priorDay = try #require(calendar.date(byAdding: .day, value: -2, to: today))
+        let priorDinnerDate = MealTimeSchedule.assumedDate(on: priorDay, mealType: .dinner, timeZone: tz)
+        let priorDinner = makeMeal(
+            type: .dinner,
+            eatenAt: priorDinnerDate,
+            localDate: localDateKey(priorDay)
+        )
+        let priorDinnerParts = MealTimeSchedule.displayParts(for: priorDinner, includeDateIfNotToday: true)
+        let expectedDatePrefix = priorDinnerDate.formatted(.dateTime.month(.abbreviated).day())
+        #expect(priorDinnerParts.category == "Dinner")
+        #expect(priorDinnerParts.time == "\(expectedDatePrefix) \u{00B7} Evening")
+
+        let priorSnackDate = MealTimeSchedule.assumedDate(on: priorDay, mealType: .snack, snackPeriod: .morning, timeZone: tz)
+        let priorSnack = makeMeal(
+            type: .snack,
+            eatenAt: priorSnackDate,
+            localDate: localDateKey(priorDay)
+        )
+        let priorSnackParts = MealTimeSchedule.displayParts(for: priorSnack, includeDateIfNotToday: true)
+        #expect(priorSnackParts.category == "Morning snack")
+        #expect(priorSnackParts.time == priorSnackDate.formatted(.dateTime.month(.abbreviated).day()))
+    }
+
+    @Test("ReviewDraft with assumed evening snack encodes via toMeal() and round-trips via ReviewDraft.from(meal:photos:)")
+    func reviewDraftRoundTripsAssumedEveningSnack() {
+        let day = Date()
+        let draft = ReviewDraft(
+            title: "Dark chocolate",
+            mealType: .snack,
+            eatenAt: day,
+            hasExactTime: false,
+            snackPeriod: .evening,
+            captureMethod: .manualDB,
+            items: [
+                ReviewItemDraft(
+                    displayName: "Dark chocolate",
+                    servingLabel: "2 squares",
+                    baseNutrition: NutritionSnapshot(caloriesKcal: 120, proteinG: 2, carbsG: 10, fatG: 8)
+                ),
+            ]
+        )
+
+        #expect(draft.hasExactTime == false)
+        #expect(draft.snackPeriod == .evening)
+
+        let meal = draft.toMeal()
+        #expect(meal.mealType == .snack)
+        #expect(MealTimeSchedule.isAssumedInterval(meal.eatenAt))
+        #expect(MealTimeSchedule.snackPeriod(for: meal.eatenAt) == .evening)
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let comps = calendar.dateComponents([.hour, .minute, .second], from: meal.eatenAt)
+        #expect(comps.hour == 21)
+        #expect(comps.minute == 0)
+        #expect(comps.second == 59)
+
+        let displayParts = MealTimeSchedule.displayParts(for: meal)
+        #expect(displayParts.category == "Evening snack")
+        #expect(displayParts.time == "")
+
+        let restored = ReviewDraft.from(meal: meal, photos: [])
+        #expect(restored.mealType == .snack)
+        #expect(restored.hasExactTime == false)
+        #expect(restored.snackPeriod == .evening)
+        #expect(restored.eatenAt == meal.eatenAt)
     }
 }

@@ -251,10 +251,11 @@ public struct TodayView: View {
                         ForEach(sortedMeals) { meal in
                             let isPending = meal.aiStatus == .pending
                             let totals = meal.totalNutrition
+                            let timeParts = MealTimeSchedule.displayParts(for: meal)
                             NNMealRow(
                                 title: meal.title,
-                                mealType: meal.mealType.displayName,
-                                time: meal.eatenAt.formatted(date: .omitted, time: .shortened),
+                                mealType: timeParts.category,
+                                time: timeParts.time,
                                 kcal: totals.caloriesKcal,
                                 protein: isPending ? nil : totals.proteinG,
                                 carbs: isPending ? nil : totals.carbsG,

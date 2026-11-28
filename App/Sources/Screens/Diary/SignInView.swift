@@ -98,7 +98,7 @@ public struct SignInView: View {
 
     private var brandHeader: some View {
         HStack(spacing: 10) {
-            NNPersimmonMark(size: 32)
+            NNAppIconMark(size: 32)
             Text("nomnom")
                 .font(NNFont.serif(size: 28, relativeTo: .title2))
                 .tracking(-0.01 * 28)
@@ -224,7 +224,7 @@ public struct SignInView: View {
         NNCard(tone: .default, padding: compact ? .md : .lg) {
             VStack(alignment: .leading, spacing: compact ? 12 : 16) {
                 HStack(alignment: .center, spacing: 12) {
-                    NNPersimmonMark(size: compact ? 40 : 48)
+                    NNAppIconMark(size: compact ? 40 : 48)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("A quiet food diary.")
                             .nnTextStyle(compact ? .headline : .title2)
@@ -328,12 +328,13 @@ public struct SignInView: View {
     }
 }
 
-// MARK: - Persimmon Brand Mark
+// MARK: - Onigiri Brand Mark
 
-/// Vector rendering of the nomnom app icon (`design-system/assets/app-icon.svg`):
-/// a persimmon seen from above on deep green (`#1f4127`).
-public struct NNPersimmonMark: View {
+/// Vector rendering of the nomnom app icon (`design-system/assets/app-icon.svg` and
+/// `app-icon-dark.svg`): an onigiri on matcha green (light) or obsidian stone (dark).
+public struct NNAppIconMark: View {
     public let size: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
 
     public init(size: CGFloat = 32) {
         self.size = size
@@ -342,81 +343,62 @@ public struct NNPersimmonMark: View {
     public var body: some View {
         let cornerRadius = size * 0.2237
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let isDark = colorScheme == .dark
 
         Canvas { context, canvasSize in
             let scale = min(canvasSize.width, canvasSize.height) / 100.0
             context.scaleBy(x: scale, y: scale)
 
-            // Deep green ground (#1f4127)
-            context.fill(
-                Path(CGRect(x: 0, y: 0, width: 100, height: 100)),
-                with: .color(NNColor.appIconGreen)
-            )
+            let bgColor = isDark
+                ? Color(.sRGB, red: 0x0C / 255.0, green: 0x0D / 255.0, blue: 0x10 / 255.0)
+                : Color(.sRGB, red: 0x2B / 255.0, green: 0x63 / 255.0, blue: 0x3A / 255.0)
+            let shadowColor = isDark
+                ? Color(.sRGB, red: 0x39 / 255.0, green: 0x3E / 255.0, blue: 0x43 / 255.0)
+                : Color(.sRGB, red: 0x1F / 255.0, green: 0x41 / 255.0, blue: 0x27 / 255.0)
+            let riceColor = Color(.sRGB, red: 0xF9 / 255.0, green: 0xFA / 255.0, blue: 0xFB / 255.0)
+            let noriColor = isDark
+                ? Color(.sRGB, red: 0x39 / 255.0, green: 0x3E / 255.0, blue: 0x43 / 255.0)
+                : Color(.sRGB, red: 0x0C / 255.0, green: 0x0D / 255.0, blue: 0x10 / 255.0)
+            let fillingColor = Color(.sRGB, red: 0xF1 / 255.0, green: 0x61 / 255.0, blue: 0x27 / 255.0)
 
-            // Slight 1.02 scale centered at (50, 50) matching app-icon.svg
-            context.translateBy(x: 50, y: 50)
-            context.scaleBy(x: 1.02, y: 1.02)
-            context.translateBy(x: -50, y: -50)
+            // Background ground
+            context.fill(Path(CGRect(x: 0, y: 0, width: 100, height: 100)), with: .color(bgColor))
 
-            // Persimmon base shadow (#a33714)
-            let shadowRect = CGRect(x: 19, y: 22, width: 62, height: 62)
-            context.fill(
-                Path(roundedRect: shadowRect, cornerRadius: 27),
-                with: .color(Color(.sRGB, red: 0xA3 / 255.0, green: 0x37 / 255.0, blue: 0x14 / 255.0))
-            )
+            let strokeStyle = StrokeStyle(lineWidth: 16, lineCap: .round, lineJoin: .round)
 
-            // Persimmon fruit body (#f16127)
-            let fruitRect = CGRect(x: 19, y: 19, width: 62, height: 62)
-            context.fill(
-                Path(roundedRect: fruitRect, cornerRadius: 27),
-                with: .color(Color(.sRGB, red: 0xF1 / 255.0, green: 0x61 / 255.0, blue: 0x27 / 255.0))
-            )
-
-            // Highlight sheen (#ffa274 at 0.75 opacity, rotated -38 deg around (35, 33))
-            context.drawLayer { layer in
-                layer.translateBy(x: 35, y: 33)
-                layer.rotate(by: .degrees(-38))
-                let sheen = Path(ellipseIn: CGRect(x: -8, y: -4.5, width: 16, height: 9))
-                layer.fill(
-                    sheen,
-                    with: .color(Color(.sRGB, red: 0xFF / 255.0, green: 0xA2 / 255.0, blue: 0x74 / 255.0, opacity: 0.75))
-                )
-            }
-
-            // Four green calyx leaves (#2b633a)
-            let calyxColor = Color(.sRGB, red: 0x2B / 255.0, green: 0x63 / 255.0, blue: 0x3A / 255.0)
-            let leafPath: Path = {
+            func trianglePath(offsetY: CGFloat) -> Path {
                 var p = Path()
-                p.move(to: CGPoint(x: 50, y: 51))
-                p.addCurve(
-                    to: CGPoint(x: 50, y: 29),
-                    control1: CGPoint(x: 43, y: 45),
-                    control2: CGPoint(x: 42.5, y: 36)
-                )
-                p.addCurve(
-                    to: CGPoint(x: 50, y: 51),
-                    control1: CGPoint(x: 57.5, y: 36),
-                    control2: CGPoint(x: 57, y: 45)
-                )
+                p.move(to: CGPoint(x: 50, y: 26 + offsetY))
+                p.addLine(to: CGPoint(x: 78, y: 74 + offsetY))
+                p.addLine(to: CGPoint(x: 22, y: 74 + offsetY))
                 p.closeSubpath()
                 return p
-            }()
-
-            for angle in [45.0, 135.0, 225.0, 315.0] {
-                context.drawLayer { layer in
-                    layer.translateBy(x: 50, y: 50)
-                    layer.rotate(by: .degrees(angle))
-                    layer.translateBy(x: -50, y: -50)
-                    layer.fill(leafPath, with: .color(calyxColor))
-                }
             }
 
-            // Center stem dot (#0c0d10)
-            let stem = Path(ellipseIn: CGRect(x: 50 - 3.4, y: 50 - 3.4, width: 6.8, height: 6.8))
-            context.fill(
-                stem,
-                with: .color(Color(.sRGB, red: 0x0C / 255.0, green: 0x0D / 255.0, blue: 0x10 / 255.0))
-            )
+            // Shadow triangle translated (0, 3)
+            let shadowTri = trianglePath(offsetY: 3)
+            context.fill(shadowTri, with: .color(shadowColor))
+            context.stroke(shadowTri, with: .color(shadowColor), style: strokeStyle)
+
+            // Rice triangle
+            let riceTri = trianglePath(offsetY: 0)
+            context.fill(riceTri, with: .color(riceColor))
+            context.stroke(riceTri, with: .color(riceColor), style: strokeStyle)
+
+            // Nori wrap: M36 85 V62 a3 3 0 0 1 3-3 h22 a3 3 0 0 1 3 3 V85 Z
+            var nori = Path()
+            nori.move(to: CGPoint(x: 36, y: 85))
+            nori.addLine(to: CGPoint(x: 36, y: 62))
+            nori.addArc(tangent1End: CGPoint(x: 36, y: 59), tangent2End: CGPoint(x: 39, y: 59), radius: 3)
+            nori.addLine(to: CGPoint(x: 61, y: 59))
+            nori.addArc(tangent1End: CGPoint(x: 64, y: 59), tangent2End: CGPoint(x: 64, y: 62), radius: 3)
+            nori.addLine(to: CGPoint(x: 64, y: 85))
+            nori.closeSubpath()
+            context.fill(nori, with: .color(noriColor))
+
+            // Persimmon filling dot (cx=50, cy=42, r=5.5)
+            let dot = Path(ellipseIn: CGRect(x: 50 - 5.5, y: 42 - 5.5, width: 11, height: 11))
+            context.fill(dot, with: .color(fillingColor))
         }
         .frame(width: size, height: size)
         .clipShape(shape)

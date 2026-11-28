@@ -45,22 +45,31 @@ public struct MealDetailView: View {
         meal.totalNutrition
     }
 
-    private var formattedEatenTime: String {
-        if Calendar.current.isDateInToday(meal.eatenAt) {
-            return meal.eatenAt.formatted(date: .omitted, time: .shortened)
-        }
-        return meal.eatenAt.formatted(date: .abbreviated, time: .shortened)
+    private var mealSubtitle: String {
+        let parts = MealTimeSchedule.displayParts(for: meal, includeDateIfNotToday: true)
+        return NNFormatting.metadataLine(parts.category, parts.time)
     }
 
-    private var hasDistinctLoggedTime: Bool {
-        abs(meal.eatenAt.timeIntervalSince(meal.createdAt)) > 120
+    private var shouldShowLoggedAtNote: Bool {
+        let tz = TimeZone(identifier: meal.timezoneId) ?? .current
+        return MealTimeSchedule.isAssumedInterval(meal.eatenAt, timeZone: tz)
+            || abs(meal.eatenAt.timeIntervalSince(meal.createdAt)) > 120
+    }
+
+    private var formattedLoggedAt: String {
+        if Calendar.current.isDateInToday(meal.createdAt),
+           Calendar.current.isDateInToday(meal.eatenAt)
+        {
+            return meal.createdAt.formatted(date: .omitted, time: .shortened)
+        }
+        return meal.createdAt.formatted(date: .abbreviated, time: .shortened)
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
                 largeTitle: meal.title,
-                subtitle: NNFormatting.metadataLine(meal.mealType.displayName, formattedEatenTime),
+                subtitle: mealSubtitle,
                 leading: {
                     if showCloseButton {
                         NNIconButton(
@@ -106,13 +115,13 @@ public struct MealDetailView: View {
                             message: "We'll analyse this photo as soon as you're back online. Nothing else to do."
                         )
 
-                        if hasDistinctLoggedTime {
+                        if shouldShowLoggedAtNote {
                             loggedTimestampNote
                         }
                     } else {
                         nutritionSummaryCard
 
-                        if hasDistinctLoggedTime {
+                        if shouldShowLoggedAtNote {
                             loggedTimestampNote
                         }
 
@@ -259,7 +268,7 @@ public struct MealDetailView: View {
     private var loggedTimestampNote: some View {
         HStack(spacing: 6) {
             NNIconView(.pending, size: 13, weight: .regular, color: NNColor.textTertiary)
-            Text("Logged \(meal.createdAt.formatted(date: .abbreviated, time: .shortened))")
+            Text("Logged \(formattedLoggedAt)")
                 .nnTextStyle(.footnote)
                 .foregroundStyle(NNColor.textTertiary)
         }

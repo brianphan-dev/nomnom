@@ -3,8 +3,9 @@ import NomNomShared
 import NomNomCore
 import NomNomDesignSystem
 
-/// Meal estimate review & verification screen supporting editable time eaten, notes, multi-photo gallery,
-/// per-item portion multipliers, inline manual item editing, collapsible sauces/oils, calm Atwater validation,
+/// Meal estimate review & verification screen supporting optional exact time eaten with assumed meal
+/// intervals and snack time-of-day, notes, multi-photo gallery, per-item portion multipliers,
+/// inline manual item editing, collapsible sauces/oils, calm Atwater validation,
 /// and adaptive dual-pane layout on iPhone Duo unfolded and iPad.
 public struct ReviewView: View {
     private let store: NomNomAppStore
@@ -14,6 +15,10 @@ public struct ReviewView: View {
     private let onSaved: (Meal) -> Void
 
     @State private var draft: ReviewDraft
+    @State private var eatenDate: Date
+    @State private var hasExactTime: Bool
+    @State private var exactClockTime: Date
+    @State private var snackPeriod: SnackPeriod
     @State private var expandedItemID: UUID?
     @State private var isSaucesExpanded: Bool = false
     @State private var isSaving: Bool = false
@@ -35,9 +40,37 @@ public struct ReviewView: View {
         self.originalPhotoIds = draft.isEditingExistingMeal ? draft.photos.map(\.id) : []
         self.enteredAt = draft.originalCreatedAt ?? Date()
         self._draft = State(initialValue: draft)
+        self._eatenDate = State(initialValue: draft.eatenAt)
+        self._hasExactTime = State(initialValue: draft.hasExactTime)
+        self._exactClockTime = State(initialValue: draft.eatenAt)
+        self._snackPeriod = State(initialValue: draft.snackPeriod)
         self._expandedItemID = State(initialValue: draft.items.first(where: \.needsCheck)?.id)
         self.onBack = onBack
         self.onSaved = onSaved
+    }
+
+    private var resolvedEatenAt: Date {
+        if hasExactTime {
+            return MealTimeSchedule.combine(day: eatenDate, clockTime: exactClockTime)
+        }
+        return MealTimeSchedule.assumedDate(
+            on: eatenDate,
+            mealType: draft.mealType,
+            snackPeriod: snackPeriod
+        )
+    }
+
+    private var assumedIntervalSubtitle: String {
+        switch draft.mealType {
+        case .breakfast:
+            "Assumed morning interval"
+        case .lunch:
+            "Assumed midday interval"
+        case .dinner:
+            "Assumed evening interval"
+        case .snack:
+            "Grouped as \(snackPeriod.displayTitle.lowercased())"
+        }
     }
 
     private var notesBinding: Binding<String> {
@@ -101,6 +134,21 @@ public struct ReviewView: View {
             }
         }
         .background(NNColor.bgApp.ignoresSafeArea())
+        .onChange(of: eatenDate) { _, _ in
+            syncScheduleToDraft()
+        }
+        .onChange(of: hasExactTime) { _, _ in
+            syncScheduleToDraft()
+        }
+        .onChange(of: exactClockTime) { _, _ in
+            syncScheduleToDraft()
+        }
+        .onChange(of: snackPeriod) { _, _ in
+            syncScheduleToDraft()
+        }
+        .onChange(of: draft.mealType) { _, _ in
+            syncScheduleToDraft()
+        }
         .sheet(isPresented: $showAddItemSheet) {
             ReviewAddItemSheet(store: store) { addedItem in
                 draft.items.append(addedItem)
@@ -368,21 +416,87 @@ public struct ReviewView: View {
                     )
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Time eaten \u{00B7} Required")
+                if draft.mealType == .snack && !hasExactTime {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Time of day")
+                            .nnOverlineStyle()
+
+                        NNSegmentedControl(
+                            options: SnackPeriod.allCases.map { NNSegmentOption(value: $0, label: $0.shortLabel) },
+                            selection: $snackPeriod,
+                            size: .sm
+                        )
+                    }
+                    .transition(.opacity)
+                }
+
+                Rectangle()
+                    .fill(NNColor.borderHairline)
+                    .frame(height: 1)
+
+                HStack(alignment: .center, spacing: NNSpacing.s3) {
+                    Text("Date")
                         .nnOverlineStyle()
+
+                    Spacer(minLength: 8)
 
                     DatePicker(
                         "",
-                        selection: $draft.eatenAt,
-                        displayedComponents: [.date, .hourAndMinute]
+                        selection: $eatenDate,
+                        displayedComponents: [.date]
                     )
                     .datePickerStyle(.compact)
                     .tint(NNColor.ink)
                     .labelsHidden()
-                    .accessibilityLabel("Time eaten")
+                    .accessibilityLabel("Date")
+                }
 
-                    if draft.isEditingExistingMeal || abs(draft.eatenAt.timeIntervalSince(enteredAt)) > 120 {
+                VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                    Text("Time eaten \u{00B7} Optional")
+                        .nnOverlineStyle()
+
+                    HStack(alignment: .center, spacing: NNSpacing.s3) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Specify exact time")
+                                .nnTextStyle(.subhead)
+                                .foregroundStyle(NNColor.textPrimary)
+
+                            if !hasExactTime {
+                                Text(assumedIntervalSubtitle)
+                                    .nnTextStyle(.caption)
+                                    .foregroundStyle(NNColor.textSecondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        NNSwitch(isOn: $hasExactTime, label: "Specify exact time")
+                    }
+
+                    if hasExactTime {
+                        HStack(alignment: .center, spacing: NNSpacing.s3) {
+                            Text("Clock time")
+                                .nnTextStyle(.footnote)
+                                .foregroundStyle(NNColor.textSecondary)
+
+                            Spacer(minLength: 8)
+
+                            DatePicker(
+                                "",
+                                selection: $exactClockTime,
+                                displayedComponents: [.hourAndMinute]
+                            )
+                            .datePickerStyle(.compact)
+                            .tint(NNColor.ink)
+                            .labelsHidden()
+                            .accessibilityLabel("Exact time eaten")
+                        }
+                        .transition(.opacity)
+                    }
+
+                    if draft.isEditingExistingMeal
+                        || !Calendar.current.isDate(eatenDate, inSameDayAs: enteredAt)
+                        || (hasExactTime && abs(resolvedEatenAt.timeIntervalSince(enteredAt)) > 120)
+                    {
                         Text("Entered at \(enteredAt.formatted(date: .abbreviated, time: .shortened))")
                             .nnTextStyle(.caption)
                             .foregroundStyle(NNColor.textTertiary)
@@ -413,6 +527,8 @@ public struct ReviewView: View {
                     )
                 }
             }
+            .animation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durFast), value: draft.mealType)
+            .animation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durFast), value: hasExactTime)
         }
     }
 
@@ -647,12 +763,19 @@ public struct ReviewView: View {
         )
     }
 
+    private func syncScheduleToDraft() {
+        draft.hasExactTime = hasExactTime
+        draft.snackPeriod = snackPeriod
+        draft.eatenAt = resolvedEatenAt
+    }
+
     private func saveMeal() async {
         guard !isSaving, canSave else { return }
         isSaving = true
         saveErrorMessage = nil
         defer { isSaving = false }
 
+        syncScheduleToDraft()
         let meal = draft.toMeal()
         AppPhotoStorage.savePhotos(
             draft.photos,

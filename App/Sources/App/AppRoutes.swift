@@ -157,6 +157,8 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
     public var title: String
     public var mealType: MealType
     public var eatenAt: Date
+    public var hasExactTime: Bool
+    public var snackPeriod: SnackPeriod
     public var captureMethod: CaptureMethod
     public var photos: [MealPhotoAttachment]
     public var items: [ReviewItemDraft]
@@ -191,6 +193,8 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
         title: String,
         mealType: MealType = .defaultForCurrentTime(),
         eatenAt: Date = Date(),
+        hasExactTime: Bool? = nil,
+        snackPeriod: SnackPeriod? = nil,
         captureMethod: CaptureMethod = .manualDB,
         photoJPEGData: Data? = nil,
         photos: [MealPhotoAttachment]? = nil,
@@ -206,6 +210,8 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
         self.title = title
         self.mealType = mealType
         self.eatenAt = eatenAt
+        self.hasExactTime = hasExactTime ?? !MealTimeSchedule.isAssumedInterval(eatenAt)
+        self.snackPeriod = snackPeriod ?? MealTimeSchedule.snackPeriod(for: eatenAt)
         self.captureMethod = captureMethod
         if let photos {
             self.photos = photos
@@ -336,7 +342,18 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
         mealId overrideMealId: UUID? = nil
     ) -> Meal {
         let effectiveMealId = overrideMealId ?? editingMealId ?? UUID()
-        let effectiveEatenAt = overrideEatenAt ?? eatenAt
+        let effectiveEatenAt: Date
+        if let overrideEatenAt {
+            effectiveEatenAt = overrideEatenAt
+        } else if hasExactTime {
+            effectiveEatenAt = MealTimeSchedule.exactDate(eatenAt)
+        } else {
+            effectiveEatenAt = MealTimeSchedule.assumedDate(
+                on: eatenAt,
+                mealType: mealType,
+                snackPeriod: snackPeriod
+            )
+        }
         let effectiveLocalDate = localDate ?? NomNomAppStore.localDateString(for: effectiveEatenAt)
 
         var entryItems: [MealEntryItem] = items.enumerated().map { index, item in
@@ -412,6 +429,184 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             createdAt: originalCreatedAt ?? Date(),
             updatedAt: Date()
         )
+    }
+}
+
+// MARK: - Optional Time Eaten & Meal Time Intervals
+
+/// Time-of-day bucket differentiating snacks when exact time eaten is not entered.
+public enum SnackPeriod: String, CaseIterable, Hashable, Sendable, Identifiable {
+    case morning
+    case afternoon
+    case evening
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .morning: "Morning"
+        case .afternoon: "Afternoon"
+        case .evening: "Evening"
+        }
+    }
+
+    public var displayTitle: String {
+        switch self {
+        case .morning: "Morning snack"
+        case .afternoon: "Afternoon snack"
+        case .evening: "Evening snack"
+        }
+    }
+
+    public var canonicalHourMinute: (hour: Int, minute: Int) {
+        switch self {
+        case .morning: (10, 30)
+        case .afternoon: (15, 30)
+        case .evening: (21, 0)
+        }
+    }
+
+    public static func defaultForCurrentTime(
+        _ date: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> SnackPeriod {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let hour = calendar.component(.hour, from: date)
+        switch hour {
+        case 0..<12: return .morning
+        case 12..<18: return .afternoon
+        default: return .evening
+        }
+    }
+}
+
+/// Maps optional exact time vs. assumed meal intervals onto deterministic chronological `eatenAt` timestamps
+/// so chronological sorting and multi-device sync work seamlessly with zero schema changes.
+public enum MealTimeSchedule: Sendable {
+    /// Deterministic second marker (`:59`) denoting an assumed meal interval rather than an explicit clock time.
+    /// Explicitly chosen times always clamp seconds to `:00`.
+    public static let assumedIntervalSecond = 59
+
+    /// Assumed interval label for a main meal category (or snack period).
+    public static func intervalLabel(for mealType: MealType, snackPeriod: SnackPeriod) -> String {
+        switch mealType {
+        case .breakfast: "Morning"
+        case .lunch: "Midday"
+        case .dinner: "Evening"
+        case .snack: snackPeriod.shortLabel
+        }
+    }
+
+    /// Canonical chronological anchor `(hour, minute)` for an assumed meal interval on a given calendar day.
+    /// Ordering: Breakfast (08:30) < Morning snack (10:30) < Lunch (12:30) < Afternoon snack (15:30) < Dinner (18:30) < Evening snack (21:00).
+    public static func canonicalHourMinute(
+        for mealType: MealType,
+        snackPeriod: SnackPeriod
+    ) -> (hour: Int, minute: Int) {
+        switch mealType {
+        case .breakfast: (8, 30)
+        case .lunch: (12, 30)
+        case .dinner: (18, 30)
+        case .snack: snackPeriod.canonicalHourMinute
+        }
+    }
+
+    /// Builds a canonical `eatenAt` timestamp on `day` for an assumed meal interval (time not entered).
+    public static func assumedDate(
+        on day: Date,
+        mealType: MealType,
+        snackPeriod: SnackPeriod = .afternoon,
+        timeZone: TimeZone = .current
+    ) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let dayParts = calendar.dateComponents([.year, .month, .day], from: day)
+        let (hour, minute) = canonicalHourMinute(for: mealType, snackPeriod: snackPeriod)
+
+        var components = DateComponents()
+        components.year = dayParts.year
+        components.month = dayParts.month
+        components.day = dayParts.day
+        components.hour = hour
+        components.minute = minute
+        components.second = assumedIntervalSecond
+        components.timeZone = timeZone
+
+        return calendar.date(from: components) ?? day
+    }
+
+    /// Clamps an explicitly chosen exact clock time to `:00` seconds so it never collides with `:59`.
+    public static func exactDate(_ date: Date, timeZone: TimeZone = .current) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        var components = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        components.second = 0
+        components.timeZone = timeZone
+        return calendar.date(from: components) ?? date
+    }
+
+    /// Combines the calendar date from `day` with the hour/minute from `clockTime` (clamped to `:00` seconds).
+    public static func combine(day: Date, clockTime: Date, timeZone: TimeZone = .current) -> Date {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let dayParts = calendar.dateComponents([.year, .month, .day], from: day)
+        let timeParts = calendar.dateComponents([.hour, .minute], from: clockTime)
+        var components = DateComponents()
+        components.year = dayParts.year
+        components.month = dayParts.month
+        components.day = dayParts.day
+        components.hour = timeParts.hour
+        components.minute = timeParts.minute
+        components.second = 0
+        components.timeZone = timeZone
+        return calendar.date(from: components) ?? day
+    }
+
+    /// Returns `true` when `date` encodes an assumed time interval (no exact time entered).
+    public static func isAssumedInterval(_ date: Date, timeZone: TimeZone = .current) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        return calendar.component(.second, from: date) == assumedIntervalSecond
+    }
+
+    /// Infers the snack period (Morning / Afternoon / Evening) from a snack's `eatenAt`.
+    public static func snackPeriod(for date: Date, timeZone: TimeZone = .current) -> SnackPeriod {
+        SnackPeriod.defaultForCurrentTime(date, timeZone: timeZone)
+    }
+
+    /// Resolves display metadata (`category`, `time`) for `NNMealRow` and `MealDetailView`.
+    /// - Exact time entered: `("Breakfast", "8:15 AM")` or `("Snack", "3:40 PM")`
+    /// - Assumed Breakfast/Lunch/Dinner: `("Breakfast", "Morning")` / `("Lunch", "Midday")` / `("Dinner", "Evening")`
+    /// - Assumed Snack: `("Morning snack", "")` / `("Afternoon snack", "")` / `("Evening snack", "")`
+    public static func displayParts(
+        for meal: Meal,
+        includeDateIfNotToday: Bool = false
+    ) -> (category: String, time: String) {
+        let tz = TimeZone(identifier: meal.timezoneId) ?? .current
+        let assumed = isAssumedInterval(meal.eatenAt, timeZone: tz)
+        let datePrefix: String? = {
+            guard includeDateIfNotToday else { return nil }
+            var calendar = Calendar.current
+            calendar.timeZone = tz
+            if calendar.isDateInToday(meal.eatenAt) { return nil }
+            return meal.eatenAt.formatted(.dateTime.month(.abbreviated).day())
+        }()
+
+        if assumed {
+            if meal.mealType == .snack {
+                let period = snackPeriod(for: meal.eatenAt, timeZone: tz)
+                return (period.displayTitle, datePrefix ?? "")
+            } else {
+                let interval = intervalLabel(for: meal.mealType, snackPeriod: .afternoon)
+                let timePart = NNFormatting.metadataLine(datePrefix, interval)
+                return (meal.mealType.displayName, timePart)
+            }
+        } else {
+            let clock = meal.eatenAt.formatted(date: .omitted, time: .shortened)
+            let timePart = NNFormatting.metadataLine(datePrefix, clock)
+            return (meal.mealType.displayName, timePart)
+        }
     }
 }
 

@@ -108,7 +108,7 @@ Examples
 - Use the `Icon` component (`<Icon name="camera" weight="fill" />`) or the raw classes (`<i class="ph ph-camera">`).
 - Core vocabulary: `camera` (snap), `barcode`, `pencil-simple` (manual), `sparkle` (anything AI), `question` (Check), `clock` (pending), `cloud-check` / `arrows-clockwise` / `cloud-slash` (sync), `download-simple` (import), `export`, `heartbeat` (Apple Health), `trash`.
 - No emoji. No unicode glyphs as icons, apart from typographic `×` and `·` in text. No custom SVG icons.
-- **App icon:** a persimmon seen from above on deep green (`assets/app-icon.svg`, dark variant `assets/app-icon-dark.svg`; card `guidelines/brand-app-icon.html`). Chosen from `explorations/App Icons.html` (option 2a). The master is a full-bleed square; apply the platform corner mask. The deep green ground (#1f4127) is used only by the icon and is not a UI token.
+- **App icon:** an onigiri (rice ball wrapped in nori, with a persimmon dot) on matcha green (`assets/app-icon.svg`, dark variant `assets/app-icon-dark.svg`; card `guidelines/brand-app-icon.html`). Chosen from `explorations/App Icons.html` (option 3h). The master is a full-bleed square; apply the platform corner mask. The ground is `--matcha-700` (#2b633a).
 - **Wordmark:** there is no separate logo. The name is set in Instrument Serif, lowercase, as plain type (`guidelines/brand-wordmark.html`), optionally with the app icon to its left.
 
 ## Components
@@ -130,7 +130,7 @@ Each has `Name.jsx`, `Name.d.ts` and `Name.prompt.md`. Styling lives in the grou
 - `components/`: 25 components in five groups, one `*.card.html` per group.
 - `assets/`: `app-icon.svg`, `app-icon-dark.svg`.
 - `guidelines/`: 19 foundation specimen cards (Colors, Type, Spacing, Motion, Brand).
-- `explorations/`: `App Icons.html`, the icon option canvas (rounds 1 and 2).
+- `explorations/`: `App Icons.html`, the icon option canvas (rounds 1 to 4).
 - `ui_kits/ios/`: interactive iPhone click-through (`index.html`), screens as JSX.
 - `ui_kits/duo/`: iPhone Duo folded and unfolded layouts.
 - `thumbnail.html`: project tile.
