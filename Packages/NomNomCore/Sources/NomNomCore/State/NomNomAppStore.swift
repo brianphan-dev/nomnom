@@ -464,6 +464,8 @@ public final class NomNomAppStore {
 
         do {
             let (response, remaining) = try await apiClient.analyzeMealPhoto(request)
+            isOffline = false
+            isBackendHealthy = true
             if let remaining {
                 quotaRemaining = remaining
             }
@@ -472,8 +474,12 @@ public final class NomNomAppStore {
             if case let .quotaExceeded(remaining, _, _) = apiError {
                 quotaRemaining = remaining
             } else if apiError.isConnectivityFailure {
-                isOffline = true
-                syncStatus = .offline
+                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
+                    // Slow upstream AI timeout should not latch the entire app offline.
+                } else {
+                    isOffline = true
+                    syncStatus = .offline
+                }
             }
             lastErrorMessage = apiError.localizedDescription
             throw apiError
@@ -502,6 +508,8 @@ public final class NomNomAppStore {
 
         do {
             let (response, remaining) = try await apiClient.estimateMealText(request)
+            isOffline = false
+            isBackendHealthy = true
             if let remaining {
                 quotaRemaining = remaining
             }
@@ -510,8 +518,12 @@ public final class NomNomAppStore {
             if case let .quotaExceeded(remaining, _, _) = apiError {
                 quotaRemaining = remaining
             } else if apiError.isConnectivityFailure {
-                isOffline = true
-                syncStatus = .offline
+                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
+                    // Slow upstream AI timeout should not latch the entire app offline.
+                } else {
+                    isOffline = true
+                    syncStatus = .offline
+                }
             }
             lastErrorMessage = apiError.localizedDescription
             throw apiError
@@ -533,6 +545,8 @@ public final class NomNomAppStore {
         }
 
         let response = try await apiClient.lookupBarcode(cleaned)
+        isOffline = false
+        isBackendHealthy = true
         if response.found, let item = response.foodItem {
             try await store.saveFoodItem(item, enqueueSync: false)
         }
@@ -551,6 +565,8 @@ public final class NomNomAppStore {
 
         do {
             let remote = try await apiClient.searchFoods(query: trimmed)
+            isOffline = false
+            isBackendHealthy = true
             var merged = localMatches
             var seenIds = Set(localMatches.map(\.id))
 
@@ -715,6 +731,7 @@ public final class NomNomAppStore {
         do {
             let report = try await syncEngine.syncNow()
             isOffline = false
+            isBackendHealthy = true
             try await reloadDiaryState()
             let snapshot = await syncEngine.currentSnapshot()
             syncStatus = snapshot.status
