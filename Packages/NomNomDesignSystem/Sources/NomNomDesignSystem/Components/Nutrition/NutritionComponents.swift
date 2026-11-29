@@ -945,17 +945,40 @@ public struct NNWeekDayPoint: Identifiable, Sendable, Hashable {
     public let label: String
     public let kcal: Double
     public let isToday: Bool
+    public let fullDateLabel: String?
+    public let proteinG: Double?
+    public let carbsG: Double?
+    public let fatG: Double?
+    public let mealCount: Int?
 
-    public init(id: String? = nil, label: String, kcal: Double, isToday: Bool = false) {
+    public init(
+        id: String? = nil,
+        label: String,
+        kcal: Double,
+        isToday: Bool = false,
+        fullDateLabel: String? = nil,
+        proteinG: Double? = nil,
+        carbsG: Double? = nil,
+        fatG: Double? = nil,
+        mealCount: Int? = nil
+    ) {
         self.id = id ?? label
         self.label = label
         self.kcal = kcal
         self.isToday = isToday
+        self.fullDateLabel = fullDateLabel
+        self.proteinG = proteinG
+        self.carbsG = carbsG
+        self.fatG = fatG
+        self.mealCount = mealCount
     }
 }
 
 /// 7-day calorie bar chart + dashed target line + weekly average macro bars for iPhone Duo unfolded / iPad right pane.
 /// Matches `design-system/ui_kits/duo/DuoFrame.jsx` (`WeekTrend`) and `duo.css` (`.week*`).
+///
+/// When `onSelectDay` is provided, each column becomes a full-height tappable control; when `selectedDayId`
+/// matches a day in `days`, a compact inspection strip renders directly beneath the chart inside the top card.
 public struct NNWeekTrend: View {
     public let dateRange: String?
     public let days: [NNWeekDayPoint]
@@ -965,6 +988,12 @@ public struct NNWeekTrend: View {
     public let averageFat: NNMacroProgress
     public let showHeader: Bool
     public let helperNote: String?
+    public let selectedDayId: String?
+    public let openDayLabel: String?
+    public let onSelectDay: ((NNWeekDayPoint) -> Void)?
+    public let onOpenDay: ((NNWeekDayPoint) -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         dateRange: String? = nil,
@@ -974,7 +1003,11 @@ public struct NNWeekTrend: View {
         averageCarbs: NNMacroProgress,
         averageFat: NNMacroProgress,
         showHeader: Bool = true,
-        helperNote: String? = "Tap a meal on the left to see its breakdown here."
+        helperNote: String? = "Tap a meal on the left to see its breakdown here.",
+        selectedDayId: String? = nil,
+        openDayLabel: String? = nil,
+        onSelectDay: ((NNWeekDayPoint) -> Void)? = nil,
+        onOpenDay: ((NNWeekDayPoint) -> Void)? = nil
     ) {
         self.dateRange = dateRange
         self.days = days
@@ -984,18 +1017,46 @@ public struct NNWeekTrend: View {
         self.averageFat = averageFat
         self.showHeader = showHeader
         self.helperNote = helperNote
+        self.selectedDayId = selectedDayId
+        self.openDayLabel = openDayLabel
+        self.onSelectDay = onSelectDay
+        self.onOpenDay = onOpenDay
     }
 
-    private var completedDaysAverage: Double {
-        let nonToday = days.filter { !$0.isToday }
-        let sample = nonToday.isEmpty ? days : nonToday
+    /// Average daily calories across logged non-today days, falling back to any logged days (`kcal > 0`),
+    /// or `0` when no days have logged calories.
+    public var completedDaysAverage: Double {
+        let loggedNonToday = days.filter { !$0.isToday && $0.kcal.isFinite && $0.kcal > 0 }
+        let sample = loggedNonToday.isEmpty
+            ? days.filter { $0.kcal.isFinite && $0.kcal > 0 }
+            : loggedNonToday
         guard !sample.isEmpty else { return 0 }
         return sample.reduce(0) { $0 + $1.kcal } / Double(sample.count)
     }
 
+    internal var selectedDay: NNWeekDayPoint? {
+        guard let selectedDayId else { return nil }
+        return days.first { $0.id == selectedDayId }
+    }
+
+    private var hasActiveSelection: Bool {
+        selectedDay != nil
+    }
+
+    internal var resolvedOpenDayLabel: String {
+        if let openDayLabel {
+            let trimmed = openDayLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return "Open day"
+    }
+
     private var chartMaxKcal: Double {
-        let highest = days.map(\.kcal).max() ?? 0
-        return max(highest, targetKcal, 1) * 1.08
+        let highest = days.compactMap { $0.kcal.isFinite ? $0.kcal : nil }.max() ?? 0
+        let safeTarget = targetKcal.isFinite ? targetKcal : 0
+        return max(highest, safeTarget, 1) * 1.08
     }
 
     public var body: some View {
@@ -1018,7 +1079,15 @@ public struct NNWeekTrend: View {
 
                         weekBarChart
                             .padding(.top, 24)
+
+                        if let selectedDay {
+                            selectedDayStrip(for: selectedDay)
+                        }
                     }
+                    .animation(
+                        reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durFast),
+                        value: selectedDayId
+                    )
                 }
 
                 NNCard {
@@ -1042,32 +1111,20 @@ public struct NNWeekTrend: View {
 
     private var weekBarChart: some View {
         let chartHeight: CGFloat = 130
-        let targetRatio = CGFloat(min(1.0, max(0.0, targetKcal / chartMaxKcal)))
+        let safeTarget = targetKcal.isFinite ? targetKcal : 0
+        let targetRatio = CGFloat(min(1.0, max(0.0, safeTarget / chartMaxKcal)))
         let targetOffsetFromBottom = chartHeight * targetRatio
 
-        return VStack(spacing: 8) {
+        return HStack(alignment: .top, spacing: 10) {
+            ForEach(days) { day in
+                dayColumn(for: day, chartHeight: chartHeight)
+            }
+        }
+        .overlay(alignment: .top) {
             ZStack(alignment: .bottom) {
-                HStack(alignment: .bottom, spacing: 10) {
-                    ForEach(days) { day in
-                        let barRatio = CGFloat(min(1.0, max(0.0, day.kcal / chartMaxKcal)))
-                        let barHeight = max(4, chartHeight * barRatio)
-                        UnevenRoundedRectangle(
-                            topLeadingRadius: 10,
-                            bottomLeadingRadius: 4,
-                            bottomTrailingRadius: 4,
-                            topTrailingRadius: 10,
-                            style: .continuous
-                        )
-                        .fill(day.isToday ? NNColor.accent : NNColor.fill2)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: barHeight)
-                    }
-                }
-                .frame(height: chartHeight, alignment: .bottom)
-
                 // Dashed target line + right-aligned target numeral
                 VStack(alignment: .trailing, spacing: 3) {
-                    Text(NNFormatting.kcal(targetKcal))
+                    Text(NNFormatting.kcal(safeTarget))
                         .nnTextStyle(.numXs)
                         .foregroundStyle(NNColor.textTertiary)
                     DashedHorizontalRule()
@@ -1078,19 +1135,339 @@ public struct NNWeekTrend: View {
                         .frame(height: 1)
                 }
                 .offset(y: -targetOffsetFromBottom)
-                .allowsHitTesting(false)
+            }
+            .frame(height: chartHeight, alignment: .bottom)
+            .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder
+    private func dayColumn(for day: NNWeekDayPoint, chartHeight: CGFloat) -> some View {
+        let selected = isSelected(day)
+        if let onSelectDay {
+            Button {
+                withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
+                    onSelectDay(day)
+                }
+            } label: {
+                dayColumnContent(for: day, chartHeight: chartHeight)
+            }
+            .buttonStyle(NNWeekBarButtonStyle())
+            .accessibilityLabel(dayAccessibilityLabel(for: day))
+            .accessibilityAddTraits(selected ? [.isSelected] : [])
+        } else {
+            dayColumnContent(for: day, chartHeight: chartHeight)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(dayAccessibilityLabel(for: day))
+                .accessibilityAddTraits(selected ? [.isSelected] : [])
+        }
+    }
+
+    private func dayColumnContent(for day: NNWeekDayPoint, chartHeight: CGFloat) -> some View {
+        let safeKcal = day.kcal.isFinite ? day.kcal : 0
+        let barRatio = CGFloat(min(1.0, max(0.0, safeKcal / chartMaxKcal)))
+        let barHeight = max(4, chartHeight * barRatio)
+
+        return VStack(spacing: 8) {
+            ZStack(alignment: .bottom) {
+                Color.clear
+                UnevenRoundedRectangle(
+                    topLeadingRadius: 10,
+                    bottomLeadingRadius: 4,
+                    bottomTrailingRadius: 4,
+                    topTrailingRadius: 10,
+                    style: .continuous
+                )
+                .fill(barFillColor(for: day))
+                .opacity(barOpacity(for: day))
+                .frame(maxWidth: .infinity)
+                .frame(height: barHeight)
             }
             .frame(height: chartHeight, alignment: .bottom)
 
-            HStack(spacing: 10) {
-                ForEach(days) { day in
-                    Text(day.label)
-                        .nnTextStyle(.caption)
-                        .foregroundStyle(NNColor.textSecondary)
-                        .frame(maxWidth: .infinity)
+            dayLabelView(for: day)
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+    }
+
+    private func dayLabelView(for day: NNWeekDayPoint) -> some View {
+        let selected = isSelected(day)
+        let showTodayDot = hasActiveSelection && !selected && day.isToday
+        let reserveIndicatorSlot = onSelectDay != nil || hasActiveSelection
+
+        return VStack(spacing: 4) {
+            Text(day.label)
+                .font(
+                    selected
+                        ? NNFont.sans(size: 12, weight: .semibold, relativeTo: .caption)
+                        : NNFont.caption
+                )
+                .foregroundStyle(selected ? NNColor.textPrimary : NNColor.textSecondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+
+            if reserveIndicatorSlot {
+                ZStack {
+                    if selected {
+                        Capsule()
+                            .fill(NNColor.accent)
+                            .frame(width: 14, height: 3)
+                    } else if showTodayDot {
+                        Circle()
+                            .fill(NNColor.accent)
+                            .frame(width: 4, height: 4)
+                    }
+                }
+                .frame(height: 4)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func selectedDayStrip(for day: NNWeekDayPoint) -> some View {
+        let dateText = displayDateLabel(for: day)
+        let mealsText = mealCountLabel(for: day.mealCount)
+        let kcalText = NNFormatting.kcalWithUnit(day.kcal.isFinite ? day.kcal : 0)
+        let showMacros = day.proteinG != nil || day.carbsG != nil || day.fatG != nil
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Rectangle()
+                .fill(NNColor.borderHairline)
+                .frame(height: 1)
+                .padding(.top, NNSpacing.s4)
+                .padding(.bottom, NNSpacing.s3)
+
+            VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                if let onOpenDay {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 0) {
+                            selectedDayHeaderLabels(dateText: dateText, mealsText: mealsText, fixedHorizontal: true)
+                            Spacer(minLength: NNSpacing.s2)
+                            openDayButton(for: day, action: onOpenDay)
+                        }
+
+                        VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                            selectedDayHeaderLabels(dateText: dateText, mealsText: mealsText, fixedHorizontal: false)
+                            openDayButton(for: day, action: onOpenDay)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            Text(dateText)
+                                .font(NNFont.sans(size: 15, weight: .semibold, relativeTo: .subheadline))
+                                .tracking(-0.15)
+                                .foregroundStyle(NNColor.textPrimary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            if let mealsText {
+                                Spacer(minLength: NNSpacing.s2)
+                                Text(mealsText)
+                                    .nnTextStyle(.footnote)
+                                    .foregroundStyle(NNColor.textSecondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                        }
+
+                        selectedDayHeaderLabels(dateText: dateText, mealsText: mealsText, fixedHorizontal: false)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+
+                if showMacros {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 0) {
+                            Text(kcalText)
+                                .font(NNFont.mono(size: 14, weight: .medium, relativeTo: .subheadline))
+                                .tracking(-0.28)
+                                .foregroundStyle(NNColor.textPrimary)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+
+                            Spacer(minLength: NNSpacing.s2)
+
+                            compactMacroReadout(
+                                protein: day.proteinG,
+                                carbs: day.carbsG,
+                                fat: day.fatG
+                            )
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        VStack(alignment: .leading, spacing: NNSpacing.s1) {
+                            Text(kcalText)
+                                .font(NNFont.mono(size: 14, weight: .medium, relativeTo: .subheadline))
+                                .tracking(-0.28)
+                                .foregroundStyle(NNColor.textPrimary)
+                                .lineLimit(1)
+
+                            compactMacroReadout(
+                                protein: day.proteinG,
+                                carbs: day.carbsG,
+                                fat: day.fatG
+                            )
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                } else {
+                    Text(kcalText)
+                        .font(NNFont.mono(size: 14, weight: .medium, relativeTo: .subheadline))
+                        .tracking(-0.28)
+                        .foregroundStyle(NNColor.textPrimary)
+                        .lineLimit(1)
                 }
             }
         }
+        .transition(.opacity)
+    }
+
+    private func selectedDayHeaderLabels(
+        dateText: String,
+        mealsText: String?,
+        fixedHorizontal: Bool
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(dateText)
+                .font(NNFont.sans(size: 15, weight: .semibold, relativeTo: .subheadline))
+                .tracking(-0.15)
+                .foregroundStyle(NNColor.textPrimary)
+                .lineLimit(1)
+                .fixedSize(horizontal: fixedHorizontal, vertical: false)
+
+            if let mealsText {
+                Text(mealsText)
+                    .nnTextStyle(.footnote)
+                    .foregroundStyle(NNColor.textSecondary)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: fixedHorizontal, vertical: false)
+            }
+        }
+    }
+
+    private func openDayButton(
+        for day: NNWeekDayPoint,
+        action: @escaping (NNWeekDayPoint) -> Void
+    ) -> some View {
+        NNButton(
+            resolvedOpenDayLabel,
+            variant: .secondary,
+            size: .sm,
+            iconRight: .chevronRight,
+            iconWeight: .regular
+        ) {
+            action(day)
+        }
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private func compactMacroReadout(protein: Double?, carbs: Double?, fat: Double?) -> some View {
+        HStack(spacing: 6) {
+            macroSegment(letter: "P", value: protein, color: NNColor.macroProteinText)
+            Text("\u{00B7}")
+                .font(NNFont.mono(size: 12, weight: .regular, relativeTo: .caption))
+                .foregroundStyle(NNColor.textTertiary)
+            macroSegment(letter: "C", value: carbs, color: NNColor.macroCarbsText)
+            Text("\u{00B7}")
+                .font(NNFont.mono(size: 12, weight: .regular, relativeTo: .caption))
+                .foregroundStyle(NNColor.textTertiary)
+            macroSegment(letter: "F", value: fat, color: NNColor.macroFatText)
+        }
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(macroAccessibilityLabel(protein: protein, carbs: carbs, fat: fat))
+    }
+
+    private func macroSegment(letter: String, value: Double?, color: Color) -> some View {
+        HStack(spacing: 2) {
+            Text(letter)
+                .font(NNFont.mono(size: 12, weight: .semibold, relativeTo: .caption))
+                .foregroundStyle(color)
+            Text(formattedMacroValue(value))
+                .font(NNFont.mono(size: 12, weight: .medium, relativeTo: .caption))
+                .tracking(-0.24)
+                .foregroundStyle(NNColor.textSecondary)
+        }
+        .lineLimit(1)
+    }
+
+    private func isSelected(_ day: NNWeekDayPoint) -> Bool {
+        selectedDay?.id == day.id
+    }
+
+    private func barFillColor(for day: NNWeekDayPoint) -> Color {
+        if hasActiveSelection {
+            return isSelected(day) ? NNColor.accent : NNColor.fill2
+        }
+        return day.isToday ? NNColor.accent : NNColor.fill2
+    }
+
+    internal func barOpacity(for day: NNWeekDayPoint) -> Double {
+        if hasActiveSelection && !isSelected(day) {
+            return 0.72
+        }
+        return 1.0
+    }
+
+    internal func displayDateLabel(for day: NNWeekDayPoint) -> String {
+        if let fullDateLabel = day.fullDateLabel {
+            let trimmed = fullDateLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
+        }
+        return day.label
+    }
+
+    internal func mealCountLabel(for mealCount: Int?) -> String? {
+        guard let mealCount else { return nil }
+        if mealCount <= 0 {
+            return "No meals logged"
+        }
+        return mealCount == 1 ? "1 meal" : "\(mealCount) meals"
+    }
+
+    internal func dayAccessibilityLabel(for day: NNWeekDayPoint) -> String {
+        let dateLabel = displayDateLabel(for: day)
+        let safeKcal = day.kcal.isFinite ? day.kcal : 0
+        let kcalLabel = NNFormatting.kcalWithUnit(safeKcal)
+        if day.isToday && !dateLabel.localizedCaseInsensitiveContains("today") {
+            return "\(dateLabel), \(kcalLabel), today"
+        }
+        return "\(dateLabel), \(kcalLabel)"
+    }
+
+    private func formattedMacroValue(_ value: Double?) -> String {
+        guard let value, value.isFinite else { return "–" }
+        return String(Int(value.rounded()))
+    }
+
+    private func macroAccessibilityLabel(protein: Double?, carbs: Double?, fat: Double?) -> String {
+        func part(_ name: String, _ value: Double?) -> String {
+            guard let value, value.isFinite else { return "\(name) none" }
+            return "\(name) \(NNFormatting.grams(value))"
+        }
+        return "\(part("Protein", protein)), \(part("Carbs", carbs)), \(part("Fat", fat))"
+    }
+}
+
+private struct NNWeekBarButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(
+                configuration.isPressed && !reduceMotion ? 0.96 : 1.0,
+                anchor: .bottom
+            )
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(
+                reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durFast),
+                value: configuration.isPressed
+            )
     }
 }
 

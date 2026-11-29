@@ -99,6 +99,7 @@ public final class NomNomAppStore {
     // MARK: Diary State
 
     public var selectedDate: Date
+    public private(set) var weekAnchorDate: Date
     public private(set) var todayMeals: [Meal] = []
     public private(set) var weekCalories: [DayCaloriePoint] = []
     public private(set) var weekMeals: [Meal] = []
@@ -193,6 +194,7 @@ public final class NomNomAppStore {
         self.timeZone = timeZone
         self.userDefaults = userDefaults
         self.selectedDate = selectedDate
+        self.weekAnchorDate = selectedDate
 
         let sanitizedDefault = NomNomAPIClient.isAllowedBaseURL(apiBaseURL)
             ? apiBaseURL
@@ -339,9 +341,37 @@ public final class NomNomAppStore {
         reachabilityMonitor.stop()
     }
 
-    public func selectDate(_ date: Date) async throws {
+    public func selectDate(_ date: Date, keepWeekWindow: Bool = false) async throws {
         selectedDate = date
+        if !keepWeekWindow || !isDate(date, withinWeekWindowEndingAt: weekAnchorDate) {
+            weekAnchorDate = date
+        }
         try await reloadDiaryState()
+    }
+
+    public func setWeekAnchorDate(_ date: Date) async throws {
+        weekAnchorDate = date
+        let sevenDay = try await loadSevenDayTrend(endingAt: date)
+        guard weekAnchorDate == date else { return }
+        weekCalories = sevenDay.points
+        weekMeals = sevenDay.meals
+    }
+
+    public func stepWeek(by weeks: Int) async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+
+        var target = calendar.date(byAdding: .day, value: weeks * 7, to: weekAnchorDate) ?? weekAnchorDate
+        if weeks > 0 {
+            let maxAnchorDay = max(
+                calendar.startOfDay(for: Date()),
+                calendar.startOfDay(for: selectedDate)
+            )
+            if calendar.startOfDay(for: target) > maxAnchorDay {
+                target = maxAnchorDay
+            }
+        }
+        try await setWeekAnchorDate(target)
     }
 
     /// Updates daily calorie and macro targets locally and syncs them to the cloud when signed in.
@@ -390,6 +420,7 @@ public final class NomNomAppStore {
         quotaRemaining = nil
         lastSyncedAt = nil
         adaptiveEnergyEstimate = nil
+        weekAnchorDate = selectedDate
         syncStatus = .synced
         syncProgressText = nil
 
@@ -415,6 +446,7 @@ public final class NomNomAppStore {
             quotaRemaining = nil
             lastSyncedAt = nil
             adaptiveEnergyEstimate = nil
+            weekAnchorDate = selectedDate
             syncStatus = .synced
             syncProgressText = nil
             resetUserDefaultsState(clearAPIBaseURLOverride: true)
@@ -1351,13 +1383,28 @@ public final class NomNomAppStore {
     private func reloadDiaryState() async throws {
         let targetLocalDate = selectedLocalDate
         todayMeals = try await store.meals(forLocalDate: targetLocalDate)
-        let sevenDay = try await loadSevenDayTrend(endingAt: selectedDate)
+        let sevenDay = try await loadSevenDayTrend(endingAt: weekAnchorDate)
         weekCalories = sevenDay.points
         weekMeals = sevenDay.meals
         recipes = try await store.allRecipes()
         recentMealsList = try await store.recentMeals(limit: 20)
         queuedCount = try await store.pendingOutboxCount()
         lastSyncedAt = try await store.lastSyncedAt()
+    }
+
+    private func isDate(_ date: Date, withinWeekWindowEndingAt anchorDate: Date) -> Bool {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+
+        let anchorStart = calendar.startOfDay(for: anchorDate)
+        guard let windowStart = calendar.date(byAdding: .day, value: -6, to: anchorStart) else {
+            return false
+        }
+
+        let targetLocalDate = Self.localDateString(for: date, timeZone: timeZone)
+        let startLocalDate = Self.localDateString(for: windowStart, timeZone: timeZone)
+        let endLocalDate = Self.localDateString(for: anchorStart, timeZone: timeZone)
+        return targetLocalDate >= startLocalDate && targetLocalDate <= endLocalDate
     }
 
     private func loadSevenDayTrend(

@@ -184,6 +184,9 @@ public struct RootView: View {
                     } else {
                         WeekTrendPane(
                             store: store,
+                            onSelectDay: { date in
+                                selectDayFromWeek(date, dismissWeekSheet: false)
+                            },
                             onSelectMeal: { meal in
                                 selectMealFromWeek(meal, dismissWeekSheet: false, layoutClass: layoutClass)
                             }
@@ -249,6 +252,12 @@ public struct RootView: View {
                 activeSheetRoute = .importHistory
             },
             onOpenWeek: {
+                if NomNomAppStore.localDateString(for: store.weekAnchorDate) != store.selectedLocalDate {
+                    let anchorDate = store.selectedDate
+                    Task { @MainActor in
+                        try? await store.setWeekAnchorDate(anchorDate)
+                    }
+                }
                 activeSheetRoute = .weekTrend
             }
         )
@@ -388,6 +397,9 @@ public struct RootView: View {
         case .weekTrend:
             WeekTrendPane(
                 store: store,
+                onSelectDay: { date in
+                    selectDayFromWeek(date, dismissWeekSheet: true)
+                },
                 onSelectMeal: { meal in
                     selectMealFromWeek(meal, dismissWeekSheet: true, layoutClass: layoutClass)
                 },
@@ -659,6 +671,20 @@ public struct RootView: View {
         )
     }
 
+    private func selectDayFromWeek(_ date: Date, dismissWeekSheet: Bool) {
+        selectedMealId = nil
+        if dismissWeekSheet {
+            activeSheetRoute = nil
+            Task { @MainActor in
+                try? await store.selectDate(date, keepWeekWindow: false)
+            }
+        } else {
+            Task { @MainActor in
+                try? await store.selectDate(date, keepWeekWindow: true)
+            }
+        }
+    }
+
     private func selectMealFromWeek(
         _ meal: Meal,
         dismissWeekSheet: Bool,
@@ -680,7 +706,7 @@ public struct RootView: View {
 
         if meal.localDate != store.selectedLocalDate {
             Task { @MainActor in
-                try? await store.selectDate(meal.eatenAt)
+                try? await store.selectDate(meal.eatenAt, keepWeekWindow: !dismissWeekSheet)
                 openMealDetail()
             }
         } else {

@@ -1,33 +1,82 @@
 import Foundation
 import SwiftUI
+import UIKit
 import NomNomCore
 import NomNomDesignSystem
 import NomNomShared
 
 public struct WeekTrendPane: View {
     public let store: NomNomAppStore
+    public let onSelectDay: ((Date) -> Void)?
     public let onSelectMeal: (Meal) -> Void
     public let onClose: (() -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var inspectedDayId: String?
     @State private var weekPhotoEntries: [WeekPhotoEntry] = []
     @State private var attemptedCloudPhotoIds: Set<UUID> = []
     @State private var appliedSuggestedKcal: Int?
 
     public init(
         store: NomNomAppStore,
+        onSelectDay: ((Date) -> Void)? = nil,
         onSelectMeal: @escaping (Meal) -> Void = { _ in },
         onClose: (() -> Void)? = nil
     ) {
         self.store = store
+        self.onSelectDay = onSelectDay
         self.onSelectMeal = onSelectMeal
         self.onClose = onClose
+    }
+
+    private var isSheetMode: Bool {
+        onClose != nil
+    }
+
+    private var isViewingCurrentWeek: Bool {
+        Calendar.current.isDateInToday(store.weekAnchorDate)
+    }
+
+    private var canStepNextWeek: Bool {
+        Self.canStepNextWeek(
+            anchorDate: store.weekAnchorDate,
+            selectedDate: store.selectedDate
+        )
+    }
+
+    private var headerTitle: String {
+        Self.headerTitle(anchorDate: store.weekAnchorDate)
+    }
+
+    private var activeSelectedDayId: String? {
+        if !isSheetMode,
+           effectivePoints.contains(where: { $0.localDate == store.selectedLocalDate })
+        {
+            return store.selectedLocalDate
+        }
+        if let inspectedDayId,
+           effectivePoints.contains(where: { $0.localDate == inspectedDayId })
+        {
+            return inspectedDayId
+        }
+        return nil
+    }
+
+    private var weekHelperNote: String? {
+        if !isSheetMode {
+            return "Tap any bar to view that day on the left, or tap a meal to see its breakdown."
+        }
+        return activeSelectedDayId == nil
+            ? "Tap a bar to inspect a day, or tap it again to jump straight to its meals."
+            : nil
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
-                largeTitle: "This week",
-                subtitle: dateRangeSubtitle,
+                largeTitle: headerTitle,
+                subtitle: nil,
                 trailing: {
                     if let onClose {
                         NNIconButton(
@@ -43,6 +92,8 @@ public struct WeekTrendPane: View {
                 }
             )
             .padding(.top, NNSpacing.s2)
+
+            weekNavigationRow
 
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
@@ -63,9 +114,15 @@ public struct WeekTrendPane: View {
                             target: Double(store.targets.fatG)
                         ),
                         showHeader: false,
-                        helperNote: onClose == nil
-                            ? "Tap a meal on the left to see its breakdown here."
-                            : nil
+                        helperNote: weekHelperNote,
+                        selectedDayId: activeSelectedDayId,
+                        openDayLabel: isSheetMode ? "Open day" : nil,
+                        onSelectDay: { day in
+                            handleBarTap(day)
+                        },
+                        onOpenDay: isSheetMode ? { day in
+                            openDay(day)
+                        } : nil
                     )
 
                     if !weekPhotoEntries.isEmpty {
@@ -77,13 +134,16 @@ public struct WeekTrendPane: View {
                     adaptiveEnergySection
                 }
                 .padding(.horizontal, NNSpacing.screenMargin)
-                .padding(.top, NNSpacing.s4)
+                .padding(.top, NNSpacing.s3)
                 .padding(.bottom, NNSpacing.s8)
             }
         }
         .background(NNColor.bgApp.ignoresSafeArea())
         .task(id: weekPhotoSignature) {
             await loadWeekPhotos()
+        }
+        .onChange(of: store.weekAnchorDate) { _, newAnchor in
+            clearInspectedDayIfOutsideWeek(endingAt: newAnchor)
         }
         .onChange(of: store.isOffline) { wasOffline, isOffline in
             if wasOffline && !isOffline {
@@ -93,6 +153,57 @@ public struct WeekTrendPane: View {
         .task(id: adaptiveRefreshKey) {
             await store.refreshAdaptiveEnergyEstimate()
         }
+    }
+
+    // MARK: - Week Navigation Row
+
+    private var weekNavigationRow: some View {
+        HStack(spacing: NNSpacing.s2) {
+            if let dateRangeSubtitle {
+                Text(dateRangeSubtitle)
+                    .nnTextStyle(.subhead)
+                    .foregroundStyle(NNColor.textSecondary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+
+            Spacer(minLength: NNSpacing.s2)
+
+            if !isViewingCurrentWeek {
+                NNButton("This week", variant: .secondary, size: .sm) {
+                    jumpToCurrentWeek()
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+
+            HStack(spacing: 6) {
+                NNIconButton(
+                    icon: .back,
+                    label: "Previous week",
+                    variant: .filled,
+                    size: 32,
+                    iconSize: 13,
+                    weight: .bold
+                ) {
+                    stepWeek(by: -1)
+                }
+
+                NNIconButton(
+                    icon: .chevronRight,
+                    label: "Next week",
+                    variant: .filled,
+                    size: 32,
+                    iconSize: 13,
+                    weight: .bold
+                ) {
+                    stepWeek(by: 1)
+                }
+                .disabled(!canStepNextWeek)
+            }
+        }
+        .padding(.horizontal, NNSpacing.screenMargin)
+        .padding(.top, 2)
+        .padding(.bottom, NNSpacing.s1)
     }
 
     // MARK: - Visual Diary Strip
@@ -353,7 +464,7 @@ public struct WeekTrendPane: View {
         }
 
         let calendar = Calendar.current
-        let anchorStart = calendar.startOfDay(for: store.selectedDate)
+        let anchorStart = calendar.startOfDay(for: store.weekAnchorDate)
         return (-6...0).compactMap { offset in
             guard let date = calendar.date(byAdding: .day, value: offset, to: anchorStart) else {
                 return nil
@@ -371,23 +482,33 @@ public struct WeekTrendPane: View {
     }
 
     private var weekDayPoints: [NNWeekDayPoint] {
-        let points = effectivePoints
-        let lastIndex = points.count - 1
-        return points.enumerated().map { index, point in
+        let calendar = Calendar.current
+        let referenceDate = Date()
+        return effectivePoints.map { point in
             NNWeekDayPoint(
                 id: point.localDate,
                 label: point.date.formatted(.dateTime.weekday(.abbreviated)),
                 kcal: point.caloriesKcal,
-                isToday: index == lastIndex
+                isToday: calendar.isDateInToday(point.date),
+                fullDateLabel: Self.formattedFullDateLabel(
+                    for: point.date,
+                    referenceDate: referenceDate,
+                    calendar: calendar
+                ),
+                proteinG: point.proteinG,
+                carbsG: point.carbsG,
+                fatG: point.fatG,
+                mealCount: point.mealCount
             )
         }
     }
 
     private var macroAverages: (protein: Double, carbs: Double, fat: Double) {
+        let calendar = Calendar.current
         let points = effectivePoints
-        let priorCompleted = points.dropLast().filter { $0.mealCount > 0 }
+        let priorCompleted = points.filter { !calendar.isDateInToday($0.date) && $0.mealCount > 0 }
         let loggedAny = points.filter { $0.mealCount > 0 }
-        let sample = priorCompleted.isEmpty ? loggedAny : Array(priorCompleted)
+        let sample = priorCompleted.isEmpty ? loggedAny : priorCompleted
         guard !sample.isEmpty else {
             return (0, 0, 0)
         }
@@ -468,23 +589,160 @@ public struct WeekTrendPane: View {
             return nil
         }
 
-        let calendar = Calendar.current
+        return Self.formattedDateRange(first: first, last: last)
+    }
+
+    // MARK: - Formatting & Window Helpers
+
+    nonisolated internal static func headerTitle(
+        anchorDate: Date,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let anchorDay = calendar.startOfDay(for: anchorDate)
+        let today = calendar.startOfDay(for: referenceDate)
+        if calendar.isDate(anchorDay, inSameDayAs: today) {
+            return "This week"
+        }
+        if let lastWeekDay = calendar.date(byAdding: .day, value: -7, to: today),
+           calendar.isDate(anchorDay, inSameDayAs: lastWeekDay)
+        {
+            return "Last week"
+        }
+        return "Week"
+    }
+
+    nonisolated internal static func canStepNextWeek(
+        anchorDate: Date,
+        selectedDate: Date,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current
+    ) -> Bool {
+        let anchorDay = calendar.startOfDay(for: anchorDate)
+        let maxAnchorDay = max(
+            calendar.startOfDay(for: referenceDate),
+            calendar.startOfDay(for: selectedDate)
+        )
+        return anchorDay < maxAnchorDay
+    }
+
+    nonisolated internal static func formattedDateRange(
+        first: Date,
+        last: Date,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        locale: Locale = .current
+    ) -> String {
+        let currentYear = calendar.component(.year, from: referenceDate)
+        let firstYear = calendar.component(.year, from: first)
+        let lastYear = calendar.component(.year, from: last)
         let firstMonth = calendar.component(.month, from: first)
         let lastMonth = calendar.component(.month, from: last)
         let firstDay = calendar.component(.day, from: first)
         let lastDay = calendar.component(.day, from: last)
 
-        if firstMonth == lastMonth {
-            let monthName = last.formatted(.dateTime.month(.wide))
-            return "\(firstDay) \u{2013} \(lastDay) \(monthName)"
+        let includeYear = firstYear != currentYear || lastYear != currentYear
+        let monthStyle = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+
+        if firstYear == lastYear && firstMonth == lastMonth {
+            if includeYear {
+                let monthAbbrev = last.formatted(monthStyle.month(.abbreviated))
+                return "\(firstDay) \u{2013} \(lastDay) \(monthAbbrev) \(lastYear)"
+            }
+            let monthWide = last.formatted(monthStyle.month(.wide))
+            return "\(firstDay) \u{2013} \(lastDay) \(monthWide)"
         }
 
-        let startLabel = first.formatted(.dateTime.day().month(.abbreviated))
-        let endLabel = last.formatted(.dateTime.day().month(.abbreviated))
-        return "\(startLabel) \u{2013} \(endLabel)"
+        let firstMonthAbbrev = first.formatted(monthStyle.month(.abbreviated))
+        let lastMonthAbbrev = last.formatted(monthStyle.month(.abbreviated))
+
+        if firstYear == lastYear {
+            if includeYear {
+                return "\(firstDay) \(firstMonthAbbrev) \u{2013} \(lastDay) \(lastMonthAbbrev) \(lastYear)"
+            }
+            return "\(firstDay) \(firstMonthAbbrev) \u{2013} \(lastDay) \(lastMonthAbbrev)"
+        }
+
+        return "\(firstDay) \(firstMonthAbbrev) \(firstYear) \u{2013} \(lastDay) \(lastMonthAbbrev) \(lastYear)"
+    }
+
+    nonisolated internal static func formattedFullDateLabel(
+        for date: Date,
+        referenceDate: Date = Date(),
+        calendar: Calendar = .current,
+        locale: Locale = .current
+    ) -> String {
+        let dateYear = calendar.component(.year, from: date)
+        let currentYear = calendar.component(.year, from: referenceDate)
+        let baseStyle = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            .weekday(.abbreviated)
+            .month(.abbreviated)
+            .day()
+        if dateYear != currentYear {
+            return date.formatted(baseStyle.year())
+        }
+        return date.formatted(baseStyle)
     }
 
     // MARK: - Helpers & Actions
+
+    private func handleBarTap(_ day: NNWeekDayPoint) {
+        guard let point = effectivePoints.first(where: { $0.localDate == day.id }) else {
+            return
+        }
+
+        UISelectionFeedbackGenerator().selectionChanged()
+
+        if isSheetMode {
+            if inspectedDayId == day.id {
+                onSelectDay?(point.date)
+            } else {
+                withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
+                    inspectedDayId = day.id
+                }
+            }
+        } else {
+            withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
+                inspectedDayId = day.id
+            }
+            onSelectDay?(point.date)
+        }
+    }
+
+    private func openDay(_ day: NNWeekDayPoint) {
+        guard let point = effectivePoints.first(where: { $0.localDate == day.id }) else {
+            return
+        }
+        onSelectDay?(point.date)
+    }
+
+    private func stepWeek(by weeks: Int) {
+        Task { @MainActor in
+            try? await store.stepWeek(by: weeks)
+        }
+    }
+
+    private func jumpToCurrentWeek() {
+        inspectedDayId = nil
+        Task { @MainActor in
+            try? await store.setWeekAnchorDate(Date())
+        }
+    }
+
+    private func clearInspectedDayIfOutsideWeek(endingAt anchorDate: Date) {
+        guard let inspectedDayId else { return }
+        let calendar = Calendar.current
+        let anchorStart = calendar.startOfDay(for: anchorDate)
+        let windowDates = Set((-6...0).compactMap { offset -> String? in
+            guard let date = calendar.date(byAdding: .day, value: offset, to: anchorStart) else {
+                return nil
+            }
+            return NomNomAppStore.localDateString(for: date)
+        })
+        if !windowDates.contains(inspectedDayId) {
+            self.inspectedDayId = nil
+        }
+    }
 
     @MainActor
     private func loadWeekPhotos() async {

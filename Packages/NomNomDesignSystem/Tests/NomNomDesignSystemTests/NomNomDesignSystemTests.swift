@@ -434,4 +434,261 @@ struct NomNomDesignSystemTests {
         #expect(loggedRow.analyzing == false)
         _ = loggedRow.body
     }
+
+    // MARK: - NNWeekDayPoint & Interactive NNWeekTrend
+
+    @Test("NNWeekDayPoint preserves legacy initializer defaults and stores extended inspection metadata")
+    func weekDayPointFieldsAndDefaults() {
+        let legacy = NNWeekDayPoint(label: "Sat", kcal: 1840)
+        #expect(legacy.id == "Sat")
+        #expect(legacy.label == "Sat")
+        #expect(legacy.kcal == 1840)
+        #expect(legacy.isToday == false)
+        #expect(legacy.fullDateLabel == nil)
+        #expect(legacy.proteinG == nil)
+        #expect(legacy.carbsG == nil)
+        #expect(legacy.fatG == nil)
+        #expect(legacy.mealCount == nil)
+
+        let detailed = NNWeekDayPoint(
+            id: "2026-11-25",
+            label: "Wed",
+            kcal: 2180,
+            isToday: false,
+            fullDateLabel: "Wed, Nov 25",
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3
+        )
+        #expect(detailed.id == "2026-11-25")
+        #expect(detailed.label == "Wed")
+        #expect(detailed.kcal == 2180)
+        #expect(detailed.isToday == false)
+        #expect(detailed.fullDateLabel == "Wed, Nov 25")
+        #expect(detailed.proteinG == 142)
+        #expect(detailed.carbsG == 215)
+        #expect(detailed.fatG == 68)
+        #expect(detailed.mealCount == 3)
+
+        let identicalCopy = NNWeekDayPoint(
+            id: "2026-11-25",
+            label: "Wed",
+            kcal: 2180,
+            isToday: false,
+            fullDateLabel: "Wed, Nov 25",
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3
+        )
+        #expect(detailed == identicalCopy)
+        #expect(detailed != legacy)
+    }
+
+    @Test("NNWeekTrend.completedDaysAverage ignores unlogged zero days and incomplete today cleanly")
+    @MainActor
+    func weekTrendCompletedDaysAverage() {
+        let avgP = NNMacroProgress(value: 110, target: 130)
+        let avgC = NNMacroProgress(value: 210, target: 240)
+        let avgF = NNMacroProgress(value: 65, target: 70)
+
+        // Current partial week: 3 logged prior days, 3 unlogged prior days, plus incomplete today
+        let currentPartialWeek = NNWeekTrend(
+            days: [
+                NNWeekDayPoint(id: "d1", label: "Sat", kcal: 0),
+                NNWeekDayPoint(id: "d2", label: "Sun", kcal: 1800),
+                NNWeekDayPoint(id: "d3", label: "Mon", kcal: 2000),
+                NNWeekDayPoint(id: "d4", label: "Tue", kcal: 0),
+                NNWeekDayPoint(id: "d5", label: "Wed", kcal: 2200),
+                NNWeekDayPoint(id: "d6", label: "Thu", kcal: 0),
+                NNWeekDayPoint(id: "d7", label: "Fri", kcal: 640, isToday: true),
+            ],
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(currentPartialWeek.completedDaysAverage == 2000)
+
+        // Historical week with no isToday and mix of logged/unlogged days
+        let historicalPartialWeek = NNWeekTrend(
+            days: [
+                NNWeekDayPoint(id: "h1", label: "Sat", kcal: 1900),
+                NNWeekDayPoint(id: "h2", label: "Sun", kcal: 0),
+                NNWeekDayPoint(id: "h3", label: "Mon", kcal: 2100),
+                NNWeekDayPoint(id: "h4", label: "Tue", kcal: 2300),
+                NNWeekDayPoint(id: "h5", label: "Wed", kcal: 0),
+                NNWeekDayPoint(id: "h6", label: "Thu", kcal: 1700),
+                NNWeekDayPoint(id: "h7", label: "Fri", kcal: 0),
+            ],
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(historicalPartialWeek.completedDaysAverage == 2000)
+
+        // Current week where only today has logged calories -> falls back to today
+        let onlyTodayLogged = NNWeekTrend(
+            days: [
+                NNWeekDayPoint(id: "t1", label: "Sat", kcal: 0),
+                NNWeekDayPoint(id: "t2", label: "Sun", kcal: 0),
+                NNWeekDayPoint(id: "t3", label: "Fri", kcal: 1250, isToday: true),
+            ],
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(onlyTodayLogged.completedDaysAverage == 1250)
+
+        // All zero days -> 0
+        let allZeroWeek = NNWeekTrend(
+            days: [
+                NNWeekDayPoint(id: "z1", label: "Sat", kcal: 0),
+                NNWeekDayPoint(id: "z2", label: "Fri", kcal: 0, isToday: true),
+            ],
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(allZeroWeek.completedDaysAverage == 0)
+
+        // Empty days array -> 0
+        let emptyWeek = NNWeekTrend(
+            days: [],
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(emptyWeek.completedDaysAverage == 0)
+    }
+
+    @Test("NNWeekTrend supports interactive day selection, inspection strip states, callbacks, and accessibility")
+    @MainActor
+    func weekTrendInteractiveSelectionAndCallbacks() {
+        let wed = NNWeekDayPoint(
+            id: "2026-11-25",
+            label: "Wed",
+            kcal: 2180,
+            isToday: false,
+            fullDateLabel: "Wed, Nov 25",
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3
+        )
+        let thu = NNWeekDayPoint(
+            id: "2026-11-26",
+            label: "Thu",
+            kcal: 0,
+            isToday: false,
+            fullDateLabel: "Thu, Nov 26",
+            mealCount: 0
+        )
+        let fri = NNWeekDayPoint(
+            id: "2026-11-27",
+            label: "Fri",
+            kcal: 1125,
+            isToday: true,
+            fullDateLabel: "Fri, Nov 27",
+            proteinG: 74,
+            carbsG: 118,
+            fatG: 39,
+            mealCount: 1
+        )
+        let days = [wed, thu, fri]
+        let avgP = NNMacroProgress(value: 108, target: 130)
+        let avgC = NNMacroProgress(value: 195, target: 240)
+        let avgF = NNMacroProgress(value: 62, target: 70)
+
+        // Legacy non-interactive initialization
+        let legacyTrend = NNWeekTrend(
+            dateRange: "21 – 27 November",
+            days: days,
+            targetKcal: 2100,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(legacyTrend.selectedDayId == nil)
+        #expect(legacyTrend.openDayLabel == nil)
+        #expect(legacyTrend.onSelectDay == nil)
+        #expect(legacyTrend.onOpenDay == nil)
+        #expect(legacyTrend.selectedDay == nil)
+        #expect(legacyTrend.resolvedOpenDayLabel == "Open day")
+        #expect(legacyTrend.barOpacity(for: wed) == 1.0)
+        #expect(legacyTrend.barOpacity(for: fri) == 1.0)
+        _ = legacyTrend.body
+
+        // Interactive trend with selected day, macros, meal count, and callbacks
+        var selectedCallbackDay: NNWeekDayPoint?
+        var openedCallbackDay: NNWeekDayPoint?
+        let interactiveTrend = NNWeekTrend(
+            dateRange: "21 – 27 November",
+            days: days,
+            targetKcal: 2100,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            showHeader: false,
+            helperNote: nil,
+            selectedDayId: wed.id,
+            openDayLabel: "View diary",
+            onSelectDay: { selectedCallbackDay = $0 },
+            onOpenDay: { openedCallbackDay = $0 }
+        )
+
+        #expect(interactiveTrend.selectedDay == wed)
+        #expect(interactiveTrend.resolvedOpenDayLabel == "View diary")
+        #expect(interactiveTrend.barOpacity(for: wed) == 1.0)
+        #expect(interactiveTrend.barOpacity(for: thu) == 0.72)
+        #expect(interactiveTrend.barOpacity(for: fri) == 0.72)
+
+        #expect(interactiveTrend.displayDateLabel(for: wed) == "Wed, Nov 25")
+        #expect(interactiveTrend.displayDateLabel(for: NNWeekDayPoint(label: "Sat", kcal: 1840)) == "Sat")
+        #expect(interactiveTrend.mealCountLabel(for: nil) == nil)
+        #expect(interactiveTrend.mealCountLabel(for: 0) == "No meals logged")
+        #expect(interactiveTrend.mealCountLabel(for: 1) == "1 meal")
+        #expect(interactiveTrend.mealCountLabel(for: 3) == "3 meals")
+
+        #expect(interactiveTrend.dayAccessibilityLabel(for: wed) == "Wed, Nov 25, 2,180 kcal")
+        #expect(interactiveTrend.dayAccessibilityLabel(for: fri) == "Fri, Nov 27, 1,125 kcal, today")
+        #expect(
+            interactiveTrend.dayAccessibilityLabel(for: NNWeekDayPoint(label: "Sat", kcal: 1840))
+                == "Sat, 1,840 kcal"
+        )
+
+        interactiveTrend.onSelectDay?(thu)
+        interactiveTrend.onOpenDay?(wed)
+        #expect(selectedCallbackDay == thu)
+        #expect(openedCallbackDay == wed)
+        _ = interactiveTrend.body
+
+        // Selected unlogged day without macros and without onOpenDay
+        let unloggedSelectedTrend = NNWeekTrend(
+            days: days,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedDayId: thu.id,
+            openDayLabel: "   ",
+            onSelectDay: { _ in }
+        )
+        #expect(unloggedSelectedTrend.selectedDay == thu)
+        #expect(unloggedSelectedTrend.resolvedOpenDayLabel == "Open day")
+        _ = unloggedSelectedTrend.body
+
+        // Unmatched selectedDayId gracefully falls back to unselected state
+        let staleSelectionTrend = NNWeekTrend(
+            days: days,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedDayId: "2026-11-01",
+            onSelectDay: { _ in }
+        )
+        #expect(staleSelectionTrend.selectedDay == nil)
+        #expect(staleSelectionTrend.barOpacity(for: wed) == 1.0)
+        #expect(staleSelectionTrend.barOpacity(for: fri) == 1.0)
+        _ = staleSelectionTrend.body
+    }
 }

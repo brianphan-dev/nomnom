@@ -1025,4 +1025,252 @@ struct AppStoreTests {
         #expect(mfpSummary.importedCount == 1)
         #expect(appStore.todayMeals.count == 2)
     }
+
+    @Test("Independent 7-day week window navigation preserves bar chart on in-window selection and scrubs across history")
+    @MainActor
+    func independentWeekWindowNavigationAndInWindowSelection() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let userId = UUID()
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            if request.httpMethod == "DELETE", url.path == "/v1/account" {
+                let res = ServerWireAdapter.ServerAccountDeletionResponse(
+                    deleted: true,
+                    appleTokenRevoked: true,
+                    requiresManualAppleRevocation: false,
+                    userID: userId
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+            }
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+        }
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+
+        let nov10 = TestFixtures.fixedDate("2026-11-10T12:00:00Z")
+        let nov12 = TestFixtures.fixedDate("2026-11-12T12:00:00Z")
+        let nov13 = TestFixtures.fixedDate("2026-11-13T12:00:00Z")
+        let nov17 = TestFixtures.fixedDate("2026-11-17T12:00:00Z")
+        let nov20 = TestFixtures.fixedDate("2026-11-20T12:00:00Z")
+        let nov21 = TestFixtures.fixedDate("2026-11-21T12:00:00Z")
+        let nov24 = TestFixtures.fixedDate("2026-11-24T12:00:00Z")
+        let nov27 = TestFixtures.fixedDate("2026-11-27T12:00:00Z")
+        let nov28 = TestFixtures.fixedDate("2026-11-28T12:00:00Z")
+
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: nov27,
+            timeZone: utcTimeZone
+        )
+        #expect(appStore.weekAnchorDate == nov27)
+
+        let seededMeals: [(Date, String, String, Double)] = [
+            (nov10, "2026-11-10", "Nov 10 Breakfast", 520),
+            (nov12, "2026-11-12", "Nov 12 Dinner", 640),
+            (nov17, "2026-11-17", "Nov 17 Lunch", 710),
+            (nov20, "2026-11-20", "Nov 20 Dinner", 830),
+            (nov21, "2026-11-21", "Nov 21 Breakfast", 400),
+            (nov24, "2026-11-24", "Nov 24 Lunch", 550),
+            (nov27, "2026-11-27", "Nov 27 Dinner", 900),
+            (nov28, "2026-11-28", "Nov 28 Snack", 320),
+        ]
+        for (date, localDate, title, calories) in seededMeals {
+            try await appStore.logMeal(
+                TestFixtures.makeMeal(
+                    localDate: localDate,
+                    eatenAt: date,
+                    mealType: .lunch,
+                    title: title,
+                    calories: calories
+                )
+            )
+        }
+
+        let initialWeekCalories = appStore.weekCalories
+        #expect(initialWeekCalories.count == 7)
+        #expect(initialWeekCalories.first?.localDate == "2026-11-21")
+        #expect(initialWeekCalories.last?.localDate == "2026-11-27")
+        #expect(appStore.weekTotalCalories == 1850)
+        #expect(appStore.weekMeals.count == 3)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 27 Dinner"])
+
+        // 1. selectDate(_:keepWeekWindow: true) inside current 7-day window keeps weekAnchorDate & weekCalories stationary while updating todayMeals.
+        try await appStore.selectDate(nov24, keepWeekWindow: true)
+        #expect(appStore.selectedDate == nov24)
+        #expect(appStore.selectedLocalDate == "2026-11-24")
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 24 Lunch"])
+        #expect(appStore.todayTotals.caloriesKcal == 550)
+        #expect(appStore.weekAnchorDate == nov27)
+        #expect(appStore.weekCalories == initialWeekCalories)
+        #expect(appStore.weekMeals.count == 3)
+
+        // Exact lower boundary (anchor - 6 days) and upper boundary (anchor) both remain stationary.
+        try await appStore.selectDate(nov21, keepWeekWindow: true)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 21 Breakfast"])
+        #expect(appStore.weekAnchorDate == nov27)
+        #expect(appStore.weekCalories == initialWeekCalories)
+
+        try await appStore.selectDate(nov27, keepWeekWindow: true)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 27 Dinner"])
+        #expect(appStore.weekAnchorDate == nov27)
+        #expect(appStore.weekCalories == initialWeekCalories)
+
+        // 2. selectDate(_:keepWeekWindow: true) OUTSIDE the current 7-day window shifts weekAnchorDate.
+        try await appStore.selectDate(nov20, keepWeekWindow: true)
+        #expect(appStore.selectedLocalDate == "2026-11-20")
+        #expect(appStore.weekAnchorDate == nov20)
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-14")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-20")
+        #expect(appStore.weekTotalCalories == 1540)
+
+        try await appStore.selectDate(nov28, keepWeekWindow: true)
+        #expect(appStore.selectedLocalDate == "2026-11-28")
+        #expect(appStore.weekAnchorDate == nov28)
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-22")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-28")
+
+        // 3. selectDate(_:keepWeekWindow: false) (and default overload) shifts weekAnchorDate as before.
+        try await appStore.selectDate(nov27)
+        #expect(appStore.weekAnchorDate == nov27)
+        #expect(appStore.weekCalories == initialWeekCalories)
+
+        try await appStore.selectDate(nov24, keepWeekWindow: false)
+        #expect(appStore.selectedDate == nov24)
+        #expect(appStore.weekAnchorDate == nov24)
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-18")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-24")
+        #expect(appStore.weekTotalCalories == 830 + 400 + 550)
+
+        // 4. setWeekAnchorDate(_:) updates weekCalories & weekMeals without changing selectedDate or todayMeals.
+        try await appStore.selectDate(nov27)
+        try await appStore.setWeekAnchorDate(nov13)
+        #expect(appStore.selectedDate == nov27)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 27 Dinner"])
+        #expect(appStore.weekAnchorDate == nov13)
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-07")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-13")
+        #expect(appStore.weekTotalCalories == 520 + 640)
+        #expect(appStore.weekMeals.count == 2)
+
+        // 5. stepWeek(by: -1) and stepWeek(by: 1) scrub ±7 days without mutating selectedDate or todayMeals.
+        try await appStore.selectDate(nov27)
+        try await appStore.stepWeek(by: -1)
+        #expect(appStore.selectedDate == nov27)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 27 Dinner"])
+        #expect(NomNomAppStore.localDateString(for: appStore.weekAnchorDate, timeZone: utcTimeZone) == "2026-11-20")
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-14")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-20")
+        #expect(appStore.weekTotalCalories == 1540)
+        #expect(appStore.weekMeals.count == 2)
+
+        // Selecting a day inside the scrubbed week with keepWeekWindow: true keeps that scrubbed week stationary.
+        try await appStore.selectDate(nov17, keepWeekWindow: true)
+        #expect(appStore.selectedDate == nov17)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 17 Lunch"])
+        #expect(NomNomAppStore.localDateString(for: appStore.weekAnchorDate, timeZone: utcTimeZone) == "2026-11-20")
+        #expect(appStore.weekCalories.first?.localDate == "2026-11-14")
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-20")
+
+        // Stepping forward moves week window to Nov 21..Nov 27 while leaving selectedDate (Nov 17) untouched.
+        try await appStore.stepWeek(by: 1)
+        #expect(appStore.selectedDate == nov17)
+        #expect(appStore.todayMeals.map(\.title) == ["Nov 17 Lunch"])
+        #expect(NomNomAppStore.localDateString(for: appStore.weekAnchorDate, timeZone: utcTimeZone) == "2026-11-27")
+        #expect(appStore.weekCalories == initialWeekCalories)
+        #expect(appStore.weekMeals.count == 3)
+
+        // 6. signOut() and deleteAccount() reset weekAnchorDate back to selectedDate.
+        try await appStore.signOut()
+        #expect(appStore.weekAnchorDate == appStore.selectedDate)
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-17")
+
+        try await appStore.setWeekAnchorDate(nov10)
+        #expect(appStore.weekAnchorDate == nov10)
+        try credentials.setAccessToken("del-access")
+        try credentials.setRefreshToken("del-refresh")
+        try credentials.setUserId(userId.uuidString)
+        try await appStore.bootstrap()
+        _ = try await appStore.deleteAccount()
+        #expect(appStore.weekAnchorDate == appStore.selectedDate)
+        #expect(appStore.weekCalories.last?.localDate == "2026-11-17")
+    }
+
+    @Test("stepWeek forward stepping clamps cleanly at max(today, selectedDate) without changing selectedDate or todayMeals")
+    @MainActor
+    func stepWeekForwardClamping() async throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utcTimeZone
+
+        let todayStart = calendar.startOfDay(for: Date())
+        let pastSelected = try #require(calendar.date(byAdding: .day, value: -10, to: todayStart))
+        let threeDaysAgo = try #require(calendar.date(byAdding: .day, value: -3, to: todayStart))
+        let futureSelected = try #require(calendar.date(byAdding: .day, value: 5, to: todayStart))
+        let twoDaysAhead = try #require(calendar.date(byAdding: .day, value: 2, to: todayStart))
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        let apiClient = NomNomAPIClient(baseURL: baseURL, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: pastSelected,
+            timeZone: utcTimeZone
+        )
+
+        let pastLocalDate = NomNomAppStore.localDateString(for: pastSelected, timeZone: utcTimeZone)
+        let todayLocalDate = NomNomAppStore.localDateString(for: todayStart, timeZone: utcTimeZone)
+        try await appStore.logMeal(
+            TestFixtures.makeMeal(
+                localDate: pastLocalDate,
+                eatenAt: pastSelected,
+                mealType: .lunch,
+                title: "Past Selected Meal",
+                calories: 600
+            )
+        )
+        try await appStore.logMeal(
+            TestFixtures.makeMeal(
+                localDate: todayLocalDate,
+                eatenAt: todayStart,
+                mealType: .dinner,
+                title: "Today Meal",
+                calories: 750
+            )
+        )
+
+        // Stepping forward +7 days from 3 days ago clamps cleanly to today (never overshoots into future),
+        // while keeping selectedDate and todayMeals untouched.
+        try await appStore.setWeekAnchorDate(threeDaysAgo)
+        let beforeDay = calendar.startOfDay(for: Date())
+        try await appStore.stepWeek(by: 1)
+        let afterDay = calendar.startOfDay(for: Date())
+
+        let clampedAnchorDay = calendar.startOfDay(for: appStore.weekAnchorDate)
+        #expect(clampedAnchorDay >= beforeDay && clampedAnchorDay <= afterDay)
+        #expect(appStore.selectedDate == pastSelected)
+        #expect(appStore.todayMeals.map(\.title) == ["Past Selected Meal"])
+        #expect(appStore.weekMeals.contains { $0.title == "Today Meal" })
+
+        // Stepping forward again while already on today remains clamped on today.
+        let beforeRepeat = calendar.startOfDay(for: Date())
+        try await appStore.stepWeek(by: 1)
+        let afterRepeat = calendar.startOfDay(for: Date())
+        let repeatedAnchorDay = calendar.startOfDay(for: appStore.weekAnchorDate)
+        #expect(repeatedAnchorDay >= beforeRepeat && repeatedAnchorDay <= afterRepeat)
+        #expect(appStore.selectedDate == pastSelected)
+
+        // When selectedDate is ahead of Date(), stepping forward clamps to selectedDate's calendar day.
+        try await appStore.selectDate(futureSelected)
+        try await appStore.setWeekAnchorDate(twoDaysAhead)
+        try await appStore.stepWeek(by: 1)
+        #expect(calendar.startOfDay(for: appStore.weekAnchorDate) == calendar.startOfDay(for: futureSelected))
+        #expect(appStore.selectedDate == futureSelected)
+    }
 }

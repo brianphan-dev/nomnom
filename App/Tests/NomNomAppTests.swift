@@ -1066,4 +1066,213 @@ struct NomNomAppTests {
         let fallbackBytes = Data("not-an-image".utf8)
         #expect(AppPhotoStorage.compressForArchival(fallbackBytes) == fallbackBytes)
     }
+
+    @Test("WeekTrendPane header titles classify this week, last week, and older weeks accurately")
+    func weekTrendHeaderTitles() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        func makeDate(_ year: Int, _ month: Int, _ day: Int, hour: Int = 12) throws -> Date {
+            try #require(
+                calendar.date(
+                    from: DateComponents(timeZone: utc, year: year, month: month, day: day, hour: hour)
+                )
+            )
+        }
+
+        let reference = try makeDate(2026, 11, 28, hour: 15)
+
+        // Same day (different clock time) -> "This week"
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2026, 11, 28, hour: 8),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "This week"
+        )
+
+        // Exactly 7 days earlier -> "Last week"
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2026, 11, 21, hour: 21),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "Last week"
+        )
+
+        // Older & intermediate windows -> "Week"
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2026, 11, 14),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "Week"
+        )
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2026, 11, 25),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "Week"
+        )
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2024, 10, 20),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "Week"
+        )
+        #expect(
+            WeekTrendPane.headerTitle(
+                anchorDate: try makeDate(2026, 11, 29),
+                referenceDate: reference,
+                calendar: calendar
+            ) == "Week"
+        )
+    }
+
+    @Test("WeekTrendPane formats same-year, cross-month, historical, and cross-year date ranges clearly")
+    func weekTrendDateRangeFormatting() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+        let locale = Locale(identifier: "en_US")
+
+        func makeDate(_ year: Int, _ month: Int, _ day: Int) throws -> Date {
+            try #require(
+                calendar.date(
+                    from: DateComponents(timeZone: utc, year: year, month: month, day: day, hour: 12)
+                )
+            )
+        }
+
+        let reference = try makeDate(2026, 11, 28)
+
+        // Same month in current year
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2026, 11, 22),
+                last: try makeDate(2026, 11, 28),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "22 \u{2013} 28 November"
+        )
+
+        // Cross-month in current year
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2026, 10, 29),
+                last: try makeDate(2026, 11, 4),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "29 Oct \u{2013} 4 Nov"
+        )
+
+        // Same month in historical year includes year
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2024, 10, 14),
+                last: try makeDate(2024, 10, 20),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "14 \u{2013} 20 Oct 2024"
+        )
+
+        // Cross-month in historical year includes year
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2024, 10, 28),
+                last: try makeDate(2024, 11, 3),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "28 Oct \u{2013} 3 Nov 2024"
+        )
+
+        // Cross-year historical week includes both years
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2024, 12, 29),
+                last: try makeDate(2025, 1, 4),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "29 Dec 2024 \u{2013} 4 Jan 2025"
+        )
+
+        // Cross-year week straddling start of current year includes both years
+        #expect(
+            WeekTrendPane.formattedDateRange(
+                first: try makeDate(2025, 12, 29),
+                last: try makeDate(2026, 1, 4),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "29 Dec 2025 \u{2013} 4 Jan 2026"
+        )
+
+        // Per-day fullDateLabel omits current year and includes prior year
+        #expect(
+            WeekTrendPane.formattedFullDateLabel(
+                for: try makeDate(2026, 11, 25),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "Wed, Nov 25"
+        )
+        #expect(
+            WeekTrendPane.formattedFullDateLabel(
+                for: try makeDate(2024, 11, 25),
+                referenceDate: reference,
+                calendar: calendar,
+                locale: locale
+            ) == "Mon, Nov 25, 2024"
+        )
+
+        // Next-week stepping gate respects max(today, selectedDate)
+        #expect(
+            WeekTrendPane.canStepNextWeek(
+                anchorDate: reference,
+                selectedDate: reference,
+                referenceDate: reference,
+                calendar: calendar
+            ) == false
+        )
+        #expect(
+            WeekTrendPane.canStepNextWeek(
+                anchorDate: try makeDate(2026, 11, 21),
+                selectedDate: reference,
+                referenceDate: reference,
+                calendar: calendar
+            ) == true
+        )
+        #expect(
+            WeekTrendPane.canStepNextWeek(
+                anchorDate: try makeDate(2026, 11, 27),
+                selectedDate: try makeDate(2026, 11, 27),
+                referenceDate: reference,
+                calendar: calendar
+            ) == true
+        )
+        #expect(
+            WeekTrendPane.canStepNextWeek(
+                anchorDate: try makeDate(2026, 11, 30),
+                selectedDate: try makeDate(2026, 11, 30),
+                referenceDate: reference,
+                calendar: calendar
+            ) == false
+        )
+        #expect(
+            WeekTrendPane.canStepNextWeek(
+                anchorDate: reference,
+                selectedDate: try makeDate(2026, 11, 30),
+                referenceDate: reference,
+                calendar: calendar
+            ) == true
+        )
+    }
 }
