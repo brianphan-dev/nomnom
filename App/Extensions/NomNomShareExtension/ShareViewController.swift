@@ -11,6 +11,7 @@ private enum ShareExtensionConfig {
     static let pendingSharesDirectoryName = "PendingShares"
     static let maxPhotoCount = 6
     static let maxPhotoDimensionPx = 1280
+    static let previewThumbnailMaxPixelSize = 264
     static let jpegCompressionQuality: CGFloat = 0.82
 }
 
@@ -55,8 +56,10 @@ private struct SharedPhotoItem: Identifiable, Sendable {
     let jpegData: Data
     let previewImage: UIImage
 
-    init?(id: UUID = UUID(), jpegData: Data) {
-        guard let preview = UIImage(data: jpegData) else { return nil }
+    nonisolated init?(id: UUID = UUID(), jpegData: Data) {
+        guard let preview = ShareImageProcessor.previewThumbnail(fromJPEGData: jpegData) else {
+            return nil
+        }
         self.id = id
         self.jpegData = jpegData
         self.previewImage = preview
@@ -67,91 +70,124 @@ private struct SharedPhotoItem: Identifiable, Sendable {
 
 private enum ShareImageProcessor {
     nonisolated static func downscaledJPEG(fromFileURL url: URL) -> Data? {
-        let accessed = url.startAccessingSecurityScopedResource()
-        defer {
-            if accessed {
-                url.stopAccessingSecurityScopedResource()
+        autoreleasepool {
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
             }
-        }
 
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
-            return nil
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            return downscaledJPEG(from: source)
         }
-        return downscaledJPEG(from: source)
     }
 
     nonisolated static func downscaledJPEG(fromData data: Data) -> Data? {
-        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
-        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
-            return nil
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            return downscaledJPEG(from: source)
         }
-        return downscaledJPEG(from: source)
     }
 
     nonisolated static func downscaledJPEG(fromImage image: UIImage) -> Data? {
-        let pixelWidth = image.size.width * image.scale
-        let pixelHeight = image.size.height * image.scale
-        let maxDim = CGFloat(ShareExtensionConfig.maxPhotoDimensionPx)
+        autoreleasepool {
+            let pixelWidth = image.size.width * image.scale
+            let pixelHeight = image.size.height * image.scale
+            let maxDim = CGFloat(ShareExtensionConfig.maxPhotoDimensionPx)
 
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
+            guard pixelWidth > 0, pixelHeight > 0 else { return nil }
 
-        let targetSize: CGSize
-        if max(pixelWidth, pixelHeight) > maxDim {
-            let scale = maxDim / max(pixelWidth, pixelHeight)
-            targetSize = CGSize(
-                width: max(1, (pixelWidth * scale).rounded()),
-                height: max(1, (pixelHeight * scale).rounded())
-            )
-        } else {
-            targetSize = CGSize(width: pixelWidth.rounded(), height: pixelHeight.rounded())
+            let targetSize: CGSize
+            if max(pixelWidth, pixelHeight) > maxDim {
+                let scale = maxDim / max(pixelWidth, pixelHeight)
+                targetSize = CGSize(
+                    width: max(1, (pixelWidth * scale).rounded()),
+                    height: max(1, (pixelHeight * scale).rounded())
+                )
+            } else {
+                targetSize = CGSize(width: pixelWidth.rounded(), height: pixelHeight.rounded())
+            }
+
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+            let rendered = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: targetSize))
+            }
+            return rendered.jpegData(compressionQuality: ShareExtensionConfig.jpegCompressionQuality)
         }
+    }
 
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1.0
-        format.opaque = true
-        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
-        let rendered = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
+    /// Decodes a compact 264px thumbnail (`88pt @3x`) for the composer strip so Share Extension
+    /// memory stays well below the 120 MB Jetsam ceiling even with 6 photos attached.
+    nonisolated static func previewThumbnail(fromJPEGData data: Data) -> UIImage? {
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: ShareExtensionConfig.previewThumbnailMaxPixelSize,
+            ]
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                source,
+                0,
+                thumbnailOptions as CFDictionary
+            ) else {
+                return nil
+            }
+            return UIImage(cgImage: cgImage)
         }
-        return rendered.jpegData(compressionQuality: ShareExtensionConfig.jpegCompressionQuality)
     }
 
     nonisolated private static func downscaledJPEG(from source: CGImageSource) -> Data? {
-        let thumbnailOptions: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: ShareExtensionConfig.maxPhotoDimensionPx,
-        ]
-
-        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
-            source,
-            0,
-            thumbnailOptions as CFDictionary
-        ) else {
-            return nil
-        }
-
-        let destinationData = NSMutableData()
-        if let destination = CGImageDestinationCreateWithData(
-            destinationData as CFMutableData,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) {
-            let properties: [CFString: Any] = [
-                kCGImageDestinationLossyCompressionQuality: ShareExtensionConfig.jpegCompressionQuality,
+        autoreleasepool {
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: ShareExtensionConfig.maxPhotoDimensionPx,
             ]
-            CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
-            if CGImageDestinationFinalize(destination), destinationData.length > 0 {
-                return destinationData as Data
-            }
-        }
 
-        return UIImage(cgImage: cgImage).jpegData(
-            compressionQuality: ShareExtensionConfig.jpegCompressionQuality
-        )
+            guard let cgImage = CGImageSourceCreateThumbnailAtIndex(
+                source,
+                0,
+                thumbnailOptions as CFDictionary
+            ) else {
+                return nil
+            }
+
+            let destinationData = NSMutableData()
+            if let destination = CGImageDestinationCreateWithData(
+                destinationData as CFMutableData,
+                UTType.jpeg.identifier as CFString,
+                1,
+                nil
+            ) {
+                let properties: [CFString: Any] = [
+                    kCGImageDestinationLossyCompressionQuality: ShareExtensionConfig.jpegCompressionQuality,
+                ]
+                CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
+                if CGImageDestinationFinalize(destination), destinationData.length > 0 {
+                    return destinationData as Data
+                }
+            }
+
+            return UIImage(cgImage: cgImage).jpegData(
+                compressionQuality: ShareExtensionConfig.jpegCompressionQuality
+            )
+        }
     }
 }
 
@@ -188,7 +224,9 @@ private enum ShareAttachmentLoader {
         var photos: [SharedPhotoItem] = []
         for provider in imageProviders {
             if let jpegData = await loadDownscaledJPEG(from: provider),
-               let photo = SharedPhotoItem(jpegData: jpegData)
+               let photo = await Task.detached(priority: .userInitiated, operation: {
+                   SharedPhotoItem(jpegData: jpegData)
+               }).value
             {
                 photos.append(photo)
             }
@@ -221,25 +259,25 @@ private enum ShareAttachmentLoader {
     }
 
     private static func loadDownscaledJPEG(from provider: NSItemProvider) async -> Data? {
-        if let fromItem = await loadImageViaLoadItem(from: provider) {
-            return fromItem
+        // Prefer streaming directly from a disk file URL via ImageIO so 48MP ProRAW/HEIC
+        // assets never decode into full-resolution RGBA bitmaps inside the 120 MB extension cap.
+        if let fromFile = await loadImageViaFileRepresentation(from: provider) {
+            return fromFile
         }
-        return await loadImageViaDataRepresentation(from: provider)
+        if let fromData = await loadImageViaDataRepresentation(from: provider) {
+            return fromData
+        }
+        return await loadImageViaLoadItem(from: provider)
     }
 
-    private static func loadImageViaLoadItem(from provider: NSItemProvider) async -> Data? {
+    private static func loadImageViaFileRepresentation(from provider: NSItemProvider) async -> Data? {
         await withCheckedContinuation { continuation in
-            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
-                let result: Data?
-                if let url = item as? URL {
-                    result = ShareImageProcessor.downscaledJPEG(fromFileURL: url)
-                } else if let image = item as? UIImage {
-                    result = ShareImageProcessor.downscaledJPEG(fromImage: image)
-                } else if let data = item as? Data {
-                    result = ShareImageProcessor.downscaledJPEG(fromData: data)
-                } else {
-                    result = nil
+            _ = provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+                guard let url else {
+                    continuation.resume(returning: nil)
+                    return
                 }
+                let result = ShareImageProcessor.downscaledJPEG(fromFileURL: url)
                 continuation.resume(returning: result)
             }
         }
@@ -253,6 +291,24 @@ private enum ShareAttachmentLoader {
                     return
                 }
                 let result = ShareImageProcessor.downscaledJPEG(fromData: data)
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    private static func loadImageViaLoadItem(from provider: NSItemProvider) async -> Data? {
+        await withCheckedContinuation { continuation in
+            provider.loadItem(forTypeIdentifier: UTType.image.identifier, options: nil) { item, _ in
+                let result: Data?
+                if let url = item as? URL {
+                    result = ShareImageProcessor.downscaledJPEG(fromFileURL: url)
+                } else if let data = item as? Data {
+                    result = ShareImageProcessor.downscaledJPEG(fromData: data)
+                } else if let image = item as? UIImage {
+                    result = ShareImageProcessor.downscaledJPEG(fromImage: image)
+                } else {
+                    result = nil
+                }
                 continuation.resume(returning: result)
             }
         }

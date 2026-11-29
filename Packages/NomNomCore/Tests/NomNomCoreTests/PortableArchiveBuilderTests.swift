@@ -162,11 +162,13 @@ struct PortableArchiveBuilderTests {
         ]
         #expect(Set(parsed.files.keys) == expectedNames)
 
-        // Verify meals.json is losslessly re-importable via DiaryJSONImporter
+        // Verify meals.json is losslessly re-importable via DiaryJSONImporter including recipes & targets
         let mealsJSON = try #require(parsed.files["meals.json"])
         let reimported = try DiaryJSONImporter.parse(data: mealsJSON)
         #expect(reimported.meals.count == 2)
         #expect(!reimported.meals.contains { $0.title == "Tombstoned Cookie" })
+        #expect(reimported.recipes == [recipe])
+        #expect(reimported.targets == targets)
 
         // Verify meals.csv contains both active meals
         let mealsCSVData = try #require(parsed.files["meals.csv"])
@@ -221,5 +223,56 @@ struct PortableArchiveBuilderTests {
             #expect(outputText.contains("No errors detected"))
         }
         #endif
+    }
+
+    @Test("O(M) buildFullArchiveZIP scales across hundreds of distinct dates with valid target frontmatter and CRCs")
+    func linearScaleArchiveAcrossManyDates() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let start = TestFixtures.fixedDate("2025-01-01T12:00:00Z")
+
+        var meals: [Meal] = []
+        meals.reserveCapacity(400)
+        for day in 0..<200 {
+            let dayDate = calendar.date(byAdding: .day, value: day, to: start)!
+            let localDate = NomNomAppStore.localDateString(for: dayDate, timeZone: calendar.timeZone)
+            meals.append(
+                TestFixtures.makeMeal(
+                    localDate: localDate,
+                    eatenAt: dayDate,
+                    mealType: .breakfast,
+                    title: "Breakfast \(day)",
+                    calories: 450
+                )
+            )
+            meals.append(
+                TestFixtures.makeMeal(
+                    localDate: localDate,
+                    eatenAt: dayDate.addingTimeInterval(18_000),
+                    mealType: .dinner,
+                    title: "Dinner \(day)",
+                    calories: 700
+                )
+            )
+        }
+
+        let targets = DailyNutritionTargets(caloriesKcal: 2300, proteinG: 170, carbsG: 240, fatG: 70)
+        let zipData = try PortableArchiveBuilder.buildFullArchiveZIP(
+            meals: meals,
+            foodItems: [],
+            recipes: [],
+            targets: targets,
+            photosById: [:],
+            appVersion: "1.3.0",
+            exportedAt: start
+        )
+
+        let parsed = try parseAndValidateZIP(zipData)
+        // 4 core files (meals.json, meals.csv, recipes.json, targets.json) + 200 daily notes
+        #expect(parsed.files.count == 204)
+        let firstNoteData = try #require(parsed.files["daily/2025-01-01.md"])
+        let firstNote = try #require(String(data: firstNoteData, encoding: .utf8))
+        #expect(firstNote.contains("target_calories_kcal: 2300"))
+        #expect(firstNote.contains("calories_kcal: 1150"))
     }
 }

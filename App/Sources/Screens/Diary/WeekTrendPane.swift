@@ -10,6 +10,7 @@ public struct WeekTrendPane: View {
     public let onClose: (() -> Void)?
 
     @State private var weekPhotoEntries: [WeekPhotoEntry] = []
+    @State private var attemptedCloudPhotoIds: Set<UUID> = []
     @State private var appliedSuggestedKcal: Int?
 
     public init(
@@ -82,7 +83,12 @@ public struct WeekTrendPane: View {
         }
         .background(NNColor.bgApp.ignoresSafeArea())
         .task(id: weekPhotoSignature) {
-            loadWeekPhotos()
+            await loadWeekPhotos()
+        }
+        .onChange(of: store.isOffline) { wasOffline, isOffline in
+            if wasOffline && !isOffline {
+                attemptedCloudPhotoIds.removeAll()
+            }
         }
         .task(id: adaptiveRefreshKey) {
             await store.refreshAdaptiveEnergyEstimate()
@@ -331,9 +337,10 @@ public struct WeekTrendPane: View {
     // MARK: - Derived 7-Day Trend Data
 
     private var weekPhotoSignature: String {
-        store.weekMeals
-            .map { "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSince1970)-\($0.photoIds.count)" }
+        let mealsKey = store.weekMeals
+            .map { "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSince1970)-\($0.photoIds.count)-\($0.photoIds.first?.uuidString ?? "")" }
             .joined(separator: "|")
+        return "\(store.isSignedIn)-\(store.isOffline)|\(mealsKey)"
     }
 
     private var adaptiveRefreshKey: String {
@@ -479,7 +486,8 @@ public struct WeekTrendPane: View {
 
     // MARK: - Helpers & Actions
 
-    private func loadWeekPhotos() {
+    @MainActor
+    private func loadWeekPhotos() async {
         let sorted = store.weekMeals
             .filter { !$0.isDeleted }
             .sorted {
@@ -487,13 +495,61 @@ public struct WeekTrendPane: View {
                 return $0.createdAt > $1.createdAt
             }
 
-        var entries: [WeekPhotoEntry] = []
-        for meal in sorted {
-            if let firstPhoto = AppPhotoStorage.loadPhotos(for: meal).first {
-                entries.append(WeekPhotoEntry(meal: meal, imageData: firstPhoto.jpegData))
+        let localResult: (entries: [WeekPhotoEntry], missing: [(meal: Meal, photoId: UUID)]) = await Task.detached(priority: .userInitiated) {
+            var entries: [WeekPhotoEntry] = []
+            var missing: [(meal: Meal, photoId: UUID)] = []
+            for meal in sorted {
+                if let primaryData = AppPhotoStorage.loadPrimaryPhotoData(for: meal) {
+                    entries.append(WeekPhotoEntry(meal: meal, imageData: primaryData))
+                } else if let firstPhotoId = meal.photoIds.first {
+                    missing.append((meal, firstPhotoId))
+                }
+            }
+            return (entries, missing)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        weekPhotoEntries = localResult.entries
+
+        guard store.isSignedIn, !store.isOffline, !localResult.missing.isEmpty else { return }
+
+        var entriesByMealId: [UUID: WeekPhotoEntry] = Dictionary(
+            uniqueKeysWithValues: localResult.entries.map { ($0.meal.id, $0) }
+        )
+
+        for candidate in localResult.missing {
+            guard !Task.isCancelled else { break }
+            guard !attemptedCloudPhotoIds.contains(candidate.photoId) else { continue }
+            attemptedCloudPhotoIds.insert(candidate.photoId)
+
+            do {
+                let downloaded = try await store.downloadMealPhotoFromCloud(photoId: candidate.photoId)
+                guard !downloaded.isEmpty else { continue }
+
+                let mealId = candidate.meal.id
+                let photoId = candidate.photoId
+                await Task.detached(priority: .utility) {
+                    AppPhotoStorage.saveSinglePhoto(
+                        downloaded,
+                        photoId: photoId,
+                        forMealId: mealId
+                    )
+                }.value
+
+                guard !Task.isCancelled else { break }
+                entriesByMealId[mealId] = WeekPhotoEntry(meal: candidate.meal, imageData: downloaded)
+                weekPhotoEntries = sorted.compactMap { entriesByMealId[$0.id] }
+            } catch is CancellationError {
+                attemptedCloudPhotoIds.remove(candidate.photoId)
+                break
+            } catch {
+                if Task.isCancelled {
+                    attemptedCloudPhotoIds.remove(candidate.photoId)
+                    break
+                }
+                continue
             }
         }
-        weekPhotoEntries = entries
     }
 
     private func applyAdaptiveTarget(_ suggestedKcal: Int) {

@@ -24,6 +24,8 @@ public struct DiaryJSONParseResult: Sendable, Equatable {
     public var manifest: ExportManifest
     public var meals: [Meal]
     public var foodItems: [FoodItem]
+    public var recipes: [Recipe]
+    public var targets: DailyNutritionTargets?
     public var warnings: [String]
 
     public var totalItemCount: Int {
@@ -34,11 +36,15 @@ public struct DiaryJSONParseResult: Sendable, Equatable {
         manifest: ExportManifest,
         meals: [Meal],
         foodItems: [FoodItem] = [],
+        recipes: [Recipe] = [],
+        targets: DailyNutritionTargets? = nil,
         warnings: [String] = []
     ) {
         self.manifest = manifest
         self.meals = meals
         self.foodItems = foodItems
+        self.recipes = recipes
+        self.targets = targets
         self.warnings = warnings
     }
 }
@@ -49,22 +55,29 @@ public struct DiaryJSONReconcileResult: Sendable, Equatable {
     public var mealIdsToDelete: [UUID]
     public var skippedMeals: [Meal]
     public var foodItemsToUpsert: [FoodItem]
+    public var recipesToUpsert: [Recipe]
+    public var targets: DailyNutritionTargets?
 
     public var importedCount: Int { mealsToInsert.count }
     public var skippedCount: Int { skippedMeals.count }
     public var replacedCount: Int { mealIdsToDelete.count }
     public var foodItemCount: Int { foodItemsToUpsert.count }
+    public var recipeCount: Int { recipesToUpsert.count }
 
     public init(
         mealsToInsert: [Meal],
         mealIdsToDelete: [UUID],
         skippedMeals: [Meal],
-        foodItemsToUpsert: [FoodItem] = []
+        foodItemsToUpsert: [FoodItem] = [],
+        recipesToUpsert: [Recipe] = [],
+        targets: DailyNutritionTargets? = nil
     ) {
         self.mealsToInsert = mealsToInsert
         self.mealIdsToDelete = mealIdsToDelete
         self.skippedMeals = skippedMeals
         self.foodItemsToUpsert = foodItemsToUpsert
+        self.recipesToUpsert = recipesToUpsert
+        self.targets = targets
     }
 }
 
@@ -144,10 +157,23 @@ public enum DiaryJSONImporter: Sendable {
             }
         }
 
+        var activeRecipes: [Recipe] = []
+        if let exportedRecipes = export.recipes {
+            activeRecipes.reserveCapacity(exportedRecipes.count)
+            var seenRecipeIds = Set<UUID>()
+            for recipe in exportedRecipes where !recipe.isDeleted {
+                if seenRecipeIds.insert(recipe.id).inserted {
+                    activeRecipes.append(recipe)
+                }
+            }
+        }
+
         return DiaryJSONParseResult(
             manifest: export.manifest,
             meals: validMeals,
             foodItems: activeFoodItems,
+            recipes: activeRecipes,
+            targets: export.targets,
             warnings: warnings
         )
     }
@@ -177,6 +203,13 @@ public enum DiaryJSONImporter: Sendable {
             .filter { $0.deletedAt == nil }
             .map { item in
                 var prepared = item
+                prepared.syncSeq = nil
+                return prepared
+            }
+        let recipesToUpsert: [Recipe] = parsed.recipes
+            .filter { !$0.isDeleted }
+            .map { recipe in
+                var prepared = recipe
                 prepared.syncSeq = nil
                 return prepared
             }
@@ -220,7 +253,9 @@ public enum DiaryJSONImporter: Sendable {
                 mealsToInsert: mealsToInsert,
                 mealIdsToDelete: [],
                 skippedMeals: skippedMeals,
-                foodItemsToUpsert: foodItemsToUpsert
+                foodItemsToUpsert: foodItemsToUpsert,
+                recipesToUpsert: recipesToUpsert,
+                targets: parsed.targets
             )
 
         case .keepBoth:
@@ -239,7 +274,9 @@ public enum DiaryJSONImporter: Sendable {
                 mealsToInsert: mealsToInsert,
                 mealIdsToDelete: [],
                 skippedMeals: [],
-                foodItemsToUpsert: foodItemsToUpsert
+                foodItemsToUpsert: foodItemsToUpsert,
+                recipesToUpsert: recipesToUpsert,
+                targets: parsed.targets
             )
 
         case .replaceDate:
@@ -263,7 +300,9 @@ public enum DiaryJSONImporter: Sendable {
                 mealsToInsert: mealsToInsert,
                 mealIdsToDelete: idsToDelete,
                 skippedMeals: [],
-                foodItemsToUpsert: foodItemsToUpsert
+                foodItemsToUpsert: foodItemsToUpsert,
+                recipesToUpsert: recipesToUpsert,
+                targets: parsed.targets
             )
         }
     }

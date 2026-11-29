@@ -19,6 +19,7 @@ public struct TodayView: View {
     @State private var showDatePicker = false
     @State private var mealPhotoData: [UUID: Data] = [:]
     @State private var mealPhotoSignatures: [UUID: String] = [:]
+    @State private var attemptedCloudPhotoIds: Set<UUID> = []
 
     public init(
         store: NomNomAppStore,
@@ -102,6 +103,19 @@ public struct TodayView: View {
 
             dateNavigationRow
 
+            if let progress = store.syncProgressText, !progress.isEmpty {
+                NNBanner(
+                    tone: .neutral,
+                    icon: .sparkle,
+                    title: "Syncing diary",
+                    message: progress
+                )
+                .padding(.horizontal, NNSpacing.screenMargin)
+                .padding(.top, NNSpacing.s2)
+                .padding(.bottom, NNSpacing.s1)
+                .transition(.opacity)
+            }
+
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: NNSpacing.s4) {
                     NNDailySummary(
@@ -148,8 +162,13 @@ public struct TodayView: View {
             .padding(.horizontal, NNSpacing.screenMargin)
             .padding(.bottom, layoutClass.isCompactCover ? NNSpacing.s5 : NNSpacing.dockBottomOffset)
         }
-        .task(id: sortedMeals.map { "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSince1970)-\($0.photoIds.count)" }) {
+        .task(id: mealPhotosTaskKey) {
             await loadMealPhotos(for: sortedMeals)
+        }
+        .onChange(of: store.isOffline) { wasOffline, isOffline in
+            if wasOffline && !isOffline {
+                attemptedCloudPhotoIds.removeAll()
+            }
         }
         .sheet(isPresented: $showDatePicker) {
             DiaryDatePickerSheet(
@@ -379,22 +398,95 @@ public struct TodayView: View {
         return values
     }
 
+    private var mealPhotosTaskKey: String {
+        let mealsKey = sortedMeals
+            .map(Self.photoSignature(for:))
+            .joined(separator: "|")
+        return "\(store.isSignedIn)-\(store.isOffline)|\(mealsKey)"
+    }
+
+    private nonisolated static func photoSignature(for meal: Meal) -> String {
+        "\(meal.id.uuidString)-\(meal.updatedAt.timeIntervalSince1970)-\(meal.photoIds.count)-\(meal.photoIds.first?.uuidString ?? "")"
+    }
+
     @MainActor
     private func loadMealPhotos(for meals: [Meal]) async {
         let activeIDs = Set(meals.map(\.id))
         var updatedData = mealPhotoData.filter { activeIDs.contains($0.key) }
         var updatedSignatures = mealPhotoSignatures.filter { activeIDs.contains($0.key) }
 
+        var mealsToLoadLocally: [(meal: Meal, signature: String)] = []
         for meal in meals {
-            let signature = "\(meal.id.uuidString)-\(meal.updatedAt.timeIntervalSince1970)-\(meal.photoIds.count)-\(meal.photoIds.first?.uuidString ?? "")"
-            if updatedSignatures[meal.id] != signature {
-                updatedData[meal.id] = AppPhotoStorage.loadPrimaryPhotoData(for: meal)
-                updatedSignatures[meal.id] = signature
+            let signature = Self.photoSignature(for: meal)
+            if updatedSignatures[meal.id] != signature || (updatedData[meal.id] == nil && !meal.photoIds.isEmpty) {
+                mealsToLoadLocally.append((meal, signature))
+            }
+        }
+
+        if !mealsToLoadLocally.isEmpty {
+            let batch = mealsToLoadLocally
+            let loadedBatch: [(UUID, String, Data?)] = await Task.detached(priority: .userInitiated) {
+                batch.map { entry in
+                    let data = AppPhotoStorage.loadPrimaryPhotoData(for: entry.meal)
+                    return (entry.meal.id, entry.signature, data)
+                }
+            }.value
+
+            guard !Task.isCancelled else { return }
+
+            for (mealId, signature, data) in loadedBatch {
+                updatedData[mealId] = data
+                updatedSignatures[mealId] = signature
             }
         }
 
         mealPhotoData = updatedData
         mealPhotoSignatures = updatedSignatures
+
+        guard store.isSignedIn, !store.isOffline else { return }
+
+        var missingCloudCandidates: [(mealId: UUID, photoId: UUID)] = []
+        for meal in meals {
+            guard updatedData[meal.id] == nil,
+                  let firstPhotoId = meal.photoIds.first,
+                  !attemptedCloudPhotoIds.contains(firstPhotoId)
+            else {
+                continue
+            }
+            missingCloudCandidates.append((meal.id, firstPhotoId))
+        }
+
+        for candidate in missingCloudCandidates {
+            guard !Task.isCancelled else { break }
+            guard !attemptedCloudPhotoIds.contains(candidate.photoId) else { continue }
+            attemptedCloudPhotoIds.insert(candidate.photoId)
+            do {
+                let downloaded = try await store.downloadMealPhotoFromCloud(photoId: candidate.photoId)
+                guard !downloaded.isEmpty else { continue }
+                let photoId = candidate.photoId
+                let mealId = candidate.mealId
+                await Task.detached(priority: .utility) {
+                    AppPhotoStorage.saveSinglePhoto(
+                        downloaded,
+                        photoId: photoId,
+                        forMealId: mealId
+                    )
+                }.value
+                guard !Task.isCancelled else { break }
+                if sortedMeals.contains(where: { $0.id == mealId }) {
+                    mealPhotoData[mealId] = downloaded
+                }
+            } catch is CancellationError {
+                attemptedCloudPhotoIds.remove(candidate.photoId)
+                break
+            } catch {
+                if Task.isCancelled {
+                    attemptedCloudPhotoIds.remove(candidate.photoId)
+                    break
+                }
+                continue
+            }
+        }
     }
 }
 

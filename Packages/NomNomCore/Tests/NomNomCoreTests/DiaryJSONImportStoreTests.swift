@@ -380,4 +380,154 @@ struct DiaryJSONImportStoreTests {
         #expect(destApp.queuedCount == 0)
         #expect(destApp.syncStatus == .synced)
     }
+
+    @Test("Opt-in real MFP 14.7k-meal scale benchmark (parse -> SQLite import -> recentMeals -> ZIP -> SyncEngine)")
+    @MainActor
+    func realMFPScaleBenchmarkWhenEnabled() async throws {
+        guard let mfpPath = ProcessInfo.processInfo.environment["NOMNOM_MFP_BENCHMARK_JSON"],
+              !mfpPath.isEmpty,
+              FileManager.default.fileExists(atPath: mfpPath)
+        else {
+            return
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-mfp-bench-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let dbURL = tempDir.appendingPathComponent("bench.sqlite")
+        let localStore = try LocalDiaryStore(url: dbURL)
+
+        let t0 = Date()
+        let rawData = try Data(contentsOf: URL(fileURLWithPath: mfpPath))
+        let parsed = try DiaryJSONImporter.parse(data: rawData)
+        let parseSec = Date().timeIntervalSince(t0)
+
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let pushBatches = LockedCounter()
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/v1/sync/push"):
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerSyncPushRequest.self,
+                    from: try #require(body)
+                )
+                let seq = Int64(pushBatches.increment(by: req.mutations.count))
+                let res = ServerWireAdapter.ServerSyncPushResponse(
+                    idempotencyKey: req.idempotencyKey,
+                    appliedCount: req.mutations.count,
+                    latestSyncSeq: seq,
+                    meals: []
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try TestFixtures.encodeJSON(res)
+                )
+            case ("GET", "/v1/sync/changes"):
+                let changes = ServerWireAdapter.ServerSyncChangesResponse(
+                    changes: [],
+                    nextSeq: Int64(pushBatches.current()),
+                    hasMore: false
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try TestFixtures.encodeJSON(changes)
+                )
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let creds = InMemoryCredentialStore(initialValues: [
+            .accessToken: "bench-access",
+            .refreshToken: "bench-refresh",
+            .deviceId: "bench-device",
+            .userId: UUID().uuidString,
+        ])
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: creds)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: creds,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone
+        )
+
+        let tImport = Date()
+        let summary = try await appStore.importParsedDiaryJSON(parsed, policy: .skip)
+        let importSec = Date().timeIntervalSince(tImport)
+        #expect(summary.importedCount == parsed.meals.count)
+        #expect(summary.importedCount >= 14_000)
+
+        // Verify indexed recentMeals(limit: 20) latency at 14.7k scale
+        let tRecent = Date()
+        let recent = try await localStore.recentMeals(limit: 20)
+        let recentMs = Date().timeIntervalSince(tRecent) * 1000.0
+        #expect(recent.count == 20)
+        #expect(recentMs < 250.0)
+
+        // Verify O(M) ZIP archive build across all 4,190 distinct dates
+        let tZip = Date()
+        let allMeals = try await localStore.allMeals(includeDeleted: false)
+        let zipData = try PortableArchiveBuilder.buildFullArchiveZIP(
+            meals: allMeals,
+            foodItems: [],
+            recipes: [],
+            targets: .default,
+            photosById: [:],
+            appVersion: "0.1.0"
+        )
+        let zipSec = Date().timeIntervalSince(tZip)
+        #expect(!zipData.isEmpty)
+
+        // Verify SyncEngine drains all ~148 batches cleanly with zero remaining outbox
+        let tSync = Date()
+        let report = try await appStore.syncNow()
+        let syncSec = Date().timeIntervalSince(tSync)
+        #expect(report.pushedCount == parsed.meals.count)
+        #expect(appStore.queuedCount == 0)
+
+        // Verify re-import under .skip is 100% idempotent
+        let tReimport = Date()
+        let reimport = try await appStore.importParsedDiaryJSON(parsed, policy: .skip)
+        let reimportSec = Date().timeIntervalSince(tReimport)
+        #expect(reimport.importedCount == 0)
+        #expect(reimport.skippedCount == parsed.meals.count)
+
+        print(
+            String(
+                format: "MFP_BENCHMARK meals=%d parse=%.2fs import=%.2fs recent20=%.1fms zip=%.2fs(%.1fMB) sync=%.2fs reimportSkip=%.2fs",
+                parsed.meals.count,
+                parseSec,
+                importSec,
+                recentMs,
+                zipSec,
+                Double(zipData.count) / 1_048_576.0,
+                syncSec,
+                reimportSec
+            )
+        )
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+
+    func increment(by delta: Int) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        value += delta
+        return value
+    }
+
+    func current() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
 }

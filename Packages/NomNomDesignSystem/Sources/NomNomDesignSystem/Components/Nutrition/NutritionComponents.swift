@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import SwiftUI
 
 #if canImport(UIKit)
@@ -7,6 +8,93 @@ import UIKit
 #elseif canImport(AppKit)
 import AppKit
 #endif
+
+// MARK: - NNMealPhoto Thumbnail Cache
+
+#if canImport(UIKit)
+private typealias NNMealPhotoPlatformImage = UIImage
+#elseif canImport(AppKit)
+private typealias NNMealPhotoPlatformImage = NSImage
+#endif
+
+private final class NNMealPhotoThumbnailCache: @unchecked Sendable {
+    static let shared = NNMealPhotoThumbnailCache()
+
+    #if canImport(UIKit)
+    private let cache = NSCache<NSString, UIImage>()
+    #elseif canImport(AppKit)
+    private let cache = NSCache<NSString, NSImage>()
+    #endif
+
+    private init() {
+        #if canImport(UIKit) || canImport(AppKit)
+        cache.countLimit = 120
+        cache.totalCostLimit = 32 * 1024 * 1024
+        #endif
+    }
+
+    #if canImport(UIKit) || canImport(AppKit)
+    func image(forKey key: String) -> NNMealPhotoPlatformImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func setImage(_ image: NNMealPhotoPlatformImage, forKey key: String, cost: Int) {
+        cache.setObject(image, forKey: key as NSString, cost: max(cost, 1))
+    }
+    #endif
+
+    /// O(1) sampled FNV-1a 64-bit cache key combining byte count, sampled content hash, and target pixel size.
+    static func cacheKey(for data: Data, maxPixelSize: Int) -> String {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        let prime: UInt64 = 1_099_511_628_211
+
+        data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            if count <= 256 {
+                for idx in 0..<count {
+                    hash ^= UInt64(bytes[idx])
+                    hash &*= prime
+                }
+            } else {
+                let sampleLength = 64
+                let middleStart = (count - sampleLength) / 2
+                let tailStart = count - sampleLength
+                for idx in 0..<sampleLength {
+                    hash ^= UInt64(bytes[idx])
+                    hash &*= prime
+                }
+                for idx in middleStart..<(middleStart + sampleLength) {
+                    hash ^= UInt64(bytes[idx])
+                    hash &*= prime
+                }
+                for idx in tailStart..<count {
+                    hash ^= UInt64(bytes[idx])
+                    hash &*= prime
+                }
+            }
+        }
+
+        return "\(data.count)-\(String(hash, radix: 16))-\(maxPixelSize)"
+    }
+
+    /// Downsamples image data off the main actor using ImageIO without ever decoding the full-resolution bitmap.
+    static func decodeThumbnailCGImage(from data: Data, maxPixelSize: Int) -> CGImage? {
+        autoreleasepool {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else {
+                return nil
+            }
+            let thumbnailOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(maxPixelSize, 64),
+            ]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbnailOptions as CFDictionary)
+        }
+    }
+}
 
 // MARK: - NNMealPhoto
 
@@ -26,6 +114,12 @@ public struct NNMealPhoto: View {
     public let tone: NNMealPhotoTone
     public let dashedBorder: Bool
     public let accessibilityLabel: String
+
+    #if canImport(UIKit) || canImport(AppKit)
+    @State private var loadedImage: NNMealPhotoPlatformImage?
+    @State private var loadedKey: String?
+    @State private var failedKey: String?
+    #endif
 
     public init(
         imageData: Data? = nil,
@@ -47,29 +141,40 @@ public struct NNMealPhoto: View {
         self.accessibilityLabel = accessibilityLabel ?? label ?? "Meal photo"
     }
 
+    private var targetMaxPixelSize: Int {
+        Int(max(size ?? 320, 84) * 3)
+    }
+
+    private var currentCacheKey: String? {
+        guard cgImage == nil, let imageData, !imageData.isEmpty else { return nil }
+        return NNMealPhotoThumbnailCache.cacheKey(for: imageData, maxPixelSize: targetMaxPixelSize)
+    }
+
     public var body: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let iconDimension: CGFloat = {
             let reference = size ?? 96
             return min(32, max(18, (reference * 0.36).rounded()))
         }()
+        let cacheKey = currentCacheKey
 
         ZStack {
-            if let image = decodedImage {
-                image
+            if let cgImage {
+                Image(decorative: cgImage, scale: 1.0)
                     .resizable()
                     .scaledToFill()
-            } else {
-                placeholderStripes
-                VStack(spacing: 6) {
-                    NNIconView(.image, size: iconDimension, weight: .regular, color: placeholderForeground)
-                    if let label, !label.isEmpty {
-                        Text(label)
-                            .nnTextStyle(.overline)
-                            .foregroundStyle(placeholderForeground)
-                            .lineLimit(1)
-                    }
+            } else if let cacheKey {
+                if let resolved = resolvedImage(for: cacheKey) {
+                    resolved
+                        .resizable()
+                        .scaledToFill()
+                } else if isFailedDecode(for: cacheKey) {
+                    stripedPlaceholderContent(iconDimension: iconDimension)
+                } else {
+                    loadingSurface
                 }
+            } else {
+                stripedPlaceholderContent(iconDimension: iconDimension)
             }
         }
         .frame(width: size, height: size)
@@ -84,13 +189,34 @@ public struct NNMealPhoto: View {
                     )
             }
         }
+        .task(id: cacheKey) {
+            await decodeThumbnailIfNeeded(for: cacheKey)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityAddTraits(.isImage)
     }
 
+    private var loadingSurface: Color {
+        tone == .dark ? NNColor.viewfinder : NNColor.fill1
+    }
+
     private var placeholderForeground: Color {
         tone == .dark ? Color.white.opacity(0.6) : NNColor.textTertiary
+    }
+
+    @ViewBuilder
+    private func stripedPlaceholderContent(iconDimension: CGFloat) -> some View {
+        placeholderStripes
+        VStack(spacing: 6) {
+            NNIconView(.image, size: iconDimension, weight: .regular, color: placeholderForeground)
+            if let label, !label.isEmpty {
+                Text(label)
+                    .nnTextStyle(.overline)
+                    .foregroundStyle(placeholderForeground)
+                    .lineLimit(1)
+            }
+        }
     }
 
     @ViewBuilder
@@ -118,19 +244,74 @@ public struct NNMealPhoto: View {
         }
     }
 
-    private var decodedImage: Image? {
-        if let cgImage {
-            return Image(decorative: cgImage, scale: 1.0)
-        }
-        guard let imageData else { return nil }
+    private func resolvedImage(for key: String) -> Image? {
         #if canImport(UIKit)
-        guard let uiImage = UIImage(data: imageData) else { return nil }
-        return Image(uiImage: uiImage)
+        if loadedKey == key, let loadedImage {
+            return Image(uiImage: loadedImage)
+        }
+        if let cached = NNMealPhotoThumbnailCache.shared.image(forKey: key) {
+            return Image(uiImage: cached)
+        }
+        return nil
         #elseif canImport(AppKit)
-        guard let nsImage = NSImage(data: imageData) else { return nil }
-        return Image(nsImage: nsImage)
+        if loadedKey == key, let loadedImage {
+            return Image(nsImage: loadedImage)
+        }
+        if let cached = NNMealPhotoThumbnailCache.shared.image(forKey: key) {
+            return Image(nsImage: cached)
+        }
+        return nil
         #else
         return nil
+        #endif
+    }
+
+    private func isFailedDecode(for key: String) -> Bool {
+        #if canImport(UIKit) || canImport(AppKit)
+        failedKey == key
+        #else
+        true
+        #endif
+    }
+
+    @MainActor
+    private func decodeThumbnailIfNeeded(for key: String?) async {
+        #if canImport(UIKit) || canImport(AppKit)
+        guard cgImage == nil, let key, let data = imageData, !data.isEmpty else { return }
+
+        if let cached = NNMealPhotoThumbnailCache.shared.image(forKey: key) {
+            loadedImage = cached
+            loadedKey = key
+            failedKey = nil
+            return
+        }
+
+        let maxPixelSize = targetMaxPixelSize
+        let decodedCG = await Task.detached(priority: .userInitiated) {
+            NNMealPhotoThumbnailCache.decodeThumbnailCGImage(from: data, maxPixelSize: maxPixelSize)
+        }.value
+
+        guard !Task.isCancelled else { return }
+
+        if let decodedCG {
+            #if canImport(UIKit)
+            let platformImage = UIImage(cgImage: decodedCG)
+            #elseif canImport(AppKit)
+            let platformImage = NSImage(
+                cgImage: decodedCG,
+                size: NSSize(width: decodedCG.width, height: decodedCG.height)
+            )
+            #endif
+            let cost = decodedCG.bytesPerRow * decodedCG.height
+            NNMealPhotoThumbnailCache.shared.setImage(platformImage, forKey: key, cost: cost)
+            loadedImage = platformImage
+            loadedKey = key
+            failedKey = nil
+        } else {
+            loadedImage = nil
+            loadedKey = nil
+            failedKey = key
+        }
         #endif
     }
 }

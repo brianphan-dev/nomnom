@@ -63,6 +63,8 @@ public struct OutboxMutationRecord: Sendable, Equatable, Identifiable {
                 payload = .foodItem(try decoder.decode(FoodItem.self, from: data))
             case .photoAsset:
                 payload = .photoAsset(try decoder.decode(PhotoAsset.self, from: data))
+            case .recipe:
+                payload = .recipe(try decoder.decode(Recipe.self, from: data))
             }
         } else {
             payload = nil
@@ -84,6 +86,8 @@ public struct OutboxMutationRecord: Sendable, Equatable, Identifiable {
 /// Native `SQLite3` offline-first persistence actor with FTS5 food search,
 /// atomic `sync_outbox` transactions, sync cursor state, and deterministic import deduplication.
 public actor LocalDiaryStore {
+    public static let currentSchemaVersion: Int32 = 2
+
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let syncSeqStateKey = "last_sync_seq"
     private static let lastSyncedAtStateKey = "last_synced_at"
@@ -109,7 +113,7 @@ public actor LocalDiaryStore {
         guard openResult == SQLITE_OK, let openedHandle = handle else {
             let message = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "Unknown SQLite error"
             if let handle {
-                sqlite3_close(handle)
+                sqlite3_close_v2(handle)
             }
             throw LocalDiaryStoreError.openDatabaseFailed(message)
         }
@@ -119,7 +123,7 @@ public actor LocalDiaryStore {
         do {
             try Self.configureAndMigrate(handle: openedHandle, isInMemory: path == ":memory:")
         } catch {
-            sqlite3_close(openedHandle)
+            sqlite3_close_v2(openedHandle)
             self.db = nil
             throw error
         }
@@ -135,8 +139,19 @@ public actor LocalDiaryStore {
 
     deinit {
         if let db {
-            sqlite3_close(db)
+            sqlite3_close_v2(db)
         }
+    }
+
+    /// Returns the active SQLite `PRAGMA user_version` schema version.
+    public func schemaVersion() throws -> Int32 {
+        let handle = try requireHandle()
+        return try Self.readUserVersion(handle: handle)
+    }
+
+    /// Runs a passive WAL checkpoint (`PRAGMA wal_checkpoint(PASSIVE)`) to flush frames cleanly on background/close.
+    public func checkpointWAL() throws {
+        try executeSQL("PRAGMA wal_checkpoint(PASSIVE);")
     }
 
     // MARK: - Schema & Migrations
@@ -148,110 +163,183 @@ public actor LocalDiaryStore {
         try executeStaticSQL(handle, sql: "PRAGMA foreign_keys = ON;")
         try executeStaticSQL(handle, sql: "PRAGMA busy_timeout = 5000;")
 
-        let schemaSQL = """
-        CREATE TABLE IF NOT EXISTS meals (
-            id TEXT PRIMARY KEY NOT NULL,
-            local_date TEXT NOT NULL,
-            eaten_at REAL NOT NULL,
-            meal_type TEXT NOT NULL,
-            title TEXT NOT NULL,
-            dedupe_fingerprint TEXT,
-            sync_seq INTEGER,
-            updated_at REAL NOT NULL,
-            deleted_at REAL,
-            payload_json TEXT NOT NULL
-        );
+        var version = try readUserVersion(handle: handle)
 
-        CREATE INDEX IF NOT EXISTS idx_meals_local_date
-            ON meals(local_date, deleted_at, eaten_at);
-        CREATE INDEX IF NOT EXISTS idx_meals_sync_seq
-            ON meals(sync_seq);
-        CREATE INDEX IF NOT EXISTS idx_meals_dedupe_fingerprint
-            ON meals(dedupe_fingerprint);
+        if version < 1 {
+            let v1SchemaSQL = """
+            CREATE TABLE IF NOT EXISTS meals (
+                id TEXT PRIMARY KEY NOT NULL,
+                local_date TEXT NOT NULL,
+                eaten_at REAL NOT NULL,
+                meal_type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                dedupe_fingerprint TEXT,
+                sync_seq INTEGER,
+                updated_at REAL NOT NULL,
+                deleted_at REAL,
+                payload_json TEXT NOT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS food_items (
-            id TEXT PRIMARY KEY NOT NULL,
-            name TEXT NOT NULL,
-            brand TEXT,
-            barcode TEXT,
-            source TEXT NOT NULL,
-            is_favorite INTEGER NOT NULL DEFAULT 0,
-            last_used_at REAL,
-            sync_seq INTEGER,
-            updated_at REAL NOT NULL,
-            deleted_at REAL,
-            payload_json TEXT NOT NULL
-        );
+            CREATE INDEX IF NOT EXISTS idx_meals_local_date
+                ON meals(local_date, deleted_at, eaten_at);
+            CREATE INDEX IF NOT EXISTS idx_meals_sync_seq
+                ON meals(sync_seq);
+            CREATE INDEX IF NOT EXISTS idx_meals_dedupe_fingerprint
+                ON meals(dedupe_fingerprint);
 
-        CREATE INDEX IF NOT EXISTS idx_food_items_barcode
-            ON food_items(barcode);
-        CREATE INDEX IF NOT EXISTS idx_food_items_recent
-            ON food_items(deleted_at, is_favorite, last_used_at);
+            CREATE TABLE IF NOT EXISTS food_items (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                brand TEXT,
+                barcode TEXT,
+                source TEXT NOT NULL,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                last_used_at REAL,
+                sync_seq INTEGER,
+                updated_at REAL NOT NULL,
+                deleted_at REAL,
+                payload_json TEXT NOT NULL
+            );
 
-        CREATE VIRTUAL TABLE IF NOT EXISTS food_items_fts USING fts5(
-            food_id UNINDEXED,
-            name,
-            brand,
-            barcode,
-            tokenize='unicode61 remove_diacritics 2'
-        );
+            CREATE INDEX IF NOT EXISTS idx_food_items_barcode
+                ON food_items(barcode);
+            CREATE INDEX IF NOT EXISTS idx_food_items_recent
+                ON food_items(deleted_at, is_favorite, last_used_at);
 
-        CREATE TABLE IF NOT EXISTS photo_assets (
-            id TEXT PRIMARY KEY NOT NULL,
-            meal_id TEXT NOT NULL,
-            local_filename TEXT NOT NULL,
-            sha256_hash TEXT NOT NULL,
-            r2_object_key TEXT,
-            upload_state TEXT NOT NULL,
-            sync_seq INTEGER,
-            updated_at REAL NOT NULL,
-            deleted_at REAL,
-            payload_json TEXT NOT NULL
-        );
+            CREATE VIRTUAL TABLE IF NOT EXISTS food_items_fts USING fts5(
+                food_id UNINDEXED,
+                name,
+                brand,
+                barcode,
+                tokenize='unicode61 remove_diacritics 2'
+            );
 
-        CREATE INDEX IF NOT EXISTS idx_photo_assets_meal_id
-            ON photo_assets(meal_id);
+            CREATE TABLE IF NOT EXISTS photo_assets (
+                id TEXT PRIMARY KEY NOT NULL,
+                meal_id TEXT NOT NULL,
+                local_filename TEXT NOT NULL,
+                sha256_hash TEXT NOT NULL,
+                r2_object_key TEXT,
+                upload_state TEXT NOT NULL,
+                sync_seq INTEGER,
+                updated_at REAL NOT NULL,
+                deleted_at REAL,
+                payload_json TEXT NOT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS sync_outbox (
-            id TEXT PRIMARY KEY NOT NULL,
-            entity_type TEXT NOT NULL,
-            entity_id TEXT NOT NULL,
-            op TEXT NOT NULL,
-            payload_json TEXT,
-            idempotency_key TEXT NOT NULL UNIQUE,
-            created_at REAL NOT NULL
-        );
+            CREATE INDEX IF NOT EXISTS idx_photo_assets_meal_id
+                ON photo_assets(meal_id);
 
-        CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_at
-            ON sync_outbox(created_at);
+            CREATE TABLE IF NOT EXISTS sync_outbox (
+                id TEXT PRIMARY KEY NOT NULL,
+                entity_type TEXT NOT NULL,
+                entity_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                payload_json TEXT,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                created_at REAL NOT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS sync_state (
-            key TEXT PRIMARY KEY NOT NULL,
-            value TEXT NOT NULL
-        );
+            CREATE INDEX IF NOT EXISTS idx_sync_outbox_created_at
+                ON sync_outbox(created_at);
 
-        CREATE TABLE IF NOT EXISTS import_fingerprints (
-            fingerprint TEXT PRIMARY KEY NOT NULL,
-            source TEXT NOT NULL,
-            meal_id TEXT NOT NULL,
-            imported_at REAL NOT NULL
-        );
+            CREATE TABLE IF NOT EXISTS sync_state (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            );
 
-        CREATE INDEX IF NOT EXISTS idx_import_fingerprints_source
-            ON import_fingerprints(source);
+            CREATE TABLE IF NOT EXISTS import_fingerprints (
+                fingerprint TEXT PRIMARY KEY NOT NULL,
+                source TEXT NOT NULL,
+                meal_id TEXT NOT NULL,
+                imported_at REAL NOT NULL
+            );
 
-        CREATE TABLE IF NOT EXISTS recipes (
-            id TEXT PRIMARY KEY NOT NULL,
-            name TEXT NOT NULL,
-            payload_json TEXT NOT NULL,
-            updated_at REAL NOT NULL
-        );
+            CREATE INDEX IF NOT EXISTS idx_import_fingerprints_source
+                ON import_fingerprints(source);
 
-        CREATE INDEX IF NOT EXISTS idx_recipes_updated_at
-            ON recipes(updated_at DESC);
-        """
+            CREATE TABLE IF NOT EXISTS recipes (
+                id TEXT PRIMARY KEY NOT NULL,
+                name TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                deleted_at REAL
+            );
 
-        try executeStaticSQL(handle, sql: schemaSQL)
+            CREATE INDEX IF NOT EXISTS idx_recipes_updated_at
+                ON recipes(updated_at DESC);
+            """
+
+            try executeStaticSQL(handle, sql: v1SchemaSQL)
+            try executeStaticSQL(handle, sql: "PRAGMA user_version = 1;")
+            version = 1
+        }
+
+        if version < 2 {
+            if !(try tableHasColumn(handle: handle, table: "recipes", column: "deleted_at")) {
+                try executeStaticSQL(handle, sql: "ALTER TABLE recipes ADD COLUMN deleted_at REAL;")
+            }
+
+            let v2MigrationSQL = """
+            CREATE INDEX IF NOT EXISTS idx_meals_recent_active
+                ON meals(deleted_at, eaten_at DESC, updated_at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_sync_outbox_entity
+                ON sync_outbox(entity_type, entity_id);
+            CREATE INDEX IF NOT EXISTS idx_import_fingerprints_meal_id
+                ON import_fingerprints(meal_id);
+            CREATE INDEX IF NOT EXISTS idx_recipes_active_updated_at
+                ON recipes(deleted_at, updated_at DESC);
+            """
+            try executeStaticSQL(handle, sql: v2MigrationSQL)
+            try executeStaticSQL(handle, sql: "PRAGMA user_version = 2;")
+            version = 2
+        }
+    }
+
+    private static func readUserVersion(handle: OpaquePointer) throws -> Int32 {
+        var stmt: OpaquePointer?
+        let prepResult = sqlite3_prepare_v2(handle, "PRAGMA user_version;", -1, &stmt, nil)
+        guard prepResult == SQLITE_OK, let prepared = stmt else {
+            throw LocalDiaryStoreError.sqliteError(
+                code: sqlite3_errcode(handle),
+                message: String(cString: sqlite3_errmsg(handle))
+            )
+        }
+        defer { sqlite3_finalize(prepared) }
+        guard sqlite3_step(prepared) == SQLITE_ROW else {
+            throw LocalDiaryStoreError.sqliteError(
+                code: sqlite3_errcode(handle),
+                message: String(cString: sqlite3_errmsg(handle))
+            )
+        }
+        return sqlite3_column_int(prepared, 0)
+    }
+
+    private static func tableHasColumn(handle: OpaquePointer, table: String, column: String) throws -> Bool {
+        var stmt: OpaquePointer?
+        let prepResult = sqlite3_prepare_v2(handle, "PRAGMA table_info(\(table));", -1, &stmt, nil)
+        guard prepResult == SQLITE_OK, let prepared = stmt else {
+            throw LocalDiaryStoreError.sqliteError(
+                code: sqlite3_errcode(handle),
+                message: String(cString: sqlite3_errmsg(handle))
+            )
+        }
+        defer { sqlite3_finalize(prepared) }
+        while true {
+            let step = sqlite3_step(prepared)
+            if step == SQLITE_ROW {
+                if let raw = sqlite3_column_text(prepared, 1), String(cString: raw) == column {
+                    return true
+                }
+            } else if step == SQLITE_DONE {
+                return false
+            } else {
+                throw LocalDiaryStoreError.sqliteError(
+                    code: sqlite3_errcode(handle),
+                    message: String(cString: sqlite3_errmsg(handle))
+                )
+            }
+        }
     }
 
     // MARK: - Meal Mutations & Queries
@@ -262,7 +350,9 @@ public actor LocalDiaryStore {
             let payloadJSON = try encodeJSONString(meal)
             try upsertMealRow(meal, payloadJSON: payloadJSON)
 
-            if let fingerprint = meal.dedupeFingerprint, !fingerprint.isEmpty, !meal.isDeleted {
+            if meal.isDeleted {
+                try deleteImportFingerprints(forMealId: meal.id)
+            } else if let fingerprint = meal.dedupeFingerprint, !fingerprint.isEmpty {
                 try insertImportFingerprintRow(
                     fingerprint: fingerprint,
                     source: meal.captureMethod.rawValue,
@@ -284,7 +374,8 @@ public actor LocalDiaryStore {
         }
     }
 
-    /// Atomically soft-deletes a `Meal` and enqueues a `.delete` mutation into `sync_outbox`.
+    /// Atomically soft-deletes a `Meal`, prunes its import fingerprint so backups can be re-imported,
+    /// and enqueues a `.delete` mutation into `sync_outbox`.
     public func softDeleteMeal(id: UUID, at deletedAt: Date = Date(), enqueueSync: Bool = true) throws {
         try withImmediateTransaction {
             if var existing = try fetchMealRow(id: id) {
@@ -301,6 +392,8 @@ public actor LocalDiaryStore {
                 bindText(stmt, index: 3, value: id.uuidString)
                 try stepDone(stmt)
             }
+
+            try deleteImportFingerprints(forMealId: id)
 
             if enqueueSync {
                 try insertOutboxRow(
@@ -319,6 +412,7 @@ public actor LocalDiaryStore {
         mealsToInsert: [Meal],
         mealIdsToDelete: [UUID] = [],
         foodItemsToUpsert: [FoodItem] = [],
+        recipesToUpsert: [Recipe] = [],
         source: String,
         deletedAt: Date = Date(),
         enqueueSync: Bool = true
@@ -331,6 +425,7 @@ public actor LocalDiaryStore {
                     let payloadJSON = try encodeJSONString(existing)
                     try upsertMealRow(existing, payloadJSON: payloadJSON)
                 }
+                try deleteImportFingerprints(forMealId: mealId)
                 if enqueueSync {
                     try insertOutboxRow(
                         entityType: .meal,
@@ -342,6 +437,7 @@ public actor LocalDiaryStore {
                 }
             }
 
+            let minInsertTimestamp = deletedAt.addingTimeInterval(0.001)
             for meal in mealsToInsert {
                 let payloadJSON = try encodeJSONString(meal)
                 try upsertMealRow(meal, payloadJSON: payloadJSON)
@@ -354,12 +450,15 @@ public actor LocalDiaryStore {
                     )
                 }
                 if enqueueSync {
+                    let outboxTimestamp = mealIdsToDelete.isEmpty
+                        ? meal.updatedAt
+                        : max(meal.updatedAt, minInsertTimestamp)
                     try insertOutboxRow(
                         entityType: .meal,
                         entityId: meal.id,
                         op: .upsert,
                         payloadJSON: payloadJSON,
-                        createdAt: meal.updatedAt
+                        createdAt: outboxTimestamp
                     )
                 }
             }
@@ -367,6 +466,20 @@ public actor LocalDiaryStore {
             for foodItem in foodItemsToUpsert where foodItem.deletedAt == nil {
                 let payloadJSON = try encodeJSONString(foodItem)
                 try upsertFoodItemRow(foodItem, payloadJSON: payloadJSON)
+            }
+
+            for recipe in recipesToUpsert where !recipe.isDeleted {
+                let payloadJSON = try encodeJSONString(recipe)
+                try upsertRecipeRow(recipe, payloadJSON: payloadJSON)
+                if enqueueSync {
+                    try insertOutboxRow(
+                        entityType: .recipe,
+                        entityId: recipe.id,
+                        op: .upsert,
+                        payloadJSON: payloadJSON,
+                        createdAt: recipe.updatedAt
+                    )
+                }
             }
         }
     }
@@ -378,7 +491,9 @@ public actor LocalDiaryStore {
             let resolvedMeal = existing.map { mergeRemoteMeal(meal, with: $0) } ?? meal
             let payloadJSON = try encodeJSONString(resolvedMeal)
             try upsertMealRow(resolvedMeal, payloadJSON: payloadJSON)
-            if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty, !resolvedMeal.isDeleted {
+            if resolvedMeal.isDeleted {
+                try deleteImportFingerprints(forMealId: resolvedMeal.id)
+            } else if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty {
                 try insertImportFingerprintRow(
                     fingerprint: fingerprint,
                     source: resolvedMeal.captureMethod.rawValue,
@@ -435,93 +550,138 @@ public actor LocalDiaryStore {
     /// ordered by `eaten_at DESC` for 1-tap "Log again" and personal staples memory.
     public func recentMeals(limit: Int = 20) throws -> [Meal] {
         let safeLimit = max(1, limit)
+        let batchLimit = max(safeLimit * 4, 80)
         let sql = """
         SELECT payload_json
         FROM meals
         WHERE deleted_at IS NULL
-        ORDER BY eaten_at DESC, updated_at DESC, id DESC;
+        ORDER BY eaten_at DESC, updated_at DESC, id DESC
+        LIMIT ? OFFSET ?;
         """
-        let stmt = try prepare(sql)
-        defer { sqlite3_finalize(stmt) }
 
         var results: [Meal] = []
         results.reserveCapacity(safeLimit)
+        var offset = 0
 
         while results.count < safeLimit {
-            let step = sqlite3_step(stmt)
-            if step == SQLITE_ROW {
-                guard let json = readText(stmt, column: 0),
-                      let data = json.data(using: .utf8)
-                else {
-                    throw LocalDiaryStoreError.invalidData("Missing payload_json column.")
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int(stmt, 1, Int32(batchLimit))
+            sqlite3_bind_int(stmt, 2, Int32(offset))
+
+            var rowsInBatch = 0
+            while results.count < safeLimit {
+                let step = sqlite3_step(stmt)
+                if step == SQLITE_ROW {
+                    rowsInBatch += 1
+                    guard let json = readText(stmt, column: 0),
+                          let data = json.data(using: .utf8)
+                    else {
+                        throw LocalDiaryStoreError.invalidData("Missing payload_json column.")
+                    }
+                    let meal: Meal
+                    do {
+                        meal = try decoder.decode(Meal.self, from: data)
+                    } catch {
+                        throw LocalDiaryStoreError.serializationError(String(describing: error))
+                    }
+                    guard !meal.isDeleted, meal.aiStatus != .pending, !meal.items.isEmpty else {
+                        continue
+                    }
+                    results.append(meal)
+                } else if step == SQLITE_DONE {
+                    break
+                } else {
+                    throw lastSQLiteError()
                 }
-                let meal: Meal
-                do {
-                    meal = try decoder.decode(Meal.self, from: data)
-                } catch {
-                    throw LocalDiaryStoreError.serializationError(String(describing: error))
-                }
-                guard !meal.isDeleted, meal.aiStatus != .pending, !meal.items.isEmpty else {
-                    continue
-                }
-                results.append(meal)
-            } else if step == SQLITE_DONE {
-                break
-            } else {
-                throw lastSQLiteError()
             }
+
+            if rowsInBatch < batchLimit {
+                break
+            }
+            offset += rowsInBatch
         }
+
         return results
     }
 
     // MARK: - Recipes
 
-    public func saveRecipe(_ recipe: Recipe) throws {
+    /// Atomically persists a `Recipe` and enqueues its `sync_outbox` mutation when `enqueueSync` is true.
+    public func saveRecipe(_ recipe: Recipe, enqueueSync: Bool = true) throws {
         try withImmediateTransaction {
             let payloadJSON = try encodeJSONString(recipe)
-            let sql = """
-            INSERT INTO recipes (id, name, payload_json, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at;
-            """
-            let stmt = try prepare(sql)
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, index: 1, value: recipe.id.uuidString)
-            bindText(stmt, index: 2, value: recipe.name)
-            bindText(stmt, index: 3, value: payloadJSON)
-            sqlite3_bind_double(stmt, 4, recipe.updatedAt.timeIntervalSince1970)
-            try stepDone(stmt)
+            try upsertRecipeRow(recipe, payloadJSON: payloadJSON)
+            if enqueueSync {
+                let op: SyncMutationOp = recipe.isDeleted ? .delete : .upsert
+                try insertOutboxRow(
+                    entityType: .recipe,
+                    entityId: recipe.id,
+                    op: op,
+                    payloadJSON: op == .upsert ? payloadJSON : nil,
+                    createdAt: recipe.updatedAt
+                )
+            }
         }
     }
 
-    public func allRecipes() throws -> [Recipe] {
-        let sql = """
-        SELECT payload_json
-        FROM recipes
-        ORDER BY updated_at DESC, name ASC, id ASC;
-        """
+    /// Upserts a recipe received from remote sync (including tombstones) without re-enqueuing an outbox mutation.
+    public func upsertRemoteRecipe(_ recipe: Recipe) throws {
+        try withImmediateTransaction {
+            let payloadJSON = try encodeJSONString(recipe)
+            try upsertRecipeRow(recipe, payloadJSON: payloadJSON)
+        }
+    }
+
+    public func allRecipes(includeDeleted: Bool = false) throws -> [Recipe] {
+        let sql = includeDeleted
+            ? """
+            SELECT payload_json
+            FROM recipes
+            ORDER BY updated_at DESC, name ASC, id ASC;
+            """
+            : """
+            SELECT payload_json
+            FROM recipes
+            WHERE deleted_at IS NULL
+            ORDER BY updated_at DESC, name ASC, id ASC;
+            """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         return try readDecodedRows(stmt, as: Recipe.self)
     }
 
-    public func recipe(id: UUID) throws -> Recipe? {
-        let sql = "SELECT payload_json FROM recipes WHERE id = ? LIMIT 1;"
-        let stmt = try prepare(sql)
-        defer { sqlite3_finalize(stmt) }
-        bindText(stmt, index: 1, value: id.uuidString)
-        return try readDecodedRows(stmt, as: Recipe.self).first
+    public func recipe(id: UUID, includeDeleted: Bool = false) throws -> Recipe? {
+        try fetchRecipeRow(id: id, includeDeleted: includeDeleted)
     }
 
-    public func deleteRecipe(id: UUID) throws {
+    /// Atomically soft-deletes a `Recipe` and enqueues a `.delete` mutation into `sync_outbox`.
+    public func deleteRecipe(id: UUID, at deletedAt: Date = Date(), enqueueSync: Bool = true) throws {
         try withImmediateTransaction {
-            let stmt = try prepare("DELETE FROM recipes WHERE id = ?;")
-            defer { sqlite3_finalize(stmt) }
-            bindText(stmt, index: 1, value: id.uuidString)
-            try stepDone(stmt)
+            if var existing = try fetchRecipeRow(id: id, includeDeleted: true) {
+                existing.deletedAt = deletedAt
+                existing.updatedAt = deletedAt
+                let payloadJSON = try encodeJSONString(existing)
+                try upsertRecipeRow(existing, payloadJSON: payloadJSON)
+            } else {
+                let sql = "UPDATE recipes SET deleted_at = ?, updated_at = ? WHERE id = ?;"
+                let stmt = try prepare(sql)
+                defer { sqlite3_finalize(stmt) }
+                sqlite3_bind_double(stmt, 1, deletedAt.timeIntervalSince1970)
+                sqlite3_bind_double(stmt, 2, deletedAt.timeIntervalSince1970)
+                bindText(stmt, index: 3, value: id.uuidString)
+                try stepDone(stmt)
+            }
+
+            if enqueueSync {
+                try insertOutboxRow(
+                    entityType: .recipe,
+                    entityId: id,
+                    op: .delete,
+                    payloadJSON: nil,
+                    createdAt: deletedAt
+                )
+            }
         }
     }
 
@@ -689,7 +849,7 @@ public actor LocalDiaryStore {
         let sql = """
         SELECT id, entity_type, entity_id, op, payload_json, idempotency_key, created_at
         FROM sync_outbox
-        ORDER BY created_at ASC, rowid ASC
+        ORDER BY rowid ASC
         LIMIT ?;
         """
         let stmt = try prepare(sql)
@@ -797,7 +957,9 @@ public actor LocalDiaryStore {
                 let resolvedMeal = existing.map { mergeRemoteMeal(meal, with: $0) } ?? meal
                 let payloadJSON = try encodeJSONString(resolvedMeal)
                 try upsertMealRow(resolvedMeal, payloadJSON: payloadJSON)
-                if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty, !resolvedMeal.isDeleted {
+                if resolvedMeal.isDeleted {
+                    try deleteImportFingerprints(forMealId: resolvedMeal.id)
+                } else if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty {
                     try insertImportFingerprintRow(
                         fingerprint: fingerprint,
                         source: resolvedMeal.captureMethod.rawValue,
@@ -815,6 +977,14 @@ public actor LocalDiaryStore {
             for photoAsset in response.photoAssets {
                 let payloadJSON = try encodeJSONString(photoAsset)
                 try upsertPhotoAssetRow(photoAsset, payloadJSON: payloadJSON)
+            }
+
+            for recipe in response.recipes {
+                if try hasPendingOutboxMutation(entityType: .recipe, entityId: recipe.id) {
+                    continue
+                }
+                let payloadJSON = try encodeJSONString(recipe)
+                try upsertRecipeRow(recipe, payloadJSON: payloadJSON)
             }
 
             let currentSeq = (try syncStateValue(forKey: Self.syncSeqStateKey)).flatMap(Int64.init) ?? 0
@@ -1045,6 +1215,36 @@ public actor LocalDiaryStore {
         return try readDecodedRows(stmt, as: Meal.self).first
     }
 
+    private func fetchRecipeRow(id: UUID, includeDeleted: Bool) throws -> Recipe? {
+        let sql = includeDeleted
+            ? "SELECT payload_json FROM recipes WHERE id = ? LIMIT 1;"
+            : "SELECT payload_json FROM recipes WHERE id = ? AND deleted_at IS NULL LIMIT 1;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: id.uuidString)
+        return try readDecodedRows(stmt, as: Recipe.self).first
+    }
+
+    private func upsertRecipeRow(_ recipe: Recipe, payloadJSON: String) throws {
+        let sql = """
+        INSERT INTO recipes (id, name, payload_json, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            payload_json = excluded.payload_json,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: recipe.id.uuidString)
+        bindText(stmt, index: 2, value: recipe.name)
+        bindText(stmt, index: 3, value: payloadJSON)
+        sqlite3_bind_double(stmt, 4, recipe.updatedAt.timeIntervalSince1970)
+        bindOptionalDouble(stmt, index: 5, value: recipe.deletedAt?.timeIntervalSince1970)
+        try stepDone(stmt)
+    }
+
     private func mergeRemoteMeal(_ remote: Meal, with existing: Meal) -> Meal {
         guard !remote.isDeleted else {
             return remote
@@ -1062,6 +1262,13 @@ public actor LocalDiaryStore {
         }
         if merged.dedupeFingerprint == nil {
             merged.dedupeFingerprint = existing.dedupeFingerprint
+        }
+        if merged.captureMethod == .manualDB,
+           existing.captureMethod == .importedMFP
+               || existing.captureMethod == .importedHealthKit
+               || existing.captureMethod == .labelOCR
+        {
+            merged.captureMethod = existing.captureMethod
         }
         return merged
     }
@@ -1243,6 +1450,13 @@ public actor LocalDiaryStore {
         bindText(stmt, index: 2, value: source)
         bindText(stmt, index: 3, value: mealId.uuidString)
         sqlite3_bind_double(stmt, 4, importedAt.timeIntervalSince1970)
+        try stepDone(stmt)
+    }
+
+    private func deleteImportFingerprints(forMealId mealId: UUID) throws {
+        let stmt = try prepare("DELETE FROM import_fingerprints WHERE meal_id = ?;")
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: mealId.uuidString)
         try stepDone(stmt)
     }
 

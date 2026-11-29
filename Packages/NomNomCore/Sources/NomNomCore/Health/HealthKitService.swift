@@ -317,15 +317,21 @@ public enum HealthKitMealMapper: Sendable {
 
 /// Production HealthKit integration reading dietary history and writing idempotent `HKCorrelation` food entries.
 public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
-    private let healthStore: HKHealthStore
+    private let healthStore: HKHealthStore?
     private let nomnomSourceMarker = "dev.brianphan.nomnom"
 
-    public init(healthStore: HKHealthStore = HKHealthStore()) {
-        self.healthStore = healthStore
+    public init(healthStore: HKHealthStore? = nil) {
+        if let healthStore {
+            self.healthStore = healthStore
+        } else if HKHealthStore.isHealthDataAvailable() {
+            self.healthStore = HKHealthStore()
+        } else {
+            self.healthStore = nil
+        }
     }
 
     public var isHealthDataAvailable: Bool {
-        HKHealthStore.isHealthDataAvailable()
+        HKHealthStore.isHealthDataAvailable() && healthStore != nil
     }
 
     /// Constituent dietary quantity types requested for both read and write authorization.
@@ -350,7 +356,7 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     }
 
     public func requestAuthorization() async throws {
-        guard isHealthDataAvailable else {
+        guard isHealthDataAvailable, let healthStore else {
             throw HealthKitServiceError.healthDataUnavailable
         }
         let shareTypes: Set<HKSampleType> = Set(Self.dietaryQuantityTypes)
@@ -359,7 +365,7 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     }
 
     public func fetchBodyMassTrend(days: Int = 28) async throws -> BodyMassTrend? {
-        guard isHealthDataAvailable else {
+        guard isHealthDataAvailable, let healthStore else {
             return nil
         }
 
@@ -393,7 +399,7 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     }
 
     public func importMeals(from startDate: Date, to endDate: Date) async throws -> [Meal] {
-        guard isHealthDataAvailable else {
+        guard isHealthDataAvailable, let healthStore else {
             throw HealthKitServiceError.healthDataUnavailable
         }
 
@@ -449,7 +455,7 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     /// Editing and re-syncing the same meal replaces prior samples cleanly via `HKMetadataKeySyncVersion`.
     @discardableResult
     public func syncMeal(_ meal: Meal) async throws -> String? {
-        guard isHealthDataAvailable else {
+        guard isHealthDataAvailable, let healthStore else {
             throw HealthKitServiceError.healthDataUnavailable
         }
 
@@ -464,13 +470,19 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     }
 
     public func deleteSyncedMeal(mealId: UUID) async throws {
-        guard isHealthDataAvailable else {
+        guard isHealthDataAvailable, let healthStore else {
             throw HealthKitServiceError.healthDataUnavailable
         }
 
         let baseId = mealId.uuidString
         let suffixes = ["kcal", "protein", "carbs", "fat", "fiber", "sugar", "sodium"]
         let syncIdentifiers = [baseId] + suffixes.map { "\(baseId):\($0)" }
+
+        let correlationPredicate = HKQuery.predicateForObjects(
+            withMetadataKey: HKMetadataKeySyncIdentifier,
+            allowedValues: [baseId]
+        )
+        _ = try await healthStore.deleteObjects(of: HKCorrelationType(.food), predicate: correlationPredicate)
 
         let predicate = HKQuery.predicateForObjects(
             withMetadataKey: HKMetadataKeySyncIdentifier,
@@ -485,7 +497,7 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
     /// Pure builder creating an idempotent `HKCorrelation` for a `Meal` (testable without live HealthKit permissions).
     public static func makeCorrelation(for meal: Meal) throws -> HKCorrelation {
         let totals = meal.totalNutrition
-        let syncVersion = max(1, Int(meal.updatedAt.timeIntervalSince1970))
+        let syncVersion = max(1, Int((meal.updatedAt.timeIntervalSince1970 * 1000).rounded()))
         let baseMetadata: [String: Any] = [
             HKMetadataKeySyncIdentifier: meal.id.uuidString,
             HKMetadataKeySyncVersion: NSNumber(value: syncVersion),

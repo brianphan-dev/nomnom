@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import NomNomShared
 import NomNomCore
@@ -7,49 +8,65 @@ import NomNomDesignSystem
 /// Historical nutrition importer supporting lossless Nom Nom JSON archives,
 /// MyFitnessPal CSV rollups, and Apple Health dietary logs.
 public struct ImportView: View {
-    private enum FilePickerMode {
+    private enum FilePickerMode: Sendable {
         case json
         case csv
+    }
+
+    private enum PendingReplaceImport: Equatable {
+        case json(overlapCount: Int)
+        case mfp(overlapCount: Int)
+
+        var overlapCount: Int {
+            switch self {
+            case let .json(count), let .mfp(count):
+                count
+            }
+        }
+    }
+
+    private enum ParsedFilePayload: Sendable {
+        case json(DiaryJSONParseResult, ParsedImportStats)
+        case csv(MyFitnessPalParseResult, ParsedImportStats)
+    }
+
+    private enum LocalImportFileError: Error, Sendable {
+        case unreadableTextEncoding
     }
 
     private let store: NomNomAppStore
     private let onClose: () -> Void
     private let onCompleted: (ImportSummary) -> Void
 
-    // Shared file importer state
+    // Shared file importer & background parsing state
     @State private var showFileImporter: Bool = false
     @State private var filePickerMode: FilePickerMode = .json
     @State private var duplicatePolicy: DuplicatePolicy = .skip
+    @State private var isParsingFile: Bool = false
+    @State private var parsingFileName: String?
+    @State private var parseTask: Task<Void, Never>?
 
     // Nom Nom JSON state
-    @State private var loadedJSONData: Data?
     @State private var loadedJSONFileName: String?
     @State private var parsedJSONResult: DiaryJSONParseResult?
+    @State private var parsedJSONStats: ParsedImportStats?
     @State private var isImportingJSON: Bool = false
 
     // MyFitnessPal CSV state
-    @State private var loadedCSVText: String?
     @State private var loadedFileName: String?
     @State private var parsedResult: MyFitnessPalParseResult?
+    @State private var parsedCSVStats: ParsedImportStats?
     @State private var isImportingMFP: Bool = false
 
     // Apple Health state
     @State private var healthLookbackDays: Int = 30
     @State private var isImportingHealth: Bool = false
 
-    // Feedback & completion receipt
+    // Confirmation, feedback & completion receipt
+    @State private var pendingReplaceImport: PendingReplaceImport?
     @State private var errorTitle: String?
     @State private var errorMessage: String?
     @State private var completedSummary: ImportSummary?
-
-    private static let detectedColumns: [String] = [
-        "Date",
-        "Meal",
-        "Calories",
-        "Protein",
-        "Carbs",
-        "Fat",
-    ]
 
     public init(
         store: NomNomAppStore,
@@ -92,6 +109,13 @@ public struct ImportView: View {
         ]
     }
 
+    private var replaceConfirmationMessage: String {
+        let count = pendingReplaceImport?.overlapCount ?? 0
+        let formatted = NNFormatting.kcal(count)
+        let noun = count == 1 ? "existing meal" : "existing meals"
+        return "This will replace \(formatted) \(noun) on overlapping dates before importing."
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             NNNavBar(
@@ -122,6 +146,44 @@ public struct ImportView: View {
         ) { result in
             handleFileImportResult(result)
         }
+        .onDisappear {
+            parseTask?.cancel()
+        }
+        .nnDialog(
+            isPresented: Binding(
+                get: { pendingReplaceImport != nil },
+                set: { presented in
+                    if !presented {
+                        pendingReplaceImport = nil
+                    }
+                }
+            ),
+            title: "Replace existing meals?",
+            message: replaceConfirmationMessage,
+            actions: [
+                NNDialogAction(label: "Replace & import", variant: .destructive) {
+                    let pending = pendingReplaceImport
+                    pendingReplaceImport = nil
+                    Task {
+                        switch pending {
+                        case .json:
+                            if let parsed = parsedJSONResult {
+                                await runDiaryJSONImport(parsed: parsed)
+                            }
+                        case .mfp:
+                            if let parsed = parsedResult {
+                                await runMyFitnessPalImport(parsed: parsed)
+                            }
+                        case nil:
+                            break
+                        }
+                    }
+                },
+                NNDialogAction(label: "Cancel", variant: .secondary) {
+                    pendingReplaceImport = nil
+                },
+            ]
+        )
     }
 
     // MARK: - Main Import Content
@@ -138,6 +200,10 @@ public struct ImportView: View {
                     )
                 }
 
+                if isParsingFile {
+                    parsingStatusCard
+                }
+
                 nomNomJSONSection
                 myFitnessPalSection
                 appleHealthSection
@@ -145,6 +211,28 @@ public struct ImportView: View {
             .padding(.horizontal, NNSpacing.screenMargin)
             .padding(.top, NNSpacing.s4)
             .padding(.bottom, NNSpacing.s8)
+        }
+    }
+
+    private var parsingStatusCard: some View {
+        NNCard(padding: .md) {
+            HStack(spacing: NNSpacing.s3) {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(NNColor.accentText)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Reading \(parsingFileName ?? "import file")\u{2026}")
+                        .nnTextStyle(.headline)
+                        .foregroundStyle(NNColor.textPrimary)
+                        .lineLimit(1)
+                    Text("Parsing rows and preparing a preview in the background.")
+                        .nnTextStyle(.footnote)
+                        .foregroundStyle(NNColor.textSecondary)
+                }
+
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -184,24 +272,28 @@ public struct ImportView: View {
                         filePickerMode = .json
                         showFileImporter = true
                     }
+                    .disabled(isParsingFile || isImportingJSON || isImportingMFP)
                 }
             }
 
-            if let parsedJSONResult {
-                parsedJSONPreviewSection(parsedJSONResult)
+            if let parsedJSONResult, let parsedJSONStats {
+                parsedJSONPreviewSection(parsedJSONResult, stats: parsedJSONStats)
             }
         }
     }
 
-    private func parsedJSONPreviewSection(_ result: DiaryJSONParseResult) -> some View {
+    private func parsedJSONPreviewSection(
+        _ result: DiaryJSONParseResult,
+        stats: ParsedImportStats
+    ) -> some View {
         let previewMeals = Array(result.meals.prefix(4))
-        let sortedDates = result.meals.map(\.localDate).sorted()
-        let mealCountText = "\(NNFormatting.kcal(result.meals.count)) \(result.meals.count == 1 ? "meal" : "meals")"
-        let itemCountText = "\(NNFormatting.kcal(result.totalItemCount)) \(result.totalItemCount == 1 ? "food item" : "food items")"
-        let rangeText: String = if let first = sortedDates.first, let last = sortedDates.last, first != last {
-            "\(mealCountText) \u{00B7} \(itemCountText) between \(formatShortDate(first)) and \(formatShortDate(last))."
-        } else if let only = sortedDates.first {
-            "\(mealCountText) \u{00B7} \(itemCountText) on \(formatShortDate(only))."
+        let mealCountText = "\(NNFormatting.kcal(stats.mealCount)) \(stats.mealCount == 1 ? "meal" : "meals")"
+        let itemCountText = "\(NNFormatting.kcal(stats.totalItemCount)) \(stats.totalItemCount == 1 ? "food item" : "food items")"
+        let dayCountText = "\(NNFormatting.kcal(stats.uniqueDateCount)) \(stats.uniqueDateCount == 1 ? "day" : "days")"
+        let rangeText: String = if stats.uniqueDateCount > 1 && !stats.dateRangeLabel.isEmpty {
+            "\(mealCountText) \u{00B7} \(itemCountText) across \(dayCountText) (\(stats.dateRangeLabel))."
+        } else if !stats.dateRangeLabel.isEmpty {
+            "\(mealCountText) \u{00B7} \(itemCountText) on \(stats.dateRangeLabel)."
         } else {
             "No active meals found."
         }
@@ -212,7 +304,7 @@ public struct ImportView: View {
                     NNBadge("Schema v\(result.manifest.schemaVersion)", tone: .positive, icon: .check)
                     NNBadge(mealCountText, tone: .positive, icon: .check)
                     NNBadge(
-                        "\(NNFormatting.kcal(result.totalItemCount)) \(result.totalItemCount == 1 ? "item" : "items")",
+                        "\(NNFormatting.kcal(stats.totalItemCount)) \(stats.totalItemCount == 1 ? "item" : "items")",
                         tone: .info,
                         icon: .check
                     )
@@ -241,10 +333,15 @@ public struct ImportView: View {
 
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                Text(NNFormatting.metadataLine(formatShortDate(meal.localDate), meal.mealType.displayName))
-                                    .nnTextStyle(.footnote)
-                                    .foregroundStyle(NNColor.textSecondary)
-                                    .lineLimit(1)
+                                Text(
+                                    NNFormatting.metadataLine(
+                                        Self.formatDateWithYear(meal.localDate),
+                                        meal.mealType.displayName
+                                    )
+                                )
+                                .nnTextStyle(.footnote)
+                                .foregroundStyle(NNColor.textSecondary)
+                                .lineLimit(1)
 
                                 Spacer(minLength: 4)
 
@@ -301,7 +398,7 @@ public struct ImportView: View {
                 NNBanner(
                     tone: .info,
                     icon: .info,
-                    title: "\(result.warnings.count) archive \(result.warnings.count == 1 ? "note" : "notes")",
+                    title: "\(NNFormatting.kcal(result.warnings.count)) archive \(result.warnings.count == 1 ? "note" : "notes")",
                     message: result.warnings.prefix(2).joined(separator: " ")
                 )
             }
@@ -324,17 +421,17 @@ public struct ImportView: View {
             }
 
             NNButton(
-                "Import \(NNFormatting.kcal(result.meals.count)) \(result.meals.count == 1 ? "meal" : "meals")",
+                "Import \(NNFormatting.kcal(stats.mealCount)) \(stats.mealCount == 1 ? "meal" : "meals")",
                 variant: .accent,
                 size: .lg,
                 fullWidth: true,
                 loading: isImportingJSON
             ) {
                 Task {
-                    await runDiaryJSONImport()
+                    await requestDiaryJSONImport()
                 }
             }
-            .disabled(result.meals.isEmpty)
+            .disabled(stats.mealCount == 0 || isParsingFile)
         }
     }
 
@@ -359,9 +456,15 @@ public struct ImportView: View {
                         Text(loadedFileName ?? "Nutrition-Summary.csv")
                             .nnTextStyle(.headline)
                             .foregroundStyle(NNColor.textPrimary)
+                        #if DEBUG
                         Text("Choose an exported CSV file, or load a sample export to preview.")
                             .nnTextStyle(.footnote)
                             .foregroundStyle(NNColor.textSecondary)
+                        #else
+                        Text("Choose an exported MyFitnessPal CSV file to preview and import.")
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+                        #endif
                     }
 
                     HStack(spacing: NNSpacing.s2) {
@@ -375,8 +478,10 @@ public struct ImportView: View {
                             filePickerMode = .csv
                             showFileImporter = true
                         }
+                        .disabled(isParsingFile || isImportingJSON || isImportingMFP)
                     }
 
+                    #if DEBUG
                     NNButton(
                         "Try sample CSV",
                         variant: .secondary,
@@ -385,22 +490,31 @@ public struct ImportView: View {
                     ) {
                         loadSampleCSV()
                     }
+                    .disabled(isParsingFile || isImportingJSON || isImportingMFP)
+                    #endif
                 }
             }
 
-            if let parsedResult {
-                parsedCSVPreviewSection(parsedResult)
+            if let parsedResult, let parsedCSVStats {
+                parsedCSVPreviewSection(parsedResult, stats: parsedCSVStats)
             }
         }
     }
 
-    private func parsedCSVPreviewSection(_ result: MyFitnessPalParseResult) -> some View {
+    private func parsedCSVPreviewSection(
+        _ result: MyFitnessPalParseResult,
+        stats: ParsedImportStats
+    ) -> some View {
         let previewRows = Array(result.rows.prefix(4))
-        let sortedDates = result.rows.map(\.localDate).sorted()
-        let rangeText: String = if let first = sortedDates.first, let last = sortedDates.last, first != last {
-            "\(result.rows.count) meals between \(formatShortDate(first)) and \(formatShortDate(last))."
-        } else if let only = sortedDates.first {
-            "\(result.rows.count) meals on \(formatShortDate(only))."
+        let columnsToShow = result.detectedColumns.isEmpty
+            ? ["Date", "Meal", "Calories", "Protein", "Carbs", "Fat"]
+            : result.detectedColumns
+        let mealCountText = "\(NNFormatting.kcal(stats.mealCount)) \(stats.mealCount == 1 ? "meal" : "meals")"
+        let dayCountText = "\(NNFormatting.kcal(stats.uniqueDateCount)) \(stats.uniqueDateCount == 1 ? "day" : "days")"
+        let rangeText: String = if stats.uniqueDateCount > 1 && !stats.dateRangeLabel.isEmpty {
+            "\(mealCountText) across \(dayCountText) (\(stats.dateRangeLabel))."
+        } else if !stats.dateRangeLabel.isEmpty {
+            "\(mealCountText) on \(stats.dateRangeLabel)."
         } else {
             "No valid meal rows found."
         }
@@ -408,7 +522,7 @@ public struct ImportView: View {
         return VStack(alignment: .leading, spacing: NNSpacing.s3) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    ForEach(Self.detectedColumns, id: \.self) { column in
+                    ForEach(columnsToShow, id: \.self) { column in
                         NNBadge(column, tone: .positive, icon: .check)
                     }
                 }
@@ -418,17 +532,17 @@ public struct ImportView: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
                         Text("Date")
-                            .frame(width: 56, alignment: .leading)
+                            .frame(width: 78, alignment: .leading)
                         Text("Meal")
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Text("kcal")
-                            .frame(width: 48, alignment: .trailing)
+                            .frame(width: 44, alignment: .trailing)
                         Text("P")
-                            .frame(width: 32, alignment: .trailing)
+                            .frame(width: 28, alignment: .trailing)
                         Text("C")
-                            .frame(width: 32, alignment: .trailing)
+                            .frame(width: 28, alignment: .trailing)
                         Text("F")
-                            .frame(width: 32, alignment: .trailing)
+                            .frame(width: 28, alignment: .trailing)
                     }
                     .nnOverlineStyle()
                     .padding(.bottom, 8)
@@ -439,13 +553,14 @@ public struct ImportView: View {
                             .frame(height: 1)
 
                         HStack(spacing: 6) {
-                            Text(formatShortDate(row.localDate))
+                            Text(Self.formatDateWithYear(row.localDate))
                                 .nnTextStyle(.numSm)
                                 .foregroundStyle(NNColor.textSecondary)
-                                .frame(width: 56, alignment: .leading)
+                                .frame(width: 78, alignment: .leading)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.75)
 
-                            Text(row.mealType.displayName)
+                            Text(row.rawMealName)
                                 .font(NNFont.sans(size: 13, weight: .medium, relativeTo: .footnote))
                                 .foregroundStyle(NNColor.textPrimary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -454,22 +569,27 @@ public struct ImportView: View {
                             Text(NNFormatting.kcal(row.nutrition.caloriesKcal))
                                 .nnTextStyle(.numSm)
                                 .foregroundStyle(NNColor.textPrimary)
-                                .frame(width: 48, alignment: .trailing)
+                                .frame(width: 44, alignment: .trailing)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
 
                             Text("\(Int(row.nutrition.proteinG.rounded()))")
                                 .nnTextStyle(.numSm)
                                 .foregroundStyle(NNColor.textSecondary)
-                                .frame(width: 32, alignment: .trailing)
+                                .frame(width: 28, alignment: .trailing)
+                                .lineLimit(1)
 
                             Text("\(Int(row.nutrition.carbsG.rounded()))")
                                 .nnTextStyle(.numSm)
                                 .foregroundStyle(NNColor.textSecondary)
-                                .frame(width: 32, alignment: .trailing)
+                                .frame(width: 28, alignment: .trailing)
+                                .lineLimit(1)
 
                             Text("\(Int(row.nutrition.fatG.rounded()))")
                                 .nnTextStyle(.numSm)
                                 .foregroundStyle(NNColor.textSecondary)
-                                .frame(width: 32, alignment: .trailing)
+                                .frame(width: 28, alignment: .trailing)
+                                .lineLimit(1)
                         }
                         .padding(.vertical, 8)
                     }
@@ -485,7 +605,7 @@ public struct ImportView: View {
                 NNBanner(
                     tone: .info,
                     icon: .info,
-                    title: "\(result.warnings.count) row notes",
+                    title: "\(NNFormatting.kcal(result.warnings.count)) row \(result.warnings.count == 1 ? "note" : "notes")",
                     message: result.warnings.prefix(2).joined(separator: " ")
                 )
             }
@@ -508,17 +628,17 @@ public struct ImportView: View {
             }
 
             NNButton(
-                "Import \(result.rows.count) \(result.rows.count == 1 ? "meal" : "meals")",
+                "Import \(NNFormatting.kcal(stats.mealCount)) \(stats.mealCount == 1 ? "meal" : "meals")",
                 variant: .accent,
                 size: .lg,
                 fullWidth: true,
                 loading: isImportingMFP
             ) {
                 Task {
-                    await runMyFitnessPalImport()
+                    await requestMyFitnessPalImport()
                 }
             }
-            .disabled(result.rows.isEmpty)
+            .disabled(stats.mealCount == 0 || isParsingFile)
         }
     }
 
@@ -574,13 +694,13 @@ public struct ImportView: View {
 
     private func completionReceiptView(summary: ImportSummary) -> some View {
         var detailParts: [String?] = [
-            "\(summary.importedCount) \(summary.importedCount == 1 ? "meal" : "meals") imported",
+            "\(NNFormatting.kcal(summary.importedCount)) \(summary.importedCount == 1 ? "meal" : "meals") imported",
         ]
         if summary.skippedCount > 0 {
-            detailParts.append("\(summary.skippedCount) skipped")
+            detailParts.append("\(NNFormatting.kcal(summary.skippedCount)) skipped")
         }
         if summary.replacedCount > 0 {
-            detailParts.append("\(summary.replacedCount) replaced")
+            detailParts.append("\(NNFormatting.kcal(summary.replacedCount)) replaced")
         }
 
         return VStack(spacing: 0) {
@@ -601,6 +721,16 @@ public struct ImportView: View {
                 Text("Source: \(summary.source)")
                     .nnTextStyle(.footnote)
                     .foregroundStyle(NNColor.textTertiary)
+
+                if let progress = store.syncProgressText, !progress.isEmpty {
+                    NNBanner(
+                        tone: .neutral,
+                        icon: .sparkle,
+                        title: "Syncing diary",
+                        message: progress
+                    )
+                    .padding(.top, NNSpacing.s2)
+                }
             }
             .padding(.horizontal, NNSpacing.screenMargin)
 
@@ -614,7 +744,7 @@ public struct ImportView: View {
         }
     }
 
-    // MARK: - File Loading & Importers
+    // MARK: - File Loading & Off-MainActor Parsing
 
     private func handleFileImportResult(_ result: Result<[URL], any Error>) {
         errorTitle = nil
@@ -623,30 +753,86 @@ public struct ImportView: View {
         switch result {
         case let .success(urls):
             guard let url = urls.first else { return }
-            let didAccess = url.startAccessingSecurityScopedResource()
-            defer {
-                if didAccess {
-                    url.stopAccessingSecurityScopedResource()
-                }
-            }
+            let mode = filePickerMode
+            let filename = url.lastPathComponent
+            let diaryStore = store.store
 
-            do {
-                let rawData = try Data(contentsOf: url)
-                if isLikelyJSONArchive(url: url, data: rawData) {
-                    parseDiaryJSON(rawData, filename: url.lastPathComponent)
-                } else {
-                    let text = String(data: rawData, encoding: .utf8)
-                        ?? String(data: rawData, encoding: .isoLatin1)
-                    guard let text else {
-                        errorTitle = "Couldn't read file"
-                        errorMessage = "The selected file could not be decoded as UTF-8 text."
-                        return
+            parseTask?.cancel()
+            isParsingFile = true
+            parsingFileName = filename
+
+            parseTask = Task { @MainActor in
+                defer {
+                    if !Task.isCancelled {
+                        isParsingFile = false
+                        parsingFileName = nil
                     }
-                    try parseCSV(text, filename: url.lastPathComponent)
                 }
-            } catch {
-                errorTitle = "Couldn't open file"
-                errorMessage = error.localizedDescription
+
+                do {
+                    let existingMeals = (try? await diaryStore.allMeals(includeDeleted: false)) ?? []
+                    let payload: ParsedFilePayload = try await Task.detached(priority: .userInitiated) {
+                        let didAccess = url.startAccessingSecurityScopedResource()
+                        defer {
+                            if didAccess {
+                                url.stopAccessingSecurityScopedResource()
+                            }
+                        }
+
+                        let rawData = try Data(contentsOf: url)
+                        let existingDates = existingMeals.map(\.localDate)
+
+                        if Self.isLikelyJSONArchive(url: url, data: rawData, fallbackMode: mode) {
+                            let parsed = try DiaryJSONImporter.parse(data: rawData)
+                            let totalItems = parsed.meals.reduce(0) { $0 + $1.items.count }
+                            let stats = Self.computeStats(
+                                dates: parsed.meals.map(\.localDate),
+                                mealCount: parsed.meals.count,
+                                totalItemCount: totalItems,
+                                existingMealDates: existingDates
+                            )
+                            return .json(parsed, stats)
+                        } else {
+                            guard let text = String(data: rawData, encoding: .utf8)
+                                ?? String(data: rawData, encoding: .isoLatin1)
+                            else {
+                                throw LocalImportFileError.unreadableTextEncoding
+                            }
+                            let parsed = try MyFitnessPalParser.parse(csv: text)
+                            let stats = Self.computeStats(
+                                dates: parsed.rows.map(\.localDate),
+                                mealCount: parsed.rows.count,
+                                totalItemCount: parsed.rows.count,
+                                existingMealDates: existingDates
+                            )
+                            return .csv(parsed, stats)
+                        }
+                    }.value
+
+                    guard !Task.isCancelled else { return }
+
+                    switch payload {
+                    case let .json(parsed, stats):
+                        loadedJSONFileName = filename
+                        parsedJSONResult = parsed
+                        parsedJSONStats = stats
+                        loadedFileName = nil
+                        parsedResult = nil
+                        parsedCSVStats = nil
+                    case let .csv(parsed, stats):
+                        loadedFileName = filename
+                        parsedResult = parsed
+                        parsedCSVStats = stats
+                        loadedJSONFileName = nil
+                        parsedJSONResult = nil
+                        parsedJSONStats = nil
+                    }
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    applyParseError(error)
+                }
             }
 
         case let .failure(error):
@@ -655,7 +841,47 @@ public struct ImportView: View {
         }
     }
 
-    private func isLikelyJSONArchive(url: URL, data: Data) -> Bool {
+    private func applyParseError(_ error: any Error) {
+        if let importError = error as? DiaryJSONImportError {
+            parsedJSONResult = nil
+            parsedJSONStats = nil
+            switch importError {
+            case .invalidJSON:
+                errorTitle = "Invalid Nom Nom JSON"
+                errorMessage = "This file is not a valid nomnom JSON archive."
+            case let .unsupportedSchemaVersion(version):
+                errorTitle = "Unsupported archive version"
+                errorMessage = "Schema version \(version) is not supported. Expected \(ExportManifest.currentSchemaVersion)."
+            case .emptyArchive:
+                errorTitle = "Archive is empty"
+                errorMessage = "This nomnom JSON archive has no active meals to import."
+            }
+        } else if let importError = error as? MyFitnessPalImportError {
+            parsedResult = nil
+            parsedCSVStats = nil
+            errorTitle = "Invalid MyFitnessPal CSV"
+            switch importError {
+            case .emptyCSV:
+                errorMessage = "This CSV file is empty."
+            case let .missingRequiredColumns(missing):
+                errorMessage = "Missing required columns: \(missing.joined(separator: ", "))."
+            case .csvSyntaxError:
+                errorMessage = "The CSV file has malformed quotes or commas."
+            }
+        } else if error is LocalImportFileError {
+            errorTitle = "Couldn't read file"
+            errorMessage = "The selected file could not be decoded as UTF-8 text."
+        } else {
+            errorTitle = "Couldn't open file"
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private nonisolated static func isLikelyJSONArchive(
+        url: URL,
+        data: Data,
+        fallbackMode: FilePickerMode
+    ) -> Bool {
         let ext = url.pathExtension.lowercased()
         if ext == "json" {
             return true
@@ -669,92 +895,149 @@ public struct ImportView: View {
         {
             return true
         }
-        return filePickerMode == .json
+        return fallbackMode == .json
     }
 
-    private func parseDiaryJSON(_ data: Data, filename: String) {
-        do {
-            let parsed = try DiaryJSONImporter.parse(data: data)
-            loadedJSONData = data
-            loadedJSONFileName = filename
-            parsedJSONResult = parsed
-            // Clear any previous CSV preview so one clear import action is shown.
-            loadedCSVText = nil
-            loadedFileName = nil
-            parsedResult = nil
-        } catch let importError as DiaryJSONImportError {
-            loadedJSONData = nil
-            parsedJSONResult = nil
-            switch importError {
-            case .invalidJSON:
-                errorTitle = "Invalid Nom Nom JSON"
-                errorMessage = "This file is not a valid nomnom JSON archive."
-            case let .unsupportedSchemaVersion(version):
-                errorTitle = "Unsupported archive version"
-                errorMessage = "Schema version \(version) is not supported. Expected \(ExportManifest.currentSchemaVersion)."
-            case .emptyArchive:
-                errorTitle = "Archive is empty"
-                errorMessage = "This nomnom JSON archive has no active meals to import."
+    private nonisolated static func computeStats(
+        dates: [String],
+        mealCount: Int,
+        totalItemCount: Int,
+        existingMealDates: [String]
+    ) -> ParsedImportStats {
+        var minDate: String?
+        var maxDate: String?
+        var uniqueDates = Set<String>()
+        uniqueDates.reserveCapacity(min(dates.count, 4096))
+
+        for date in dates {
+            uniqueDates.insert(date)
+            if let currentMin = minDate {
+                if date < currentMin { minDate = date }
+            } else {
+                minDate = date
             }
-        } catch {
-            loadedJSONData = nil
-            parsedJSONResult = nil
-            errorTitle = "Couldn't open JSON"
-            errorMessage = error.localizedDescription
+            if let currentMax = maxDate {
+                if date > currentMax { maxDate = date }
+            } else {
+                maxDate = date
+            }
         }
+
+        let dateRangeLabel: String
+        if let first = minDate, let last = maxDate {
+            if first != last {
+                dateRangeLabel = "\(formatDateWithYear(first)) \u{2013} \(formatDateWithYear(last))"
+            } else {
+                dateRangeLabel = formatDateWithYear(first)
+            }
+        } else {
+            dateRangeLabel = ""
+        }
+
+        var overlapCount = 0
+        for existingDate in existingMealDates where uniqueDates.contains(existingDate) {
+            overlapCount += 1
+        }
+
+        return ParsedImportStats(
+            mealCount: mealCount,
+            totalItemCount: totalItemCount,
+            uniqueDateCount: uniqueDates.count,
+            dateRangeLabel: dateRangeLabel,
+            importDates: uniqueDates,
+            overlappingExistingCount: overlapCount
+        )
     }
 
+    #if DEBUG
     private func loadSampleCSV() {
         errorTitle = nil
         errorMessage = nil
         let sample = Self.makeSampleMyFitnessPalCSV(anchorDate: store.selectedDate)
-        do {
-            try parseCSV(sample, filename: "Sample-Nutrition-Summary.csv")
-        } catch {
-            errorTitle = "Sample CSV error"
-            errorMessage = error.localizedDescription
-        }
-    }
+        let diaryStore = store.store
 
-    private func parseCSV(_ csv: String, filename: String) throws {
-        do {
-            let parsed = try MyFitnessPalParser.parse(csv: csv)
-            loadedCSVText = csv
-            loadedFileName = filename
-            parsedResult = parsed
-            // Clear any previous JSON preview so one clear import action is shown.
-            loadedJSONData = nil
-            loadedJSONFileName = nil
-            parsedJSONResult = nil
-        } catch let importError as MyFitnessPalImportError {
-            loadedCSVText = nil
-            parsedResult = nil
-            errorTitle = "Invalid MyFitnessPal CSV"
-            switch importError {
-            case .emptyCSV:
-                errorMessage = "This CSV file is empty."
-            case let .missingRequiredColumns(missing):
-                errorMessage = "Missing required columns: \(missing.joined(separator: ", "))."
-            case .csvSyntaxError:
-                errorMessage = "The CSV file has malformed quotes or commas."
+        parseTask?.cancel()
+        isParsingFile = true
+        parsingFileName = "Sample-Nutrition-Summary.csv"
+
+        parseTask = Task { @MainActor in
+            defer {
+                if !Task.isCancelled {
+                    isParsingFile = false
+                    parsingFileName = nil
+                }
+            }
+
+            do {
+                let existingMeals = (try? await diaryStore.allMeals(includeDeleted: false)) ?? []
+                let (parsed, stats): (MyFitnessPalParseResult, ParsedImportStats) = try await Task.detached(priority: .userInitiated) {
+                    let parsed = try MyFitnessPalParser.parse(csv: sample)
+                    let stats = Self.computeStats(
+                        dates: parsed.rows.map(\.localDate),
+                        mealCount: parsed.rows.count,
+                        totalItemCount: parsed.rows.count,
+                        existingMealDates: existingMeals.map(\.localDate)
+                    )
+                    return (parsed, stats)
+                }.value
+
+                guard !Task.isCancelled else { return }
+
+                loadedFileName = "Sample-Nutrition-Summary.csv"
+                parsedResult = parsed
+                parsedCSVStats = stats
+                loadedJSONFileName = nil
+                parsedJSONResult = nil
+                parsedJSONStats = nil
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorTitle = "Sample CSV error"
+                errorMessage = error.localizedDescription
             }
         }
     }
+    #endif
 
-    private func runDiaryJSONImport() async {
-        guard let data = loadedJSONData, !isImportingJSON else { return }
+    // MARK: - Single-Pass Import Execution & Destructive Confirmation
+
+    private func countOverlappingExistingMeals(for importDates: Set<String>) async -> Int {
+        guard !importDates.isEmpty else { return 0 }
+        guard let existingMeals = try? await store.store.allMeals(includeDeleted: false) else {
+            return 0
+        }
+        return await Task.detached(priority: .userInitiated) {
+            var count = 0
+            for meal in existingMeals where importDates.contains(meal.localDate) {
+                count += 1
+            }
+            return count
+        }.value
+    }
+
+    private func requestDiaryJSONImport() async {
+        guard let parsed = parsedJSONResult, let stats = parsedJSONStats, !isImportingJSON else { return }
+        if duplicatePolicy == .replaceDate {
+            let overlapCount = await countOverlappingExistingMeals(for: stats.importDates)
+            if overlapCount > 0 {
+                pendingReplaceImport = .json(overlapCount: overlapCount)
+                return
+            }
+        }
+        await runDiaryJSONImport(parsed: parsed)
+    }
+
+    private func runDiaryJSONImport(parsed: DiaryJSONParseResult) async {
+        guard !isImportingJSON else { return }
         isImportingJSON = true
         errorTitle = nil
         errorMessage = nil
         defer { isImportingJSON = false }
 
         do {
-            let summary = try await store.importDiaryJSON(data, policy: duplicatePolicy)
-            Task {
-                if store.isSignedIn && !store.isOffline {
-                    _ = try? await store.syncNow()
-                }
-            }
+            let summary = try await store.importParsedDiaryJSON(parsed, policy: duplicatePolicy)
+            triggerBackgroundProtectedSyncIfNeeded()
             completedSummary = summary
         } catch {
             errorTitle = "Import failed"
@@ -762,20 +1045,28 @@ public struct ImportView: View {
         }
     }
 
-    private func runMyFitnessPalImport() async {
-        guard let csv = loadedCSVText, !isImportingMFP else { return }
+    private func requestMyFitnessPalImport() async {
+        guard let parsed = parsedResult, let stats = parsedCSVStats, !isImportingMFP else { return }
+        if duplicatePolicy == .replaceDate {
+            let overlapCount = await countOverlappingExistingMeals(for: stats.importDates)
+            if overlapCount > 0 {
+                pendingReplaceImport = .mfp(overlapCount: overlapCount)
+                return
+            }
+        }
+        await runMyFitnessPalImport(parsed: parsed)
+    }
+
+    private func runMyFitnessPalImport(parsed: MyFitnessPalParseResult) async {
+        guard !isImportingMFP else { return }
         isImportingMFP = true
         errorTitle = nil
         errorMessage = nil
         defer { isImportingMFP = false }
 
         do {
-            let summary = try await store.importMyFitnessPalCSV(csv, policy: duplicatePolicy)
-            Task {
-                if store.isSignedIn && !store.isOffline {
-                    _ = try? await store.syncNow()
-                }
-            }
+            let summary = try await store.importParsedMyFitnessPal(parsed, policy: duplicatePolicy)
+            triggerBackgroundProtectedSyncIfNeeded()
             completedSummary = summary
         } catch {
             errorTitle = "Import failed"
@@ -792,11 +1083,7 @@ public struct ImportView: View {
 
         do {
             let summary = try await store.importFromHealthKit(days: healthLookbackDays)
-            Task {
-                if store.isSignedIn && !store.isOffline {
-                    _ = try? await store.syncNow()
-                }
-            }
+            triggerBackgroundProtectedSyncIfNeeded()
             completedSummary = summary
         } catch {
             errorTitle = "Apple Health import unavailable"
@@ -804,11 +1091,26 @@ public struct ImportView: View {
         }
     }
 
-    // MARK: - Formatting & Sample CSV
+    @MainActor
+    private func triggerBackgroundProtectedSyncIfNeeded() {
+        guard store.isSignedIn, !store.isOffline else { return }
+        let appStore = store
+        Task { @MainActor in
+            let token = ImportBackgroundTaskToken()
+            token.begin(name: "nomnom.importSync")
+            defer {
+                token.end()
+            }
+            _ = try? await appStore.syncNow()
+        }
+    }
 
-    private func formatShortDate(_ localDate: String) -> String {
+    // MARK: - Formatting & Debug Sample CSV
+
+    private nonisolated static func formatDateWithYear(_ localDate: String) -> String {
         let parts = localDate.split(separator: "-")
         guard parts.count == 3,
+              let yearNum = Int(parts[0]),
               let monthNum = Int(parts[1]),
               let dayNum = Int(parts[2]),
               (1...12).contains(monthNum)
@@ -816,9 +1118,10 @@ public struct ImportView: View {
             return localDate
         }
         let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-        return "\(dayNum) \(months[monthNum - 1])"
+        return "\(months[monthNum - 1]) \(dayNum), \(yearNum)"
     }
 
+    #if DEBUG
     private static func makeSampleMyFitnessPalCSV(anchorDate: Date) -> String {
         let calendar = Calendar(identifier: .gregorian)
         let yesterday = calendar.date(byAdding: .day, value: -1, to: anchorDate) ?? anchorDate
@@ -836,5 +1139,38 @@ public struct ImportView: View {
         \(d2),Breakfast,385,12,44,24,6,290,Greek yogurt and toast
         \(d2),Lunch,640,22,68,39,8,640,Turkey avocado wrap
         """
+    }
+    #endif
+}
+
+// MARK: - Supporting Types
+
+private struct ParsedImportStats: Sendable, Equatable {
+    let mealCount: Int
+    let totalItemCount: Int
+    let uniqueDateCount: Int
+    let dateRangeLabel: String
+    let importDates: Set<String>
+    let overlappingExistingCount: Int
+}
+
+@MainActor
+private final class ImportBackgroundTaskToken {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+
+    func begin(name: String) {
+        let application = UIApplication.shared
+        identifier = application.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.end()
+            }
+        }
+    }
+
+    func end() {
+        guard identifier != .invalid else { return }
+        let taskId = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
     }
 }

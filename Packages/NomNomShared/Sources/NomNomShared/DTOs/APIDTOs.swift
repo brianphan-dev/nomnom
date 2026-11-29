@@ -206,6 +206,7 @@ public enum SyncEntityType: String, Codable, Sendable, Equatable, Hashable, Case
     case meal = "meal"
     case foodItem = "food_item"
     case photoAsset = "photo_asset"
+    case recipe = "recipe"
 }
 
 public enum SyncAckStatus: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
@@ -219,12 +220,14 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
     case meal(Meal)
     case foodItem(FoodItem)
     case photoAsset(PhotoAsset)
+    case recipe(Recipe)
 
     public var entityType: SyncEntityType {
         switch self {
         case .meal: .meal
         case .foodItem: .foodItem
         case .photoAsset: .photoAsset
+        case .recipe: .recipe
         }
     }
 
@@ -233,6 +236,7 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
         case let .meal(meal): meal.id
         case let .foodItem(item): item.id
         case let .photoAsset(asset): asset.id
+        case let .recipe(recipe): recipe.id
         }
     }
 
@@ -251,6 +255,8 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
             self = .foodItem(try container.decode(FoodItem.self, forKey: .data))
         case .photoAsset:
             self = .photoAsset(try container.decode(PhotoAsset.self, forKey: .data))
+        case .recipe:
+            self = .recipe(try container.decode(Recipe.self, forKey: .data))
         }
     }
 
@@ -264,6 +270,8 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
             try container.encode(item, forKey: .data)
         case let .photoAsset(asset):
             try container.encode(asset, forKey: .data)
+        case let .recipe(recipe):
+            try container.encode(recipe, forKey: .data)
         }
     }
 }
@@ -337,6 +345,21 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
         )
     }
 
+    public static func upsert(
+        _ recipe: Recipe,
+        mutationId: UUID = UUID(),
+        clientUpdatedAt: Date? = nil
+    ) -> SyncMutation {
+        SyncMutation(
+            mutationId: mutationId,
+            entityType: .recipe,
+            entityId: recipe.id,
+            op: .upsert,
+            clientUpdatedAt: clientUpdatedAt ?? recipe.updatedAt,
+            payload: .recipe(recipe)
+        )
+    }
+
     public static func delete(
         entityType: SyncEntityType,
         entityId: UUID,
@@ -378,6 +401,8 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
                 self.payload = .foodItem(try container.decode(FoodItem.self, forKey: .payload))
             case .photoAsset:
                 self.payload = .photoAsset(try container.decode(PhotoAsset.self, forKey: .payload))
+            case .recipe:
+                self.payload = .recipe(try container.decode(Recipe.self, forKey: .payload))
             }
         } else {
             self.payload = nil
@@ -400,6 +425,8 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
                 try container.encode(item, forKey: .payload)
             case let .photoAsset(asset):
                 try container.encode(asset, forKey: .payload)
+            case let .recipe(recipe):
+                try container.encode(recipe, forKey: .payload)
             }
         }
     }
@@ -487,6 +514,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
     public var meals: [Meal]
     public var foodItems: [FoodItem]
     public var photoAssets: [PhotoAsset]
+    public var recipes: [Recipe]
     public var serverTime: Date
 
     public init(
@@ -496,6 +524,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         meals: [Meal] = [],
         foodItems: [FoodItem] = [],
         photoAssets: [PhotoAsset] = [],
+        recipes: [Recipe] = [],
         serverTime: Date = Date()
     ) {
         self.sinceSeq = sinceSeq
@@ -504,6 +533,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         self.meals = meals
         self.foodItems = foodItems
         self.photoAssets = photoAssets
+        self.recipes = recipes
         self.serverTime = serverTime
     }
 
@@ -514,7 +544,20 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         case meals
         case foodItems = "food_items"
         case photoAssets = "photo_assets"
+        case recipes
         case serverTime = "server_time"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sinceSeq = try container.decode(Int64.self, forKey: .sinceSeq)
+        self.nextSeq = try container.decode(Int64.self, forKey: .nextSeq)
+        self.hasMore = try container.decode(Bool.self, forKey: .hasMore)
+        self.meals = try container.decodeIfPresent([Meal].self, forKey: .meals) ?? []
+        self.foodItems = try container.decodeIfPresent([FoodItem].self, forKey: .foodItems) ?? []
+        self.photoAssets = try container.decodeIfPresent([PhotoAsset].self, forKey: .photoAssets) ?? []
+        self.recipes = try container.decodeIfPresent([Recipe].self, forKey: .recipes) ?? []
+        self.serverTime = try container.decode(Date.self, forKey: .serverTime)
     }
 }
 

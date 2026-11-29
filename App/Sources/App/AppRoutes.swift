@@ -1,6 +1,9 @@
 import Foundation
 import SwiftUI
 import UIKit
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 import NomNomShared
 import NomNomCore
 import NomNomDesignSystem
@@ -698,12 +701,46 @@ public enum AppPhotoStorage: Sendable {
         try? data.write(to: url, options: .atomic)
     }
 
+    /// Compresses and normalizes a raw photo to archival dimensions (1200px max long edge)
+    /// as JPEG with EXIF GPS metadata stripped, falling back to `rawData` if decoding fails.
+    public static func compressForArchival(_ rawData: Data) -> Data {
+        guard !rawData.isEmpty else { return rawData }
+        if let processed = try? PhotoProcessor.prepareArchivalCopy(
+            from: rawData,
+            preferHEIC: false
+        ), !processed.data.isEmpty {
+            return processed.data
+        }
+        return rawData
+    }
+
     /// Saves a single legacy meal photo keyed by mealId.
     public static func savePhoto(_ jpegData: Data, forMealId mealId: UUID, in directory: URL? = nil) {
         guard let url = resolvedDirectory(directory, createIfNeeded: true)?
             .appendingPathComponent("\(mealId.uuidString).jpg")
         else { return }
         try? jpegData.write(to: url, options: .atomic)
+    }
+
+    /// Writes `<photoId>.jpg` atomically and appends `photoId` to `<mealId>.photo_ids.json`
+    /// if not already present (used by on-demand cloud photo downloads).
+    public static func saveSinglePhoto(
+        _ jpegData: Data,
+        photoId: UUID,
+        forMealId mealId: UUID,
+        in directory: URL? = nil
+    ) {
+        guard !jpegData.isEmpty,
+              let dir = resolvedDirectory(directory, createIfNeeded: true)
+        else { return }
+        let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+        try? jpegData.write(to: url, options: .atomic)
+
+        var indexedIds = loadIndexedPhotoIds(forMealId: mealId, in: dir)
+        if !indexedIds.contains(photoId) {
+            indexedIds.append(photoId)
+            saveIndexedPhotoIds(indexedIds, forMealId: mealId, in: dir)
+        }
     }
 
     /// Persists all photo attachments for a meal keyed by each attachment's UUID,
@@ -776,9 +813,39 @@ public enum AppPhotoStorage: Sendable {
         return results
     }
 
-    /// Returns the first available photo bytes for compact meal row thumbnails.
+    /// Returns the first available photo bytes for compact meal row thumbnails without reading
+    /// remaining photo files from disk.
     public static func loadPrimaryPhotoData(for meal: Meal, in directory: URL? = nil) -> Data? {
-        loadPhotos(for: meal, in: directory).first?.jpegData
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return nil }
+
+        for photoId in meal.photoIds {
+            let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return data
+            }
+        }
+
+        for photoId in loadIndexedPhotoIds(forMealId: meal.id, in: dir) {
+            let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+            if let data = try? Data(contentsOf: url), !data.isEmpty {
+                return data
+            }
+        }
+
+        let legacyURL = dir.appendingPathComponent("\(meal.id.uuidString).jpg")
+        if let data = try? Data(contentsOf: legacyURL), !data.isEmpty {
+            return data
+        }
+
+        return nil
+    }
+
+    /// Fast single-photo lookup by photo UUID (e.g. for pending cloud photo uploads).
+    public static func loadPhotoData(photoId: UUID, in directory: URL? = nil) -> Data? {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return nil }
+        let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        return data
     }
 
     /// Loads all persisted photos across `meals` keyed by photo UUID, supporting
@@ -821,6 +888,20 @@ public enum AppPhotoStorage: Sendable {
         }
         try? FileManager.default.removeItem(at: photoIndexURL(forMealId: meal.id, in: dir))
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(meal.id.uuidString).jpg"))
+    }
+
+    /// Removes all persisted photo files and index files inside the local `Photos/` directory.
+    public static func deleteAllLocalPhotos(in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: nil,
+                  options: []
+              )
+        else { return }
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Generates a calm photographic-tone placeholder plate image for Simulator testing when hardware camera is unavailable.
@@ -927,6 +1008,62 @@ public enum PendingAIContextStorage: Sendable {
         guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return }
         let url = dir.appendingPathComponent("\(mealId.uuidString).json")
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Removes all `.json` sidecar files inside the local `PendingAI/` directory.
+    public static func deleteAll(in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false),
+              let urls = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: nil,
+                  options: []
+              )
+        else { return }
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+// MARK: - Local App Data Cleaner
+
+/// Removes local disk artifacts, shared App Group handoffs, temporary exports,
+/// and cached widget/Siri summaries on sign-out, revocation, or account deletion.
+public enum LocalAppDataCleaner: Sendable {
+    public static func clearAllLocalFilesAndCaches() {
+        let fm = FileManager.default
+
+        AppPhotoStorage.deleteAllLocalPhotos()
+        PendingAIContextStorage.deleteAll()
+
+        if let containerURL = fm.containerURL(
+            forSecurityApplicationGroupIdentifier: NomNomQuickSummaryCache.appGroupSuiteName
+        ) {
+            let pendingSharesDir = containerURL.appendingPathComponent("PendingShares", isDirectory: true)
+            if let entries = try? fm.contentsOfDirectory(
+                at: pendingSharesDir,
+                includingPropertiesForKeys: nil,
+                options: []
+            ) {
+                for entry in entries {
+                    try? fm.removeItem(at: entry)
+                }
+            }
+        }
+
+        let tempDir = fm.temporaryDirectory
+        for folderName in ["nomnom-exports", "nomnom-shares"] {
+            let dir = tempDir.appendingPathComponent(folderName, isDirectory: true)
+            try? fm.removeItem(at: dir)
+        }
+
+        NomNomQuickSummaryCache.clear()
+        _ = NomNomQuickSummaryCache.consumeOpenLogMealRequest()
+        _ = NomNomQuickSummaryCache.consumePendingQuickLogs()
+
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
     }
 }
 
@@ -1169,8 +1306,17 @@ public enum PendingMealAnalyzer {
         PendingAIContextStorage.delete(forMealId: meal.id)
 
         if store.isSignedIn, !store.isOffline {
-            Task {
+            let mealId = updated.id
+            let photosToUpload = photos
+            Task { @MainActor in
                 _ = try? await store.syncNow()
+                for attachment in photosToUpload where !attachment.jpegData.isEmpty {
+                    try? await store.uploadMealPhotoToCloud(
+                        photoId: attachment.id,
+                        jpegData: attachment.jpegData,
+                        mealId: mealId
+                    )
+                }
             }
         }
 

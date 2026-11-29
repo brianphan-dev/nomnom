@@ -18,6 +18,8 @@ public struct MealDetailView: View {
     public let onSavedRecipe: (Recipe) -> Void
 
     @State private var photos: [MealPhotoAttachment] = []
+    @State private var attemptedCloudPhotoIds: Set<UUID> = []
+    @State private var isLoadingCloudPhotos = false
     @State private var showDeleteConfirmation = false
     @State private var showSaveRecipeConfirmation = false
     @State private var isDeleting = false
@@ -280,8 +282,13 @@ public struct MealDetailView: View {
             }
         }
         .background(NNColor.bgApp.ignoresSafeArea())
-        .task(id: "\(currentMeal.id.uuidString)-\(currentMeal.updatedAt.timeIntervalSince1970)-\(currentMeal.photoIds.count)") {
-            loadMealPhotos()
+        .task(id: photoLoadKey) {
+            await loadMealPhotos()
+        }
+        .onChange(of: store.isOffline) { wasOffline, isOffline in
+            if wasOffline && !isOffline {
+                attemptedCloudPhotoIds.removeAll()
+            }
         }
         .sheet(item: $activeSharePresentation) { presentation in
             MealDetailShareSheet(
@@ -370,6 +377,18 @@ public struct MealDetailView: View {
                 imageData: primary.jpegData,
                 size: nil,
                 cornerRadius: NNRadius.card,
+                tone: .light,
+                dashedBorder: isPending
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: height)
+            .clipShape(RoundedRectangle(cornerRadius: NNRadius.card, style: .continuous))
+        } else if isLoadingCloudPhotos && !currentMeal.photoIds.isEmpty {
+            NNMealPhoto(
+                imageData: nil,
+                size: nil,
+                cornerRadius: NNRadius.card,
+                label: "Loading photo\u{2026}",
                 tone: .light,
                 dashedBorder: isPending
             )
@@ -702,8 +721,78 @@ public struct MealDetailView: View {
         return list
     }
 
-    private func loadMealPhotos() {
-        photos = AppPhotoStorage.loadPhotos(for: currentMeal)
+    private var photoLoadKey: String {
+        let photoIdsKey = currentMeal.photoIds.map(\.uuidString).joined(separator: ",")
+        return "\(currentMeal.id.uuidString)-\(currentMeal.updatedAt.timeIntervalSince1970)-\(photoIdsKey)-\(store.isSignedIn)-\(store.isOffline)"
+    }
+
+    @MainActor
+    private func loadMealPhotos() async {
+        let targetMeal = currentMeal
+        let localPhotos = await Task.detached(priority: .userInitiated) {
+            AppPhotoStorage.loadPhotos(for: targetMeal)
+        }.value
+
+        guard !Task.isCancelled else { return }
+        photos = localPhotos
+
+        guard store.isSignedIn, !store.isOffline, !targetMeal.photoIds.isEmpty else { return }
+
+        var byId: [UUID: MealPhotoAttachment] = Dictionary(
+            uniqueKeysWithValues: localPhotos.map { ($0.id, $0) }
+        )
+        let missingPhotoIds = targetMeal.photoIds.filter {
+            byId[$0] == nil && !attemptedCloudPhotoIds.contains($0)
+        }
+        guard !missingPhotoIds.isEmpty else { return }
+
+        isLoadingCloudPhotos = true
+        defer { isLoadingCloudPhotos = false }
+
+        for photoId in missingPhotoIds {
+            guard !Task.isCancelled else { break }
+            guard !attemptedCloudPhotoIds.contains(photoId) else { continue }
+            attemptedCloudPhotoIds.insert(photoId)
+
+            do {
+                let downloaded = try await store.downloadMealPhotoFromCloud(photoId: photoId)
+                guard !downloaded.isEmpty else { continue }
+
+                let targetMealId = targetMeal.id
+                await Task.detached(priority: .utility) {
+                    AppPhotoStorage.saveSinglePhoto(
+                        downloaded,
+                        photoId: photoId,
+                        forMealId: targetMealId
+                    )
+                }.value
+
+                guard !Task.isCancelled else { break }
+                byId[photoId] = MealPhotoAttachment(id: photoId, jpegData: downloaded)
+
+                var ordered: [MealPhotoAttachment] = []
+                var seen = Set<UUID>()
+                for id in targetMeal.photoIds {
+                    if let attachment = byId[id] {
+                        ordered.append(attachment)
+                        seen.insert(id)
+                    }
+                }
+                for attachment in localPhotos where !seen.contains(attachment.id) {
+                    ordered.append(attachment)
+                }
+                photos = ordered
+            } catch is CancellationError {
+                attemptedCloudPhotoIds.remove(photoId)
+                break
+            } catch {
+                if Task.isCancelled {
+                    attemptedCloudPhotoIds.remove(photoId)
+                    break
+                }
+                continue
+            }
+        }
     }
 
     private func analyzePendingMeal() async {
@@ -740,19 +829,39 @@ public struct MealDetailView: View {
                 eatenAt: eatenAt
             )
 
-            let sourcePhotos = AppPhotoStorage.loadPhotos(for: currentMeal)
+            let sourceMeal = currentMeal
+            let diskPhotos = await Task.detached(priority: .userInitiated) {
+                AppPhotoStorage.loadPhotos(for: sourceMeal)
+            }.value
+            let sourcePhotos = diskPhotos.isEmpty ? photos : diskPhotos
+
+            var copiedPhotos: [MealPhotoAttachment] = []
             if !sourcePhotos.isEmpty {
-                let copiedPhotos = sourcePhotos.map { attachment in
+                copiedPhotos = sourcePhotos.map { attachment in
                     MealPhotoAttachment(id: UUID(), jpegData: attachment.jpegData)
                 }
-                AppPhotoStorage.savePhotos(copiedPhotos, forMealId: newMeal.id)
+                let photosToSave = copiedPhotos
+                let savedMealId = newMeal.id
+                await Task.detached(priority: .userInitiated) {
+                    AppPhotoStorage.savePhotos(photosToSave, forMealId: savedMealId)
+                }.value
                 newMeal.photoIds = copiedPhotos.map(\.id)
                 try await store.updateMeal(newMeal)
             }
 
             if store.isSignedIn, !store.isOffline {
+                let photosToUpload = copiedPhotos
+                let uploadedMealId = newMeal.id
+                let appStore = store
                 Task {
-                    _ = try? await store.syncNow()
+                    for attachment in photosToUpload {
+                        try? await appStore.uploadMealPhotoToCloud(
+                            photoId: attachment.id,
+                            jpegData: attachment.jpegData,
+                            mealId: uploadedMealId
+                        )
+                    }
+                    _ = try? await appStore.syncNow()
                 }
             }
 

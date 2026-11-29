@@ -22,9 +22,26 @@ public struct NomNomQuickSummarySnapshot: Codable, Sendable, Equatable {
     public let proteinG: Int
     public let carbsG: Int
     public let fatG: Int
+    public let targetProteinG: Int?
+    public let targetCarbsG: Int?
+    public let targetFatG: Int?
     public let mealCount: Int
     public let localDate: String
     public let updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case kcal
+        case targetKcal
+        case proteinG
+        case carbsG
+        case fatG
+        case targetProteinG
+        case targetCarbsG
+        case targetFatG
+        case mealCount
+        case localDate
+        case updatedAt
+    }
 
     public init(
         kcal: Int,
@@ -32,6 +49,9 @@ public struct NomNomQuickSummarySnapshot: Codable, Sendable, Equatable {
         proteinG: Int,
         carbsG: Int,
         fatG: Int,
+        targetProteinG: Int? = nil,
+        targetCarbsG: Int? = nil,
+        targetFatG: Int? = nil,
         mealCount: Int,
         localDate: String,
         updatedAt: Date = Date()
@@ -41,9 +61,27 @@ public struct NomNomQuickSummarySnapshot: Codable, Sendable, Equatable {
         self.proteinG = proteinG
         self.carbsG = carbsG
         self.fatG = fatG
+        self.targetProteinG = targetProteinG
+        self.targetCarbsG = targetCarbsG
+        self.targetFatG = targetFatG
         self.mealCount = mealCount
         self.localDate = localDate
         self.updatedAt = updatedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.kcal = try container.decode(Int.self, forKey: .kcal)
+        self.targetKcal = try container.decode(Int.self, forKey: .targetKcal)
+        self.proteinG = try container.decode(Int.self, forKey: .proteinG)
+        self.carbsG = try container.decode(Int.self, forKey: .carbsG)
+        self.fatG = try container.decode(Int.self, forKey: .fatG)
+        self.targetProteinG = try container.decodeIfPresent(Int.self, forKey: .targetProteinG)
+        self.targetCarbsG = try container.decodeIfPresent(Int.self, forKey: .targetCarbsG)
+        self.targetFatG = try container.decodeIfPresent(Int.self, forKey: .targetFatG)
+        self.mealCount = try container.decode(Int.self, forKey: .mealCount)
+        self.localDate = try container.decode(String.self, forKey: .localDate)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
     }
 
     /// Calm spoken and displayed summary line, e.g. `"Today: 1,420 of 2,100 kcal · P95 C140 F48."`
@@ -169,6 +207,9 @@ public enum NomNomQuickSummaryCache: Sendable {
             proteinG: Int(totals.proteinG.rounded()),
             carbsG: Int(totals.carbsG.rounded()),
             fatG: Int(totals.fatG.rounded()),
+            targetProteinG: store.targets.proteinG,
+            targetCarbsG: store.targets.carbsG,
+            targetFatG: store.targets.fatG,
             mealCount: store.todayMeals.count,
             localDate: todayString
         )
@@ -191,6 +232,9 @@ public enum NomNomQuickSummaryCache: Sendable {
             proteinG: Int(totals.proteinG.rounded()),
             carbsG: Int(totals.carbsG.rounded()),
             fatG: Int(totals.fatG.rounded()),
+            targetProteinG: store.targets.proteinG,
+            targetCarbsG: store.targets.carbsG,
+            targetFatG: store.targets.fatG,
             mealCount: meals.count,
             localDate: todayString
         )

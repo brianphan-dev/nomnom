@@ -20,10 +20,12 @@ public struct BarcodeScannerView: View {
     @State private var scanLineDown: Bool = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    #if DEBUG
     private static let quickTestCodes: [(code: String, label: String)] = [
         ("3017620422003", "Nutella"),
         ("0011110838056", "Sample UPC"),
     ]
+    #endif
 
     public init(
         isScanning: Bool = true,
@@ -126,7 +128,7 @@ public struct BarcodeScannerView: View {
 
                 reticleView(width: 248, height: 116)
 
-                Text(isLiveScannerSupported ? "Enter a UPC or EAN barcode" : "Simulator preview · enter a barcode")
+                Text(manualFallbackCaption)
                     .nnTextStyle(.caption)
                     .foregroundStyle(NNColor.onPhoto)
                     .padding(.horizontal, 12)
@@ -153,6 +155,7 @@ public struct BarcodeScannerView: View {
                             submitManualCode()
                         }
 
+                        #if DEBUG
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: NNSpacing.s2) {
                                 ForEach(Self.quickTestCodes, id: \.code) { preset in
@@ -168,6 +171,7 @@ public struct BarcodeScannerView: View {
                                 }
                             }
                         }
+                        #endif
 
                         NNButton(
                             isLookingUp ? "Looking up\u{2026}" : "Look up barcode",
@@ -236,6 +240,14 @@ public struct BarcodeScannerView: View {
                 scanLineDown = true
             }
         }
+    }
+
+    private var manualFallbackCaption: String {
+        #if targetEnvironment(simulator)
+        return "Simulator preview \u{00B7} enter a barcode"
+        #else
+        return "Enter a UPC or EAN barcode"
+        #endif
     }
 
     private func submitManualCode() {

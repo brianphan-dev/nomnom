@@ -343,7 +343,24 @@ struct DomainAndDTOTests {
             createdAt: now,
             updatedAt: now
         )
+        let recipe = Recipe(
+            name: "Pho Meal Prep",
+            defaultMealType: .lunch,
+            totalServings: 3.0,
+            notes: "Simmered broth",
+            items: [
+                MealEntryItem(
+                    displayName: "Rice Noodles",
+                    servingLabel: "300g",
+                    nutrition: NutritionSnapshot(caloriesKcal: 600, proteinG: 12, carbsG: 132, fatG: 1)
+                ),
+            ],
+            createdAt: now,
+            updatedAt: now,
+            syncSeq: 12
+        )
         let deletedMealId = UUID()
+        let deletedRecipeId = UUID()
 
         let pushReq = SyncPushRequest(
             deviceId: "iphone-duo-1",
@@ -351,18 +368,30 @@ struct DomainAndDTOTests {
                 .upsert(meal, clientUpdatedAt: now),
                 .upsert(food, clientUpdatedAt: now),
                 .upsert(photo, clientUpdatedAt: now),
+                .upsert(recipe, clientUpdatedAt: now),
                 .delete(entityType: .meal, entityId: deletedMealId, clientUpdatedAt: now),
+                .delete(entityType: .recipe, entityId: deletedRecipeId, clientUpdatedAt: now),
             ]
         )
 
         let pushData = try encoder.encode(pushReq)
         let decodedPush = try decoder.decode(SyncPushRequest.self, from: pushData)
         #expect(decodedPush == pushReq)
-        #expect(decodedPush.mutations[3].payload == nil)
+        #expect(decodedPush.mutations[3].entityType == .recipe)
+        #expect(decodedPush.mutations[3].payload == .recipe(recipe))
+        #expect(decodedPush.mutations[4].payload == nil)
+        #expect(decodedPush.mutations[5].entityType == .recipe)
+        #expect(decodedPush.mutations[5].payload == nil)
+
+        // SyncPayload standalone round-trip for .recipe
+        let recipePayload = SyncPayload.recipe(recipe)
+        #expect(recipePayload.entityType == .recipe)
+        #expect(recipePayload.entityId == recipe.id)
+        #expect(try decoder.decode(SyncPayload.self, from: encoder.encode(recipePayload)) == recipePayload)
 
         let pushResp = SyncPushResponse(
-            acceptedCount: 4,
-            latestSyncSeq: 104,
+            acceptedCount: 6,
+            latestSyncSeq: 106,
             results: [
                 SyncMutationAck(
                     mutationId: pushReq.mutations[0].mutationId,
@@ -378,14 +407,31 @@ struct DomainAndDTOTests {
 
         let changes = SyncChangesResponse(
             sinceSeq: 100,
-            nextSeq: 104,
+            nextSeq: 106,
             hasMore: false,
             meals: [meal],
             foodItems: [food],
             photoAssets: [photo],
+            recipes: [recipe],
             serverTime: now
         )
         #expect(try decoder.decode(SyncChangesResponse.self, from: encoder.encode(changes)) == changes)
+
+        // Backwards-compatible decoding when older server omits "recipes"
+        let legacyChangesJSON = """
+        {
+          "since_seq": 100,
+          "next_seq": 101,
+          "has_more": false,
+          "meals": [],
+          "food_items": [],
+          "photo_assets": [],
+          "server_time": "2026-11-27T12:15:30.500Z"
+        }
+        """
+        let decodedLegacy = try decoder.decode(SyncChangesResponse.self, from: Data(legacyChangesJSON.utf8))
+        #expect(decodedLegacy.recipes.isEmpty)
+        #expect(decodedLegacy.nextSeq == 101)
     }
 
     @Test("AI, Food/Barcode, and Photo presign DTOs round-trip cleanly")
@@ -515,7 +561,18 @@ struct DomainAndDTOTests {
         )
         #expect(PhotoUploadState.allCases.map(\.rawValue) == ["local_only", "uploading", "synced"])
         #expect(SyncMutationOp.allCases.map(\.rawValue) == ["upsert", "delete"])
-        #expect(SyncEntityType.allCases.map(\.rawValue) == ["meal", "food_item", "photo_asset"])
+        #expect(SyncEntityType.allCases.map(\.rawValue) == ["meal", "food_item", "photo_asset", "recipe"])
+    }
+
+    @Test("DailyNutritionTargets decodes both camelCase and snake_case JSON")
+    func dailyNutritionTargetsDecoding() throws {
+        let targets = DailyNutritionTargets(caloriesKcal: 2350, proteinG: 175, carbsG: 245, fatG: 72)
+        let encoded = try encoder.encode(targets)
+        #expect(try decoder.decode(DailyNutritionTargets.self, from: encoded) == targets)
+
+        let snakeJSON = #"{"calories_kcal":2350,"protein_g":175,"carbs_g":245,"fat_g":72}"#
+        let fromSnake = try decoder.decode(DailyNutritionTargets.self, from: Data(snakeJSON.utf8))
+        #expect(fromSnake == targets)
     }
 
     @Test("Meal and MealEntryItem decode cleanly when optional collection defaults are omitted")

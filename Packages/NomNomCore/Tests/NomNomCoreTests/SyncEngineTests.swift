@@ -169,7 +169,7 @@ struct SyncEngineTests {
         #expect(serverSnapshot.pushedIdempotencyKeys.count == 1)
         #expect(serverSnapshot.pushedIdempotencyKeys[0].count == 64)
         #expect(serverSnapshot.pushedMealIds == [offlineMeal.id])
-        #expect(serverSnapshot.pushedCaptureMethods == ["photo"])
+        #expect(serverSnapshot.pushedCaptureMethods == ["photo_ai"])
         #expect(serverSnapshot.changeCursorsRequested == [5, 12])
 
         // Step 3: Verify BOTH Device 1 and Device 2 meals exist in SQLite and tombstone is hidden.
@@ -315,5 +315,299 @@ struct SyncEngineTests {
         #expect(persisted?.photoIds == [photo1, photo2])
         #expect(persisted?.healthKitCorrelationId == "hk-ramen")
         #expect(persisted?.syncSeq == 19)
+    }
+
+    @Test("Full-fidelity meal and recipe sync pushes recipe_mutations and pulls recipe_changes with all micros")
+    func fullFidelityMealAndRecipeSync() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let store = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "sync-token",
+            .deviceId: "iphone-16-pro",
+        ])
+
+        let photo1 = UUID()
+        let photo2 = UUID()
+        let mealId = UUID()
+        let now = TestFixtures.fixedDate("2026-11-28T12:00:00Z")
+        let fullMeal = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: now,
+            timezoneId: "UTC",
+            mealType: .lunch,
+            title: "Imported Salmon Bowl",
+            captureMethod: .importedMFP,
+            aiStatus: .none,
+            dedupeFingerprint: "mfp-full-fp-999",
+            items: [
+                MealEntryItem(
+                    mealId: mealId,
+                    displayName: "Salmon & Kale",
+                    servingLabel: "1 bowl",
+                    nutrition: NutritionSnapshot(
+                        caloriesKcal: 610,
+                        proteinG: 44,
+                        carbsG: 48,
+                        fatG: 24,
+                        saturatedFatG: 4.5,
+                        potassiumMg: 820,
+                        calciumMg: 165,
+                        ironMg: 3.1,
+                        vitaminCMg: 42,
+                        vitaminDMcg: 12.5,
+                        extraNutrients: [
+                            "cholesterol_mg": 78,
+                            "polyunsaturated_fat_g": 6.2,
+                            "vitamin_a_dv_pct": 35,
+                        ]
+                    )
+                ),
+            ],
+            photoIds: [photo1, photo2],
+            createdAt: now,
+            updatedAt: now
+        )
+        try await store.saveMeal(fullMeal, enqueueSync: true)
+
+        let localRecipe = Recipe(
+            name: "High-Protein Chili",
+            defaultMealType: .dinner,
+            totalServings: 4.0,
+            notes: "Great for meal prep",
+            items: [
+                MealEntryItem(
+                    displayName: "Turkey & Beans",
+                    servingLabel: "1 pot",
+                    nutrition: NutritionSnapshot(
+                        caloriesKcal: 1600,
+                        proteinG: 160,
+                        carbsG: 140,
+                        fatG: 36,
+                        ironMg: 9.5
+                    )
+                ),
+            ],
+            createdAt: now,
+            updatedAt: now
+        )
+        try await store.saveRecipe(localRecipe, enqueueSync: true)
+
+        let deletedRecipe = Recipe(
+            name: "Old Smoothie",
+            defaultMealType: .breakfast,
+            totalServings: 1.0,
+            createdAt: now,
+            updatedAt: now
+        )
+        try await store.saveRecipe(deletedRecipe, enqueueSync: false)
+        try await store.deleteRecipe(id: deletedRecipe.id, at: now.addingTimeInterval(10), enqueueSync: true)
+
+        let remoteRecipe = Recipe(
+            name: "Device 2 Matcha Oats",
+            defaultMealType: .breakfast,
+            totalServings: 2.0,
+            items: [
+                MealEntryItem(
+                    displayName: "Oats & Matcha",
+                    servingLabel: "2 jars",
+                    nutrition: NutritionSnapshot(caloriesKcal: 760, proteinG: 50, carbsG: 110, fatG: 14, calciumMg: 300)
+                ),
+            ],
+            createdAt: now,
+            updatedAt: now,
+            syncSeq: 32
+        )
+
+        struct CapturedPush: Sendable {
+            var mealMutations: [ServerWireAdapter.ServerSyncMutationDTO] = []
+            var recipeMutations: [ServerWireAdapter.ServerRecipeMutationDTO] = []
+        }
+        let captured = OSAllocatedUnfairLock(initialState: CapturedPush())
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            if url.path == "/v1/sync/push" {
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerSyncPushRequest.self,
+                    from: try #require(body)
+                )
+                captured.withLock {
+                    $0.mealMutations.append(contentsOf: req.mutations)
+                    $0.recipeMutations.append(contentsOf: req.recipeMutations ?? [])
+                }
+                let res = ServerWireAdapter.ServerSyncPushResponse(
+                    idempotencyKey: req.idempotencyKey,
+                    appliedCount: req.mutations.count + (req.recipeMutations?.count ?? 0),
+                    latestSyncSeq: 30,
+                    meals: req.mutations.compactMap(\.meal),
+                    recipes: (req.recipeMutations ?? []).compactMap(\.recipe)
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+            }
+            if url.path == "/v1/sync/changes" {
+                var syncedMeal = fullMeal
+                syncedMeal.syncSeq = 31
+                let changes = ServerWireAdapter.ServerSyncChangesResponse(
+                    changes: [ServerWireAdapter.toServerMealRecord(syncedMeal)],
+                    recipeChanges: [ServerWireAdapter.toServerRecipeRecord(remoteRecipe)],
+                    nextSeq: 32,
+                    hasMore: false
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(changes))
+            }
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+        }
+
+        let client = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let engine = SyncEngine(store: store, apiClient: client, credentialStore: credentials)
+
+        let report = try await engine.syncNow()
+        #expect(report.pushedCount == 3)
+        #expect(report.pulledMealCount == 1)
+        #expect(report.pulledRecipeCount == 1)
+        #expect(report.latestSyncSeq == 32)
+        #expect(try await store.pendingOutboxCount() == 0)
+
+        let pushState = captured.withLock { $0 }
+        #expect(pushState.mealMutations.count == 1)
+        #expect(pushState.mealMutations[0].meal?.captureMethod == .importedMFP)
+        #expect(pushState.mealMutations[0].meal?.photoAssetIDs == [photo1, photo2])
+        #expect(pushState.mealMutations[0].meal?.dedupeFingerprint == "mfp-full-fp-999")
+        #expect(pushState.mealMutations[0].meal?.totalCalciumMg == 165)
+        #expect(pushState.mealMutations[0].meal?.items.first?.ironMg == 3.1)
+        #expect(pushState.mealMutations[0].meal?.items.first?.extraNutrients?["polyunsaturated_fat_g"] == 6.2)
+
+        #expect(pushState.recipeMutations.count == 2)
+        #expect(pushState.recipeMutations[0].op == .upsert)
+        #expect(pushState.recipeMutations[0].recipeID == localRecipe.id)
+        #expect(pushState.recipeMutations[0].recipe?.name == "High-Protein Chili")
+        #expect(pushState.recipeMutations[1].op == .delete)
+        #expect(pushState.recipeMutations[1].recipeID == deletedRecipe.id)
+
+        // Verify pulled meal retained full fidelity and pulled remote recipe is stored locally.
+        let persistedMeal = try #require(try await store.meal(id: fullMeal.id))
+        #expect(persistedMeal.captureMethod == .importedMFP)
+        #expect(persistedMeal.dedupeFingerprint == "mfp-full-fp-999")
+        #expect(persistedMeal.photoIds == [photo1, photo2])
+        #expect(persistedMeal.items[0].nutrition.calciumMg == 165)
+        #expect(persistedMeal.items[0].nutrition.ironMg == 3.1)
+        #expect(persistedMeal.items[0].nutrition.extraNutrients?["vitamin_a_dv_pct"] == 35)
+
+        let storedRecipes = try await store.allRecipes()
+        #expect(Set(storedRecipes.map(\.id)) == Set([localRecipe.id, remoteRecipe.id]))
+        #expect(storedRecipes.first(where: { $0.id == remoteRecipe.id })?.items.first?.nutrition.calciumMg == 300)
+    }
+
+    @Test("SyncEngine retries transient 503/429 failures and emits multi-batch progress snapshots")
+    func transientRetryAndProgressSnapshots() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let store = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "sync-token",
+            .deviceId: "iphone-scale",
+        ])
+
+        for idx in 0..<5 {
+            let meal = TestFixtures.makeMeal(
+                localDate: "2026-11-28",
+                eatenAt: TestFixtures.fixedDate("2026-11-28T08:00:00Z").addingTimeInterval(Double(idx * 60)),
+                title: "Batch Meal \(idx)",
+                calories: 300
+            )
+            try await store.saveMeal(meal, enqueueSync: true)
+        }
+
+        struct RetryCounters: Sendable {
+            var pushAttempts = 0
+            var pullAttempts = 0
+        }
+        let counters = OSAllocatedUnfairLock(initialState: RetryCounters())
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            if url.path == "/v1/sync/push" {
+                let attempt = counters.withLock { c -> Int in
+                    c.pushAttempts += 1
+                    return c.pushAttempts
+                }
+                if attempt == 1 {
+                    return (TestFixtures.makeHTTPResponse(url: url, statusCode: 503), Data())
+                }
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerSyncPushRequest.self,
+                    from: try #require(body)
+                )
+                let res = ServerWireAdapter.ServerSyncPushResponse(
+                    idempotencyKey: req.idempotencyKey,
+                    appliedCount: req.mutations.count,
+                    latestSyncSeq: Int64(attempt * 10),
+                    meals: req.mutations.compactMap(\.meal)
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+            }
+            if url.path == "/v1/sync/changes" {
+                let attempt = counters.withLock { c -> Int in
+                    c.pullAttempts += 1
+                    return c.pullAttempts
+                }
+                if attempt == 1 {
+                    return (
+                        TestFixtures.makeHTTPResponse(url: url, statusCode: 429, headers: ["Retry-After": "0"]),
+                        Data()
+                    )
+                }
+                let res = ServerWireAdapter.ServerSyncChangesResponse(
+                    changes: [],
+                    nextSeq: 50,
+                    hasMore: false
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+            }
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+        }
+
+        let client = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let engine = SyncEngine(
+            store: store,
+            apiClient: client,
+            credentialStore: credentials,
+            pushBatchSize: 2,
+            pullPageLimit: 10,
+            maxRetryAttempts: 3,
+            retryBaseDelayNanoseconds: 1_000_000,
+            maxRetryAfterNanoseconds: 10_000_000
+        )
+
+        let stream = await engine.snapshots()
+        let collectedSnapshots = OSAllocatedUnfairLock<[SyncSnapshot]>(initialState: [])
+        let observer = Task {
+            for await snap in stream {
+                collectedSnapshots.withLock { $0.append(snap) }
+                if snap.status == .synced && snap.lastSyncSeq == 50 {
+                    break
+                }
+            }
+        }
+
+        let report = try await engine.syncNow()
+        await observer.value
+
+        #expect(report.pushedCount == 5)
+        #expect(report.latestSyncSeq == 50)
+        let finalCounters = counters.withLock { $0 }
+        // 3 batches (2 + 2 + 1) + 1 failed 503 retry = 4 push attempts; 1 failed 429 + 1 success = 2 pull attempts.
+        #expect(finalCounters.pushAttempts == 4)
+        #expect(finalCounters.pullAttempts == 2)
+
+        let snaps = collectedSnapshots.withLock { $0 }
+        let syncingSnaps = snaps.filter { $0.status == .syncing }
+        #expect(syncingSnaps.contains { $0.totalToPush == 5 && $0.pushedSoFar == 2 })
+        #expect(syncingSnaps.contains { $0.totalToPush == 5 && $0.pushedSoFar == 4 })
+        #expect(syncingSnaps.contains { $0.totalToPush == 5 && $0.pushedSoFar == 5 })
     }
 }

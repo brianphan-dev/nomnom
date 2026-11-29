@@ -992,15 +992,12 @@ public struct RecipeBuilderSheet: View {
             if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
                !rawData.isEmpty
             {
-                let jpegData: Data
-                if let uiImage = UIImage(data: rawData),
-                   let converted = uiImage.jpegData(compressionQuality: 0.85)
-                {
-                    jpegData = converted
-                } else {
-                    jpegData = rawData
+                let jpegData = await Task.detached(priority: .userInitiated) {
+                    AppPhotoStorage.compressForArchival(rawData)
+                }.value
+                if !jpegData.isEmpty {
+                    recipePhotos.append(MealPhotoAttachment(jpegData: jpegData))
                 }
-                recipePhotos.append(MealPhotoAttachment(jpegData: jpegData))
             }
         }
     }
@@ -1416,6 +1413,7 @@ private struct RecipeCameraCaptureSheet: View {
 
     @State private var controller = CameraCaptureController()
     @State private var isCapturing = false
+    @State private var captureErrorMessage: String?
 
     var body: some View {
         ZStack {
@@ -1453,14 +1451,42 @@ private struct RecipeCameraCaptureSheet: View {
 
                 Spacer()
 
+                if let captureErrorMessage {
+                    NNBanner(
+                        tone: .info,
+                        icon: .info,
+                        title: "Camera unavailable",
+                        message: captureErrorMessage
+                    )
+                    .background(
+                        NNColor.surfaceCard,
+                        in: RoundedRectangle(cornerRadius: NNRadius.banner, style: .continuous)
+                    )
+                    .nnShadow(.float)
+                    .padding(.horizontal, NNSpacing.screenMargin)
+                    .padding(.bottom, NNSpacing.s3)
+                    .onTapGesture {
+                        self.captureErrorMessage = nil
+                    }
+                }
+
                 Button {
                     guard !isCapturing else { return }
                     isCapturing = true
+                    captureErrorMessage = nil
                     Task {
                         defer { isCapturing = false }
-                        let data = await controller.capturePhoto()
-                        if !data.isEmpty {
-                            onCaptured(data)
+                        if let rawData = await controller.capturePhoto(), !rawData.isEmpty {
+                            let compressed = await Task.detached(priority: .userInitiated) {
+                                AppPhotoStorage.compressForArchival(rawData)
+                            }.value
+                            if !compressed.isEmpty {
+                                onCaptured(compressed)
+                            } else {
+                                captureErrorMessage = "Could not capture photo. Check camera permission and try again."
+                            }
+                        } else {
+                            captureErrorMessage = "Could not capture photo. Check camera permission and try again."
                         }
                     }
                 } label: {

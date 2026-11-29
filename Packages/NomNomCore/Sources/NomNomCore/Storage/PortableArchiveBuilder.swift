@@ -80,17 +80,20 @@ public enum PortableArchiveBuilder: Sendable {
         exportedAt: Date = Date()
     ) throws -> Data {
         let activeMeals = meals.filter { !$0.isDeleted }
+        let activeRecipes = recipes.filter { !$0.isDeleted }
         let prettyEncoder = NomNomJSON.makeEncoder(prettyPrinted: true, sortedKeys: true)
 
         let diaryExport = PortableExporter.makeDiaryExport(
             meals: activeMeals,
             foodItems: foodItems,
+            recipes: activeRecipes,
+            targets: targets,
             appVersion: appVersion,
             exportedAt: exportedAt
         )
         let mealsJSONData = try PortableExporter.encodeJSON(diaryExport, prettyPrinted: true)
         let mealsCSVData = Data(PortableExporter.mealsCSV(meals: activeMeals).utf8)
-        let recipesJSONData = try prettyEncoder.encode(recipes)
+        let recipesJSONData = try prettyEncoder.encode(activeRecipes)
         let targetsJSONData = try prettyEncoder.encode(targets)
 
         var entries: [ZIPArchiveEntry] = [
@@ -101,18 +104,17 @@ public enum PortableArchiveBuilder: Sendable {
         ]
 
         let includedPhotoIds = Set(photosById.keys)
-        let distinctDates = Set(activeMeals.map(\.localDate)).sorted()
-        for localDate in distinctDates {
-            let markdown = PortableExporter.obsidianDailyMarkdown(
-                date: localDate,
-                meals: activeMeals,
-                includedPhotoIds: includedPhotoIds,
-                photoRelativePrefix: "../photos"
-            )
+        let dailyNotes = PortableExporter.obsidianDailyMarkdownByDate(
+            meals: activeMeals,
+            targets: targets,
+            includedPhotoIds: includedPhotoIds,
+            photoRelativePrefix: "../photos"
+        )
+        for note in dailyNotes {
             entries.append(
                 ZIPArchiveEntry(
-                    path: "daily/\(localDate).md",
-                    data: Data(markdown.utf8),
+                    path: "daily/\(note.localDate).md",
+                    data: Data(note.markdown.utf8),
                     modifiedAt: exportedAt
                 )
             )

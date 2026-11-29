@@ -1883,15 +1883,14 @@ public struct CaptureView: View {
             if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
                !rawData.isEmpty
             {
-                let jpegData: Data
-                if let uiImage = UIImage(data: rawData),
-                   let converted = uiImage.jpegData(compressionQuality: 0.85)
-                {
-                    jpegData = converted
+                let jpegData = await Task.detached(priority: .userInitiated) {
+                    AppPhotoStorage.compressForArchival(rawData)
+                }.value
+                if !jpegData.isEmpty {
+                    added.append(MealPhotoAttachment(jpegData: jpegData))
                 } else {
-                    jpegData = rawData
+                    failedCount += 1
                 }
-                added.append(MealPhotoAttachment(jpegData: jpegData))
             } else {
                 failedCount += 1
             }
@@ -2295,6 +2294,24 @@ public struct CaptureView: View {
         }
     }
 
+    private func uploadSavedPhotosToCloudIfOnline(
+        _ savedPhotos: [MealPhotoAttachment],
+        mealId: UUID
+    ) {
+        guard !savedPhotos.isEmpty, store.isSignedIn, !store.isOffline else { return }
+        let appStore = store
+        let attachments = savedPhotos
+        Task { @MainActor in
+            for attachment in attachments where !attachment.jpegData.isEmpty {
+                try? await appStore.uploadMealPhotoToCloud(
+                    photoId: attachment.id,
+                    jpegData: attachment.jpegData,
+                    mealId: mealId
+                )
+            }
+        }
+    }
+
     private func saveMeal() async {
         guard !isSaving, canSave else { return }
         voiceController.stop()
@@ -2354,6 +2371,7 @@ public struct CaptureView: View {
             do {
                 try await store.logMeal(meal)
                 autoSaveCapturedPhotosIfNeeded()
+                uploadSavedPhotosToCloudIfOnline(photos, mealId: meal.id)
                 onSavedPendingMeal(meal)
             } catch {
                 PendingAIContextStorage.delete(forMealId: meal.id)
@@ -2450,11 +2468,21 @@ public struct CaptureView: View {
             autoSaveCapturedPhotosIfNeeded()
 
             if meal.aiStatus == .pending {
+                uploadSavedPhotosToCloudIfOnline(photos, mealId: meal.id)
                 onSavedPendingMeal(meal)
             } else {
-                Task {
-                    if store.isSignedIn && !store.isOffline {
-                        _ = try? await store.syncNow()
+                let appStore = store
+                let photosToUpload = photos
+                let mealId = meal.id
+                Task { @MainActor in
+                    guard appStore.isSignedIn, !appStore.isOffline else { return }
+                    _ = try? await appStore.syncNow()
+                    for attachment in photosToUpload where !attachment.jpegData.isEmpty {
+                        try? await appStore.uploadMealPhotoToCloud(
+                            photoId: attachment.id,
+                            jpegData: attachment.jpegData,
+                            mealId: mealId
+                        )
                     }
                 }
                 onSavedMeal(meal)
@@ -2516,6 +2544,7 @@ private struct ComposerCameraModal: View {
 
     @State private var isCapturing: Bool = false
     @State private var pickedLibraryItems: [PhotosPickerItem] = []
+    @State private var captureErrorMessage: String? = nil
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -2565,6 +2594,25 @@ private struct ComposerCameraModal: View {
                 .padding(.top, NNSpacing.s2)
 
                 Spacer(minLength: 0)
+
+                if let captureErrorMessage {
+                    NNBanner(
+                        tone: .info,
+                        icon: .info,
+                        title: "Camera unavailable",
+                        message: captureErrorMessage
+                    )
+                    .background(
+                        NNColor.surfaceCard,
+                        in: RoundedRectangle(cornerRadius: NNRadius.banner, style: .continuous)
+                    )
+                    .nnShadow(.float)
+                    .padding(.horizontal, NNSpacing.screenMargin)
+                    .padding(.bottom, NNSpacing.s3)
+                    .onTapGesture {
+                        self.captureErrorMessage = nil
+                    }
+                }
 
                 HStack(spacing: 0) {
                     PhotosPicker(
@@ -2651,26 +2699,36 @@ private struct ComposerCameraModal: View {
     private func captureNow() async {
         guard !isCapturing else { return }
         isCapturing = true
+        captureErrorMessage = nil
         defer { isCapturing = false }
 
-        let jpeg = await controller.capturePhoto()
-        onCapturedPhotos([jpeg], autoDismissOnFirstSnap, true)
+        guard let rawJPEG = await controller.capturePhoto(), !rawJPEG.isEmpty else {
+            captureErrorMessage = "Could not capture photo. Check camera permission and try again."
+            return
+        }
+
+        let compressed = await Task.detached(priority: .userInitiated) {
+            AppPhotoStorage.compressForArchival(rawJPEG)
+        }.value
+        guard !compressed.isEmpty else {
+            captureErrorMessage = "Could not capture photo. Check camera permission and try again."
+            return
+        }
+        onCapturedPhotos([compressed], autoDismissOnFirstSnap, true)
     }
 
     private func handlePickedItems(_ items: [PhotosPickerItem]) async {
         defer { pickedLibraryItems = [] }
+        captureErrorMessage = nil
         var jpegs: [Data] = []
         for item in items {
             if let raw = try? await item.loadTransferable(type: Data.self), !raw.isEmpty {
-                let jpeg: Data
-                if let uiImage = UIImage(data: raw),
-                   let converted = uiImage.jpegData(compressionQuality: 0.85)
-                {
-                    jpeg = converted
-                } else {
-                    jpeg = raw
+                let compressed = await Task.detached(priority: .userInitiated) {
+                    AppPhotoStorage.compressForArchival(raw)
+                }.value
+                if !compressed.isEmpty {
+                    jpegs.append(compressed)
                 }
-                jpegs.append(jpeg)
             }
         }
         if !jpegs.isEmpty {
@@ -3153,14 +3211,9 @@ private struct ComposerNutritionLabelSheet: View {
             scanErrorMessage = "Could not load the selected photo. Try another photo or enter the values below."
             return
         }
-        let jpegData: Data
-        if let uiImage = UIImage(data: raw),
-           let converted = uiImage.jpegData(compressionQuality: 0.85)
-        {
-            jpegData = converted
-        } else {
-            jpegData = raw
-        }
+        let jpegData = await Task.detached(priority: .userInitiated) {
+            AppPhotoStorage.compressForArchival(raw)
+        }.value
         await scanLabelPhoto(jpegData)
     }
 

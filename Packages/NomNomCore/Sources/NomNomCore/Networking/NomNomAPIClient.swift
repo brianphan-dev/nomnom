@@ -39,8 +39,8 @@ public enum NomNomAPIError: Error, Sendable, Equatable, LocalizedError {
             envelope?.message ?? "Request failed with HTTP \(statusCode)."
         case let .serverError(statusCode, envelope):
             envelope?.message ?? "Server error (HTTP \(statusCode))."
-        case let .decodingFailed(reason):
-            "Failed to decode server response: \(reason)"
+        case .decodingFailed:
+            "The server response could not be read. Please try again."
         case let .transportError(_, message):
             message
         }
@@ -62,6 +62,35 @@ public enum NomNomAPIError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
+// MARK: - Account Deletion Receipt
+
+/// Structured result from `DELETE /v1/account` describing whether Apple Sign-In token revocation succeeded.
+public struct AccountDeletionReceipt: Codable, Sendable, Equatable {
+    public var deleted: Bool
+    public var appleTokenRevoked: Bool
+    public var requiresManualAppleRevocation: Bool
+    public var userID: UUID?
+
+    public init(
+        deleted: Bool = true,
+        appleTokenRevoked: Bool = false,
+        requiresManualAppleRevocation: Bool = false,
+        userID: UUID? = nil
+    ) {
+        self.deleted = deleted
+        self.appleTokenRevoked = appleTokenRevoked
+        self.requiresManualAppleRevocation = requiresManualAppleRevocation
+        self.userID = userID
+    }
+
+    public init(from wire: ServerWireAdapter.ServerAccountDeletionResponse) {
+        self.deleted = wire.deleted
+        self.appleTokenRevoked = wire.appleTokenRevoked
+        self.requiresManualAppleRevocation = wire.requiresManualAppleRevocation
+        self.userID = wire.userID
+    }
+}
+
 // MARK: - API Client Protocol
 
 public protocol NomNomAPIClientProtocol: Sendable {
@@ -72,11 +101,17 @@ public protocol NomNomAPIClientProtocol: Sendable {
     func refreshSession() async throws -> AuthTokenResponse
     func signOut() async throws
     func deleteAccount() async throws
+    func deleteAccountWithReceipt() async throws -> AccountDeletionReceipt
+    func fetchDailyTargets() async throws -> DailyNutritionTargets
+    func updateDailyTargets(_ targets: DailyNutritionTargets) async throws -> DailyNutritionTargets
     func pushSync(_ request: SyncPushRequest) async throws -> SyncPushResponse
     func fetchSyncChanges(afterSeq: Int64, limit: Int) async throws -> SyncChangesResponse
     func presignPhotoUpload(_ request: PresignUploadRequest) async throws -> PresignUploadResponse
     func uploadPhotoToPresignedURL(_ url: URL, data: Data, contentType: String) async throws
+    func uploadPhotoToPresignedURL(_ url: URL, data: Data, contentType: String, extraHeaders: [String: String]) async throws
+    func completePhotoUpload(photoId: UUID) async throws
     func photoDownloadURL(photoId: UUID) async throws -> PhotoDownloadURLResponse
+    func downloadPhotoData(from downloadURL: URL) async throws -> Data
     func analyzeMealPhoto(_ request: AnalyzeMealPhotoRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?)
     func estimateMealText(_ request: EstimateMealTextRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?)
     func parseNutritionLabel(_ request: ParseNutritionLabelRequest) async throws -> (ParseNutritionLabelResponse, quotaRemaining: Int?)
@@ -87,6 +122,60 @@ public protocol NomNomAPIClientProtocol: Sendable {
 }
 
 public extension NomNomAPIClientProtocol {
+    func deleteAccountWithReceipt() async throws -> AccountDeletionReceipt {
+        try await deleteAccount()
+        return AccountDeletionReceipt(deleted: true, appleTokenRevoked: false, requiresManualAppleRevocation: false)
+    }
+
+    func fetchDailyTargets() async throws -> DailyNutritionTargets {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Daily targets sync is not implemented on this client."
+            )
+        )
+    }
+
+    func updateDailyTargets(_ targets: DailyNutritionTargets) async throws -> DailyNutritionTargets {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Daily targets sync is not implemented on this client."
+            )
+        )
+    }
+
+    func uploadPhotoToPresignedURL(
+        _ url: URL,
+        data: Data,
+        contentType: String,
+        extraHeaders: [String: String]
+    ) async throws {
+        try await uploadPhotoToPresignedURL(url, data: data, contentType: contentType)
+    }
+
+    func completePhotoUpload(photoId: UUID) async throws {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Photo upload completion is not implemented on this client."
+            )
+        )
+    }
+
+    func downloadPhotoData(from downloadURL: URL) async throws -> Data {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Photo downloads are not implemented on this client."
+            )
+        )
+    }
+
     func parseNutritionLabel(
         _ request: ParseNutritionLabelRequest
     ) async throws -> (ParseNutritionLabelResponse, quotaRemaining: Int?) {
@@ -126,6 +215,51 @@ public extension NomNomAPIClientProtocol {
 /// format via `ServerWireAdapter`, with automatic Bearer injection and single-flight HTTP 401 refresh.
 public actor NomNomAPIClient: NomNomAPIClientProtocol {
     public static let defaultBaseURL = URL(string: "https://api.nomnom.brianphan.dev")!
+    public static let maxPhotoDownloadBytes: Int = 15 * 1024 * 1024
+
+    /// Privacy-hardened default session with `urlCache = nil` so health/diary responses
+    /// are never persisted to an unencrypted on-disk `Cache.db`.
+    public static let defaultSession: URLSession = makeDefaultSession()
+
+    public static func makeDefaultSession() -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }
+
+    public static var allowsInsecureHTTPByDefault: Bool {
+        #if DEBUG
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    /// Strict path-segment character set excluding `/` and URL delimiters to prevent path traversal.
+    private static let pathSegmentAllowed: CharacterSet = CharacterSet.urlPathAllowed
+        .subtracting(CharacterSet(charactersIn: "/?;#%"))
+
+    public static func isAllowedBaseURL(
+        _ url: URL,
+        allowInsecureHTTP: Bool = NomNomAPIClient.allowsInsecureHTTPByDefault
+    ) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host,
+              !host.isEmpty
+        else {
+            return false
+        }
+        if scheme == "https" {
+            return true
+        }
+        if allowInsecureHTTP, scheme == "http" {
+            return true
+        }
+        return false
+    }
 
     private var baseURL: URL
     private let session: URLSession
@@ -133,13 +267,14 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private var inFlightRefreshTask: Task<AuthTokenResponse, Error>?
+    private var sessionGeneration: UInt64 = 0
 
     public init(
         baseURL: URL = NomNomAPIClient.defaultBaseURL,
-        session: URLSession = .shared,
+        session: URLSession = NomNomAPIClient.defaultSession,
         credentialStore: any SessionCredentialStore = KeychainStore()
     ) {
-        self.baseURL = baseURL
+        self.baseURL = Self.isAllowedBaseURL(baseURL) ? baseURL : Self.defaultBaseURL
         self.session = session
         self.credentialStore = credentialStore
         self.encoder = NomNomJSON.makeEncoder()
@@ -151,6 +286,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
     }
 
     public func setBaseURL(_ url: URL) {
+        guard Self.isAllowedBaseURL(url) else { return }
         baseURL = url
     }
 
@@ -175,6 +311,9 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
                 path: "/v1/auth/apple",
                 body: wireBody
             )
+        sessionGeneration &+= 1
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
         let response = ServerWireAdapter.toDomainAuthTokenResponse(wireResponse)
         try credentialStore.saveAuthSession(response)
         return response
@@ -186,28 +325,31 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         try await coalesceRefresh(afterRejectedAccessToken: nil)
     }
 
+    /// Signs out locally and performs best-effort remote session revocation (`POST /v1/auth/logout`).
+    /// Always clears local Keychain credentials and cancels any in-flight token refresh even if offline.
     public func signOut() async throws {
-        let payload = ServerWireAdapter.ServerLogoutRequest(refreshToken: credentialStore.refreshToken)
-        if let accessToken = credentialStore.accessToken, !accessToken.isEmpty {
-            _ = try await executeAuthenticatedWithRetry(
-                method: "POST",
-                path: "/v1/auth/logout",
-                queryItems: [],
-                body: payload
-            )
-        } else {
-            let request = try buildRequest(
-                method: "POST",
-                path: "/v1/auth/logout",
-                queryItems: [],
-                body: payload,
-                accessToken: nil
-            )
-            let (data, httpResponse) = try await executeRaw(request)
-            try validateStatusCode(httpResponse: httpResponse, data: data)
-        }
+        let savedAccessToken = credentialStore.accessToken
+        let savedRefreshToken = credentialStore.refreshToken
 
-        try credentialStore.clearSession()
+        sessionGeneration &+= 1
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
+
+        defer {
+            try? credentialStore.clearSession()
+        }
+        try? credentialStore.clearSession()
+
+        let payload = ServerWireAdapter.ServerLogoutRequest(refreshToken: savedRefreshToken)
+        if let request = try? buildRequest(
+            method: "POST",
+            path: "/v1/auth/logout",
+            queryItems: [],
+            body: payload,
+            accessToken: (savedAccessToken?.isEmpty == false) ? savedAccessToken : nil
+        ) {
+            _ = try? await executeRaw(request)
+        }
     }
 
     public func deleteAccount() async throws {
@@ -215,8 +357,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
     }
 
     /// Permanently deletes the account via `DELETE /v1/account`, returning the server's
-    /// Apple token revocation receipt when present (Guideline 5.1.1(v) / TN3194).
-    public func deleteAccountWithReceipt() async throws -> ServerWireAdapter.ServerAccountDeletionResponse? {
+    /// Apple token revocation receipt (Guideline 5.1.1(v) / TN3194).
+    public func deleteAccountWithReceipt() async throws -> AccountDeletionReceipt {
         let (data, httpResponse) = try await executeAuthenticatedWithRetry(
             method: "DELETE",
             path: "/v1/account",
@@ -224,7 +366,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             body: EmptyBody?.none
         )
 
-        var receipt: ServerWireAdapter.ServerAccountDeletionResponse?
+        let receipt: AccountDeletionReceipt
         if !data.isEmpty {
             let decoded = try decode(ServerWireAdapter.ServerAccountDeletionResponse.self, from: data)
             guard decoded.deleted else {
@@ -236,11 +378,44 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
                     )
                 )
             }
-            receipt = decoded
+            receipt = AccountDeletionReceipt(from: decoded)
+        } else {
+            receipt = AccountDeletionReceipt(
+                deleted: true,
+                appleTokenRevoked: false,
+                requiresManualAppleRevocation: false,
+                userID: nil
+            )
         }
 
+        sessionGeneration &+= 1
+        inFlightRefreshTask?.cancel()
+        inFlightRefreshTask = nil
         try credentialStore.clearSession()
         return receipt
+    }
+
+    // MARK: - Account Daily Targets
+
+    public func fetchDailyTargets() async throws -> DailyNutritionTargets {
+        let (wireResponse, _): (ServerWireAdapter.ServerDailyTargetsDTO, HTTPURLResponse) =
+            try await sendAuthenticated(
+                method: "GET",
+                path: "/v1/account/targets",
+                body: EmptyBody?.none
+            )
+        return ServerWireAdapter.toDomainDailyTargets(wireResponse)
+    }
+
+    public func updateDailyTargets(_ targets: DailyNutritionTargets) async throws -> DailyNutritionTargets {
+        let wireBody = ServerWireAdapter.toServerDailyTargets(targets)
+        let (wireResponse, _): (ServerWireAdapter.ServerDailyTargetsDTO, HTTPURLResponse) =
+            try await sendAuthenticated(
+                method: "PUT",
+                path: "/v1/account/targets",
+                body: wireBody
+            )
+        return ServerWireAdapter.toDomainDailyTargets(wireResponse)
     }
 
     // MARK: - Sync
@@ -315,6 +490,9 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         contentType: String,
         extraHeaders: [String: String]
     ) async throws {
+        guard Self.isAllowedBaseURL(url) else {
+            throw NomNomAPIError.invalidURL(url.absoluteString)
+        }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
@@ -328,6 +506,15 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         try validateStatusCode(httpResponse: httpResponse, data: responseData)
     }
 
+    public func completePhotoUpload(photoId: UUID) async throws {
+        _ = try await executeAuthenticatedWithRetry(
+            method: "POST",
+            path: "/v1/photos/\(photoId.uuidString.lowercased())/complete",
+            queryItems: [],
+            body: EmptyBody?.none
+        )
+    }
+
     public func photoDownloadURL(photoId: UUID) async throws -> PhotoDownloadURLResponse {
         let (wireResponse, _): (ServerWireAdapter.ServerPhotoDownloadURLResponse, HTTPURLResponse) =
             try await sendAuthenticated(
@@ -336,6 +523,32 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
                 body: EmptyBody?.none
             )
         return ServerWireAdapter.toDomainPhotoDownloadURLResponse(wireResponse)
+    }
+
+    /// Downloads raw photo bytes from a presigned R2 URL without attaching any `Authorization` header,
+    /// enforcing a 15 MB safety ceiling.
+    public func downloadPhotoData(from downloadURL: URL) async throws -> Data {
+        guard Self.isAllowedBaseURL(downloadURL) else {
+            throw NomNomAPIError.invalidURL(downloadURL.absoluteString)
+        }
+        var request = URLRequest(url: downloadURL)
+        request.httpMethod = "GET"
+
+        let (data, httpResponse) = try await executeRaw(request)
+        try validateStatusCode(httpResponse: httpResponse, data: data)
+
+        if httpResponse.expectedContentLength > Int64(Self.maxPhotoDownloadBytes)
+            || data.count > Self.maxPhotoDownloadBytes
+        {
+            throw NomNomAPIError.clientError(
+                statusCode: 413,
+                envelope: APIErrorEnvelope(
+                    code: "photo_too_large",
+                    message: "Photo exceeds maximum download size of 15 MB."
+                )
+            )
+        }
+        return data
     }
 
     // MARK: - AI Analysis
@@ -400,7 +613,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
 
     public func fetchMealShare(code: String) async throws -> MealSharePayload {
         let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleaned
+        let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) ?? cleaned
         let path = "/v1/shares/\(encoded)"
 
         let hasStoredSession = (credentialStore.accessToken?.isEmpty == false)
@@ -428,7 +641,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
 
     public func lookupBarcode(_ gtin: String) async throws -> BarcodeLookupResponse {
         let cleaned = gtin.trimmingCharacters(in: .whitespacesAndNewlines)
-        let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleaned
+        let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: Self.pathSegmentAllowed) ?? cleaned
         do {
             let (wireFood, _): (ServerWireAdapter.ServerFoodItemDTO, HTTPURLResponse) =
                 try await sendAuthenticated(
@@ -496,9 +709,14 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             throw NomNomAPIError.missingRefreshToken
         }
         let deviceId = try credentialStore.getOrCreateDeviceId()
+        let expectedGeneration = sessionGeneration
 
         let task = Task<AuthTokenResponse, Error> {
-            defer { self.inFlightRefreshTask = nil }
+            defer {
+                if self.sessionGeneration == expectedGeneration {
+                    self.inFlightRefreshTask = nil
+                }
+            }
             let wirePayload = ServerWireAdapter.ServerRefreshTokenRequest(
                 refreshToken: refreshToken,
                 deviceID: deviceId
@@ -509,6 +727,9 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
                     path: "/v1/auth/refresh",
                     body: wirePayload
                 )
+            guard self.sessionGeneration == expectedGeneration, !Task.isCancelled else {
+                throw NomNomAPIError.unauthorized(nil)
+            }
             let refreshed = ServerWireAdapter.toDomainAuthTokenResponse(wireRefreshed)
             try self.credentialStore.saveAuthSession(refreshed)
             return refreshed
@@ -625,16 +846,21 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
     }
 
     private func makeURL(path: String, queryItems: [URLQueryItem] = []) throws -> URL {
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+        guard Self.isAllowedBaseURL(baseURL),
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false)
+        else {
             throw NomNomAPIError.invalidURL(baseURL.absoluteString)
         }
-        let normalizedBase = components.path.hasSuffix("/") ? String(components.path.dropLast()) : components.path
+        let existingEncodedBase = components.percentEncodedPath
+        let normalizedBase = existingEncodedBase.hasSuffix("/")
+            ? String(existingEncodedBase.dropLast())
+            : existingEncodedBase
         let normalizedPath = path.hasPrefix("/") ? path : "/\(path)"
-        components.path = normalizedBase + normalizedPath
+        components.percentEncodedPath = normalizedBase + normalizedPath
         if !queryItems.isEmpty {
             components.queryItems = queryItems
         }
-        guard let url = components.url else {
+        guard let url = components.url, Self.isAllowedBaseURL(url) else {
             throw NomNomAPIError.invalidURL(normalizedBase + normalizedPath)
         }
         return url

@@ -1,6 +1,7 @@
 import Foundation
 import NomNomCore
 import NomNomShared
+import SQLite3
 import Testing
 
 @Suite("LocalDiaryStore (Native SQLite3 + FTS5 + Atomic Outbox)")
@@ -712,5 +713,218 @@ struct LocalDiaryStoreTests {
         #expect(persistedDirect?.isDeleted == true)
         #expect(persistedDirect?.deletedAt == deletedAt)
         #expect(persistedDirect?.photoIds.isEmpty == true)
+    }
+
+    @Test("PRAGMA user_version migrates legacy v1 schema (adding recipes.deleted_at & indexes) and supports checkpointWAL")
+    func sqliteUserVersionMigrationAndCheckpointWAL() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-migration-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let dbURL = tempDir.appendingPathComponent("legacy-v1.sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let legacyRecipe = Recipe(
+            name: "Legacy Oatmeal",
+            defaultMealType: .breakfast,
+            totalServings: 1.0,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-20T08:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-20T08:00:00Z")
+        )
+        let legacyJSON = String(decoding: try NomNomJSON.makeEncoder().encode(legacyRecipe), as: UTF8.self)
+
+        // Create a real legacy v1 database WITHOUT recipes.deleted_at and with user_version = 0.
+        var rawDB: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &rawDB) == SQLITE_OK)
+        let legacySQL = """
+        CREATE TABLE recipes (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        INSERT INTO recipes (id, name, payload_json, updated_at)
+        VALUES ('\(legacyRecipe.id.uuidString)', 'Legacy Oatmeal', '\(legacyJSON.replacingOccurrences(of: "'", with: "''"))', 1795075200);
+        PRAGMA user_version = 0;
+        """
+        #expect(sqlite3_exec(rawDB, legacySQL, nil, nil, nil) == SQLITE_OK)
+        sqlite3_close_v2(rawDB)
+
+        // Opening through LocalDiaryStore should cleanly migrate to schema v2 without losing existing recipes.
+        let store = try LocalDiaryStore(url: dbURL)
+        #expect(try await store.schemaVersion() == LocalDiaryStore.currentSchemaVersion)
+        let loaded = try await store.allRecipes()
+        #expect(loaded.map(\.id) == [legacyRecipe.id])
+
+        // Soft-deleting the migrated recipe uses the newly migrated deleted_at column.
+        try await store.deleteRecipe(id: legacyRecipe.id, at: TestFixtures.fixedDate("2026-11-28T10:00:00Z"))
+        #expect(try await store.allRecipes().isEmpty)
+        #expect(try await store.allRecipes(includeDeleted: true).count == 1)
+
+        // Passive WAL checkpoint succeeds cleanly.
+        try await store.checkpointWAL()
+    }
+
+    @Test("Recipes enqueue sync outbox on save/delete, soft-delete hides by default, and remote pulls skip pending local recipes")
+    func recipeOutboxAndRemoteConflictProtection() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let t1 = TestFixtures.fixedDate("2026-11-27T10:00:00Z")
+        let t2 = TestFixtures.fixedDate("2026-11-27T11:00:00Z")
+
+        let localRecipe = Recipe(
+            name: "Local Matcha Chia",
+            defaultMealType: .breakfast,
+            totalServings: 2.0,
+            items: [
+                MealEntryItem(
+                    displayName: "Chia Seeds",
+                    servingLabel: "4 tbsp",
+                    nutrition: NutritionSnapshot(caloriesKcal: 240, proteinG: 8, carbsG: 20, fatG: 16)
+                ),
+            ],
+            createdAt: t1,
+            updatedAt: t1
+        )
+        try await store.saveRecipe(localRecipe, enqueueSync: true)
+
+        let outboxAfterSave = try await store.pendingOutboxMutations()
+        #expect(outboxAfterSave.count == 1)
+        #expect(outboxAfterSave[0].entityType == .recipe)
+        #expect(outboxAfterSave[0].entityId == localRecipe.id)
+        #expect(outboxAfterSave[0].op == .upsert)
+        let decodedMutation = try outboxAfterSave[0].toSyncMutation()
+        if case let .recipe(payloadRecipe) = decodedMutation.payload {
+            #expect(payloadRecipe.id == localRecipe.id)
+            #expect(payloadRecipe.name == "Local Matcha Chia")
+        } else {
+            Issue.record("Expected .recipe payload in SyncMutation")
+        }
+
+        // A stale remote copy of localRecipe must be skipped while its outbox entry is pending,
+        // while a brand-new remote recipe in the same batch is applied cleanly.
+        var staleRemoteLocal = localRecipe
+        staleRemoteLocal.name = "Stale Remote Name"
+        staleRemoteLocal.syncSeq = 10
+
+        let brandNewRemote = Recipe(
+            name: "Remote Beef Pho",
+            defaultMealType: .dinner,
+            totalServings: 4.0,
+            createdAt: t2,
+            updatedAt: t2,
+            syncSeq: 11
+        )
+
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 11,
+                hasMore: false,
+                meals: [],
+                recipes: [staleRemoteLocal, brandNewRemote],
+                serverTime: t2
+            )
+        )
+
+        #expect(try await store.recipe(id: localRecipe.id)?.name == "Local Matcha Chia")
+        #expect(try await store.recipe(id: brandNewRemote.id)?.name == "Remote Beef Pho")
+
+        // Soft-deleting enqueues .delete and hides from default queries.
+        try await store.deleteRecipe(id: localRecipe.id, at: t2, enqueueSync: true)
+        #expect(try await store.recipe(id: localRecipe.id) == nil)
+        #expect(try await store.recipe(id: localRecipe.id, includeDeleted: true)?.isDeleted == true)
+        let outboxAfterDelete = try await store.pendingOutboxMutations()
+        #expect(outboxAfterDelete.count == 2)
+        #expect(outboxAfterDelete.last?.entityType == .recipe)
+        #expect(outboxAfterDelete.last?.op == .delete)
+    }
+
+    @Test("Soft-deleting a meal prunes import_fingerprints and applyImport preserves FIFO delete-before-insert outbox order")
+    func importFingerprintPruningAndOutboxFIFOOrdering() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let fp = PureSHA256.hex("mfp|2024-06-15|lunch|600.0")
+        let existingMeal = TestFixtures.makeMeal(
+            localDate: "2024-06-15",
+            eatenAt: TestFixtures.fixedDate("2024-06-15T12:00:00Z"),
+            mealType: .lunch,
+            title: "Original Imported Lunch",
+            calories: 600,
+            captureMethod: .importedMFP,
+            dedupeFingerprint: fp
+        )
+
+        try await store.applyImport(
+            mealsToInsert: [existingMeal],
+            source: CaptureMethod.importedMFP.rawValue,
+            enqueueSync: false
+        )
+        #expect(try await store.hasImportFingerprint(fp) == true)
+
+        // Soft-deleting prunes import_fingerprints so a backup restore can re-import under .skip.
+        try await store.softDeleteMeal(id: existingMeal.id, at: TestFixtures.fixedDate("2026-11-28T10:00:00Z"), enqueueSync: false)
+        #expect(try await store.hasImportFingerprint(fp) == false)
+
+        // Now test applyImport with replaceDate where historical replacement meal has updatedAt in 2024
+        // while deletedAt is in 2026: delete outbox row MUST still precede insert outbox row!
+        let toReplace = TestFixtures.makeMeal(
+            localDate: "2024-06-15",
+            eatenAt: TestFixtures.fixedDate("2024-06-15T12:00:00Z"),
+            title: "Current Meal",
+            calories: 500,
+            dedupeFingerprint: "fp-current"
+        )
+        try await store.saveMeal(toReplace, enqueueSync: false)
+
+        let historicalReplacement = TestFixtures.makeMeal(
+            localDate: "2024-06-15",
+            eatenAt: TestFixtures.fixedDate("2024-06-15T12:30:00Z"),
+            title: "Historical Backup Meal",
+            calories: 620,
+            captureMethod: .importedMFP,
+            dedupeFingerprint: "fp-historical"
+        )
+        let deleteNow = TestFixtures.fixedDate("2026-11-28T12:00:00Z")
+        try await store.applyImport(
+            mealsToInsert: [historicalReplacement],
+            mealIdsToDelete: [toReplace.id],
+            source: "nomnom_json",
+            deletedAt: deleteNow,
+            enqueueSync: true
+        )
+
+        #expect(try await store.hasImportFingerprint("fp-current") == false)
+        #expect(try await store.hasImportFingerprint("fp-historical") == true)
+
+        let outbox = try await store.pendingOutboxMutations()
+        #expect(outbox.count == 2)
+        #expect(outbox[0].op == .delete)
+        #expect(outbox[0].entityId == toReplace.id)
+        #expect(outbox[1].op == .upsert)
+        #expect(outbox[1].entityId == historicalReplacement.id)
+    }
+
+    @Test("mergeRemoteMeal preserves local imported captureMethod when legacy remote echoes manualDB")
+    func mergeRemoteMealPreservesImportedCaptureMethod() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let mfpMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Imported MFP Bowl",
+            calories: 550,
+            captureMethod: .importedMFP,
+            dedupeFingerprint: "mfp-legacy-fp"
+        )
+        try await store.saveMeal(mfpMeal, enqueueSync: false)
+
+        var legacyRemoteEcho = mfpMeal
+        legacyRemoteEcho.captureMethod = .manualDB
+        legacyRemoteEcho.dedupeFingerprint = nil
+        legacyRemoteEcho.syncSeq = 77
+        try await store.upsertRemoteMeal(legacyRemoteEcho)
+
+        let merged = try await store.meal(id: mfpMeal.id)
+        #expect(merged?.captureMethod == .importedMFP)
+        #expect(merged?.dedupeFingerprint == "mfp-legacy-fp")
+        #expect(merged?.syncSeq == 77)
     }
 }

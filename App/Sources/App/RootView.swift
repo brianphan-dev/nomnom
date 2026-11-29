@@ -20,8 +20,12 @@ public struct RootView: View {
     @State private var pendingSheetRoute: SheetRoute?
     @State private var pendingIncomingURL: URL?
 
+    private static let maxSharedMealFileBytes = 5 * 1024 * 1024
+
     @State private var selectedMealId: UUID?
     @State private var hasAppliedLaunchCameraPreference = false
+    @State private var showManualAppleRevocationDialog = false
+    @State private var lastActiveCalendarDay: String = NomNomAppStore.localDateString(for: Date())
 
     @State private var activeToast: ToastNotice?
     @State private var toastDismissTask: Task<Void, Never>?
@@ -70,6 +74,7 @@ public struct RootView: View {
             .environment(\.nnLayoutClass, layoutClass)
             .onChange(of: store.isSignedIn, initial: true) { _, isSignedIn in
                 if isSignedIn {
+                    showManualAppleRevocationDialog = false
                     syncQuickSummaryCache()
                     drainExternalHandoffs(layoutClass: layoutClass)
                     applyLaunchCameraPreferenceIfNeeded(layoutClass: layoutClass)
@@ -120,12 +125,22 @@ public struct RootView: View {
             }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active {
-                    drainExternalHandoffs(layoutClass: layoutClass)
+                    handleDidBecomeActive(layoutClass: layoutClass)
                 }
             }
             .task {
                 drainExternalHandoffs(layoutClass: layoutClass)
             }
+            .nnDialog(
+                isPresented: $showManualAppleRevocationDialog,
+                title: "Account deleted",
+                message: "Your diary and synced meals have been deleted. To finish disconnecting Sign in with Apple, open iOS Settings, tap your Apple Account, choose Sign in with Apple, select nomnom, and tap Stop Using Apple Account.",
+                actions: [
+                    NNDialogAction(label: "Done", variant: .primary) {
+                        showManualAppleRevocationDialog = false
+                    },
+                ]
+            )
         }
     }
 
@@ -349,6 +364,12 @@ public struct RootView: View {
                 onOpenImportShare: {
                     pendingSheetRoute = .importShare(code: nil, payload: nil)
                     activeSheetRoute = nil
+                },
+                onDeletedAccount: { receipt in
+                    handleAccountDeleted(receipt)
+                },
+                onSignedOut: {
+                    handleSignedOut()
                 }
             )
 
@@ -809,8 +830,29 @@ public struct RootView: View {
             }
         }
 
+        let reportedFileSize = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize)
+            ?? ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue)
+        if let reportedFileSize, reportedFileSize > Self.maxSharedMealFileBytes {
+            showToast(
+                title: "Shared meal file too large",
+                message: "Shared meal files must be 5 MB or smaller.",
+                tone: .check,
+                icon: .info
+            )
+            return
+        }
+
         do {
             let data = try Data(contentsOf: url)
+            guard data.count <= Self.maxSharedMealFileBytes else {
+                showToast(
+                    title: "Shared meal file too large",
+                    message: "Shared meal files must be 5 MB or smaller.",
+                    tone: .check,
+                    icon: .info
+                )
+                return
+            }
             let payload = try NomNomJSON.makeDecoder().decode(MealSharePayload.self, from: data)
             presentSheetOrQueue(.importShare(code: nil, payload: payload))
         } catch {
@@ -820,6 +862,47 @@ public struct RootView: View {
                 tone: .check,
                 icon: .info
             )
+        }
+    }
+
+    private func handleDidBecomeActive(layoutClass: NNLayoutClass) {
+        let today = NomNomAppStore.localDateString(for: Date())
+        let previousActiveDay = lastActiveCalendarDay
+        lastActiveCalendarDay = today
+
+        let shouldAdvanceToToday = today != previousActiveDay
+            && store.selectedLocalDate == previousActiveDay
+
+        drainExternalHandoffs(layoutClass: layoutClass)
+
+        guard store.isSignedIn else { return }
+
+        Task { @MainActor in
+            if shouldAdvanceToToday {
+                try? await store.selectDate(Date())
+            }
+            syncQuickSummaryCache()
+
+            guard store.isSignedIn, !store.isOffline else { return }
+            if store.syncStatus != .syncing {
+                _ = try? await store.syncNow()
+            }
+            await store.syncPendingPhotoUploads { photoId in
+                AppPhotoStorage.loadPhotoData(photoId: photoId)
+            }
+        }
+    }
+
+    private func handleSignedOut() {
+        LocalAppDataCleaner.clearAllLocalFilesAndCaches()
+        resetSessionPresentationState()
+    }
+
+    private func handleAccountDeleted(_ receipt: AccountDeletionReceipt) {
+        LocalAppDataCleaner.clearAllLocalFilesAndCaches()
+        resetSessionPresentationState()
+        if receipt.requiresManualAppleRevocation {
+            showManualAppleRevocationDialog = true
         }
     }
 
@@ -976,6 +1059,7 @@ public struct RootView: View {
                 ?? (try? fallbackDecoder.decode(ShareExtensionHandoffItem.self, from: data))
 
             guard let item = decodedItem else {
+                try? FileManager.default.removeItem(at: jsonURL)
                 continue
             }
 
@@ -1006,9 +1090,12 @@ public struct RootView: View {
                     continue
                 }
 
+                let compressedData = await Task.detached(priority: .userInitiated) {
+                    AppPhotoStorage.compressForArchival(photoData)
+                }.value
                 let stem = photoURL.deletingPathExtension().lastPathComponent
                 let photoId = UUID(uuidString: stem) ?? UUID()
-                attachments.append(MealPhotoAttachment(id: photoId, jpegData: photoData))
+                attachments.append(MealPhotoAttachment(id: photoId, jpegData: compressedData))
                 sourcePhotoURLs.append(photoURL)
             }
 
@@ -1069,6 +1156,21 @@ public struct RootView: View {
                 try? FileManager.default.removeItem(at: jsonURL)
                 for photoURL in sourcePhotoURLs {
                     try? FileManager.default.removeItem(at: photoURL)
+                }
+
+                if !attachments.isEmpty, store.isSignedIn, !store.isOffline {
+                    let appStore = store
+                    let mealId = meal.id
+                    let photosToUpload = attachments
+                    Task { @MainActor in
+                        for attachment in photosToUpload where !attachment.jpegData.isEmpty {
+                            try? await appStore.uploadMealPhotoToCloud(
+                                photoId: attachment.id,
+                                jpegData: attachment.jpegData,
+                                mealId: mealId
+                            )
+                        }
+                    }
                 }
             } catch {
                 PendingAIContextStorage.delete(forMealId: meal.id)

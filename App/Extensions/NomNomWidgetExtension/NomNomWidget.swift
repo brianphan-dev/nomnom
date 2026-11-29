@@ -7,7 +7,10 @@ import WidgetKit
 private enum NomNomWidgetConfig {
     static let appGroupSuiteName = "group.dev.brianphan.nomnom"
     static let summaryStorageKey = "dev.brianphan.nomnom.quickSummarySnapshot"
-    static let defaultTargetKcal = 2000
+    static let defaultTargetKcal = 2100
+    static let defaultTargetProteinG = 150
+    static let defaultTargetCarbsG = 215
+    static let defaultTargetFatG = 70
     static let widgetKind = "dev.brianphan.nomnom.daily-summary-widget"
 
     static let logMealURL: URL = {
@@ -24,9 +27,67 @@ struct WidgetSummarySnapshot: Codable, Sendable {
     let proteinG: Int
     let carbsG: Int
     let fatG: Int
+    let targetProteinG: Int?
+    let targetCarbsG: Int?
+    let targetFatG: Int?
     let mealCount: Int
     let localDate: String
     let updatedAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case kcal
+        case targetKcal
+        case proteinG
+        case carbsG
+        case fatG
+        case targetProteinG
+        case targetCarbsG
+        case targetFatG
+        case mealCount
+        case localDate
+        case updatedAt
+    }
+
+    init(
+        kcal: Int,
+        targetKcal: Int,
+        proteinG: Int,
+        carbsG: Int,
+        fatG: Int,
+        targetProteinG: Int? = nil,
+        targetCarbsG: Int? = nil,
+        targetFatG: Int? = nil,
+        mealCount: Int,
+        localDate: String,
+        updatedAt: Date
+    ) {
+        self.kcal = kcal
+        self.targetKcal = targetKcal
+        self.proteinG = proteinG
+        self.carbsG = carbsG
+        self.fatG = fatG
+        self.targetProteinG = targetProteinG
+        self.targetCarbsG = targetCarbsG
+        self.targetFatG = targetFatG
+        self.mealCount = mealCount
+        self.localDate = localDate
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.kcal = try container.decode(Int.self, forKey: .kcal)
+        self.targetKcal = try container.decode(Int.self, forKey: .targetKcal)
+        self.proteinG = try container.decode(Int.self, forKey: .proteinG)
+        self.carbsG = try container.decode(Int.self, forKey: .carbsG)
+        self.fatG = try container.decode(Int.self, forKey: .fatG)
+        self.targetProteinG = try container.decodeIfPresent(Int.self, forKey: .targetProteinG)
+        self.targetCarbsG = try container.decodeIfPresent(Int.self, forKey: .targetCarbsG)
+        self.targetFatG = try container.decodeIfPresent(Int.self, forKey: .targetFatG)
+        self.mealCount = try container.decode(Int.self, forKey: .mealCount)
+        self.localDate = try container.decode(String.self, forKey: .localDate)
+        self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+    }
 }
 
 private enum WidgetSummaryLoader {
@@ -48,6 +109,9 @@ private enum WidgetSummaryLoader {
                 proteinG: 0,
                 carbsG: 0,
                 fatG: 0,
+                targetProteinG: nil,
+                targetCarbsG: nil,
+                targetFatG: nil,
                 mealCount: 0
             )
         }
@@ -55,6 +119,9 @@ private enum WidgetSummaryLoader {
         let resolvedTarget = snapshot.targetKcal > 0
             ? snapshot.targetKcal
             : NomNomWidgetConfig.defaultTargetKcal
+        let resolvedTargetProtein = snapshot.targetProteinG.flatMap { $0 > 0 ? $0 : nil }
+        let resolvedTargetCarbs = snapshot.targetCarbsG.flatMap { $0 > 0 ? $0 : nil }
+        let resolvedTargetFat = snapshot.targetFatG.flatMap { $0 > 0 ? $0 : nil }
         let today = localDateString(for: now, timeZone: timeZone)
 
         if snapshot.localDate == today {
@@ -65,6 +132,9 @@ private enum WidgetSummaryLoader {
                 proteinG: max(snapshot.proteinG, 0),
                 carbsG: max(snapshot.carbsG, 0),
                 fatG: max(snapshot.fatG, 0),
+                targetProteinG: resolvedTargetProtein,
+                targetCarbsG: resolvedTargetCarbs,
+                targetFatG: resolvedTargetFat,
                 mealCount: max(snapshot.mealCount, 0)
             )
         }
@@ -76,6 +146,9 @@ private enum WidgetSummaryLoader {
             proteinG: 0,
             carbsG: 0,
             fatG: 0,
+            targetProteinG: resolvedTargetProtein,
+            targetCarbsG: resolvedTargetCarbs,
+            targetFatG: resolvedTargetFat,
             mealCount: 0
         )
     }
@@ -141,16 +214,22 @@ struct NomNomTimelineEntry: TimelineEntry, Sendable {
     let proteinG: Int
     let carbsG: Int
     let fatG: Int
+    let targetProteinG: Int?
+    let targetCarbsG: Int?
+    let targetFatG: Int?
     let mealCount: Int
 
     static func sample(date: Date = Date()) -> NomNomTimelineEntry {
         NomNomTimelineEntry(
             date: date,
             kcal: 1420,
-            targetKcal: 2000,
+            targetKcal: NomNomWidgetConfig.defaultTargetKcal,
             proteinG: 98,
             carbsG: 142,
             fatG: 46,
+            targetProteinG: NomNomWidgetConfig.defaultTargetProteinG,
+            targetCarbsG: NomNomWidgetConfig.defaultTargetCarbsG,
+            targetFatG: NomNomWidgetConfig.defaultTargetFatG,
             mealCount: 2
         )
     }
@@ -183,19 +262,36 @@ struct NomNomTimelineEntry: TimelineEntry, Sendable {
         mealCount == 1 ? "1 meal" : "\(mealCount) meals"
     }
 
-    // Visual reference macro targets derived calmly from daily kcal target (30% P / 40% C / 30% F).
+    private var proportionalTargetScale: Double {
+        guard targetKcal > 0 else { return 1.0 }
+        return Double(targetKcal) / Double(NomNomWidgetConfig.defaultTargetKcal)
+    }
+
+    // Use explicit macro targets when supplied by the app, otherwise scale default targets (150 / 215 / 70) by targetKcal.
     var proteinProgress: Double {
-        let ref = max(Double(targetKcal) * 0.30 / 4.0, 1)
+        let ref: Double = if let targetProteinG, targetProteinG > 0 {
+            Double(targetProteinG)
+        } else {
+            max(Double(NomNomWidgetConfig.defaultTargetProteinG) * proportionalTargetScale, 1)
+        }
         return min(max(Double(proteinG) / ref, 0), 1)
     }
 
     var carbsProgress: Double {
-        let ref = max(Double(targetKcal) * 0.40 / 4.0, 1)
+        let ref: Double = if let targetCarbsG, targetCarbsG > 0 {
+            Double(targetCarbsG)
+        } else {
+            max(Double(NomNomWidgetConfig.defaultTargetCarbsG) * proportionalTargetScale, 1)
+        }
         return min(max(Double(carbsG) / ref, 0), 1)
     }
 
     var fatProgress: Double {
-        let ref = max(Double(targetKcal) * 0.30 / 9.0, 1)
+        let ref: Double = if let targetFatG, targetFatG > 0 {
+            Double(targetFatG)
+        } else {
+            max(Double(NomNomWidgetConfig.defaultTargetFatG) * proportionalTargetScale, 1)
+        }
         return min(max(Double(fatG) / ref, 0), 1)
     }
 }
@@ -233,6 +329,9 @@ struct NomNomTimelineProvider: TimelineProvider {
             proteinG: 0,
             carbsG: 0,
             fatG: 0,
+            targetProteinG: currentEntry.targetProteinG,
+            targetCarbsG: currentEntry.targetCarbsG,
+            targetFatG: currentEntry.targetFatG,
             mealCount: 0
         )
 

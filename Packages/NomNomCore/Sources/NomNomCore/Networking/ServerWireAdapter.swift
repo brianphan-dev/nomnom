@@ -121,6 +121,10 @@ public enum ServerWireAdapter: Sendable {
         public let displayName: String?
         public let email: String?
         public let isPrivateEmail: Bool
+        public let dailyCalorieGoal: Int?
+        public let dailyProteinGoal: Int?
+        public let dailyCarbsGoal: Int?
+        public let dailyFatGoal: Int?
         public let createdAt: Date
 
         enum CodingKeys: String, CodingKey {
@@ -128,6 +132,10 @@ public enum ServerWireAdapter: Sendable {
             case displayName = "display_name"
             case email
             case isPrivateEmail = "is_private_email"
+            case dailyCalorieGoal = "daily_calorie_goal"
+            case dailyProteinGoal = "daily_protein_goal"
+            case dailyCarbsGoal = "daily_carbs_goal"
+            case dailyFatGoal = "daily_fat_goal"
             case createdAt = "created_at"
         }
 
@@ -136,13 +144,51 @@ public enum ServerWireAdapter: Sendable {
             displayName: String?,
             email: String?,
             isPrivateEmail: Bool,
+            dailyCalorieGoal: Int? = nil,
+            dailyProteinGoal: Int? = nil,
+            dailyCarbsGoal: Int? = nil,
+            dailyFatGoal: Int? = nil,
             createdAt: Date
         ) {
             self.id = id
             self.displayName = displayName
             self.email = email
             self.isPrivateEmail = isPrivateEmail
+            self.dailyCalorieGoal = dailyCalorieGoal
+            self.dailyProteinGoal = dailyProteinGoal
+            self.dailyCarbsGoal = dailyCarbsGoal
+            self.dailyFatGoal = dailyFatGoal
             self.createdAt = createdAt
+        }
+    }
+
+    public struct ServerDailyTargetsDTO: Codable, Sendable, Equatable {
+        public let caloriesKcal: Int
+        public let proteinG: Int
+        public let carbsG: Int
+        public let fatG: Int
+        public let updatedAt: Date?
+
+        enum CodingKeys: String, CodingKey {
+            case caloriesKcal = "calories_kcal"
+            case proteinG = "protein_g"
+            case carbsG = "carbs_g"
+            case fatG = "fat_g"
+            case updatedAt = "updated_at"
+        }
+
+        public init(
+            caloriesKcal: Int,
+            proteinG: Int,
+            carbsG: Int,
+            fatG: Int,
+            updatedAt: Date? = nil
+        ) {
+            self.caloriesKcal = caloriesKcal
+            self.proteinG = proteinG
+            self.carbsG = carbsG
+            self.fatG = fatG
+            self.updatedAt = updatedAt
         }
     }
 
@@ -210,10 +256,16 @@ public enum ServerWireAdapter: Sendable {
 
     public enum ServerCaptureMethod: String, Codable, Sendable, Equatable {
         case photo
+        case photoAI = "photo_ai"
         case barcode
+        case labelOCR = "label_ocr"
         case text
+        case manualAI = "manual_ai"
         case manual
+        case manualDB = "manual_db"
         case quickAdd = "quick_add"
+        case importedMFP = "imported_mfp"
+        case importedHealthKit = "imported_healthkit"
     }
 
     public enum ServerAIStatus: String, Codable, Sendable, Equatable {
@@ -276,6 +328,11 @@ public enum ServerWireAdapter: Sendable {
         public let saturatedFatG: Double?
         public let potassiumMg: Double?
         public let cholesterolMg: Double?
+        public let calciumMg: Double?
+        public let ironMg: Double?
+        public let vitaminCMg: Double?
+        public let vitaminDMcg: Double?
+        public let extraNutrients: [String: Double]?
         public let confidence: Double?
         public let ingredients: [ServerIngredientBreakdownDTO]
         public let sortOrder: Int
@@ -298,6 +355,11 @@ public enum ServerWireAdapter: Sendable {
             case saturatedFatG = "saturated_fat_g"
             case potassiumMg = "potassium_mg"
             case cholesterolMg = "cholesterol_mg"
+            case calciumMg = "calcium_mg"
+            case ironMg = "iron_mg"
+            case vitaminCMg = "vitamin_c_mg"
+            case vitaminDMcg = "vitamin_d_mcg"
+            case extraNutrients = "extra_nutrients"
             case confidence
             case ingredients
             case sortOrder = "sort_order"
@@ -321,6 +383,11 @@ public enum ServerWireAdapter: Sendable {
             saturatedFatG: Double? = nil,
             potassiumMg: Double? = nil,
             cholesterolMg: Double? = nil,
+            calciumMg: Double? = nil,
+            ironMg: Double? = nil,
+            vitaminCMg: Double? = nil,
+            vitaminDMcg: Double? = nil,
+            extraNutrients: [String: Double]? = nil,
             confidence: Double? = nil,
             ingredients: [ServerIngredientBreakdownDTO] = [],
             sortOrder: Int = 0
@@ -342,9 +409,43 @@ public enum ServerWireAdapter: Sendable {
             self.saturatedFatG = saturatedFatG
             self.potassiumMg = potassiumMg
             self.cholesterolMg = cholesterolMg
+            self.calciumMg = calciumMg
+            self.ironMg = ironMg
+            self.vitaminCMg = vitaminCMg
+            self.vitaminDMcg = vitaminDMcg
+            self.extraNutrients = extraNutrients
             self.confidence = confidence
             self.ingredients = ingredients
             self.sortOrder = sortOrder
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try c.decode(UUID.self, forKey: .id)
+            self.foodItemID = try c.decodeIfPresent(UUID.self, forKey: .foodItemID)
+            self.name = try c.decode(String.self, forKey: .name)
+            self.brand = try c.decodeIfPresent(String.self, forKey: .brand)
+            self.servingLabel = try c.decode(String.self, forKey: .servingLabel)
+            self.servingGrams = try c.decodeIfPresent(Double.self, forKey: .servingGrams)
+            self.quantity = try c.decodeIfPresent(Double.self, forKey: .quantity) ?? 1.0
+            self.calories = try c.decode(Double.self, forKey: .calories)
+            self.proteinG = try c.decode(Double.self, forKey: .proteinG)
+            self.carbsG = try c.decode(Double.self, forKey: .carbsG)
+            self.fatG = try c.decode(Double.self, forKey: .fatG)
+            self.fiberG = try c.decodeIfPresent(Double.self, forKey: .fiberG)
+            self.sugarG = try c.decodeIfPresent(Double.self, forKey: .sugarG)
+            self.sodiumMg = try c.decodeIfPresent(Double.self, forKey: .sodiumMg)
+            self.saturatedFatG = try c.decodeIfPresent(Double.self, forKey: .saturatedFatG)
+            self.potassiumMg = try c.decodeIfPresent(Double.self, forKey: .potassiumMg)
+            self.cholesterolMg = try c.decodeIfPresent(Double.self, forKey: .cholesterolMg)
+            self.calciumMg = try c.decodeIfPresent(Double.self, forKey: .calciumMg)
+            self.ironMg = try c.decodeIfPresent(Double.self, forKey: .ironMg)
+            self.vitaminCMg = try c.decodeIfPresent(Double.self, forKey: .vitaminCMg)
+            self.vitaminDMcg = try c.decodeIfPresent(Double.self, forKey: .vitaminDMcg)
+            self.extraNutrients = try c.decodeIfPresent([String: Double].self, forKey: .extraNutrients)
+            self.confidence = try c.decodeIfPresent(Double.self, forKey: .confidence)
+            self.ingredients = try c.decodeIfPresent([ServerIngredientBreakdownDTO].self, forKey: .ingredients) ?? []
+            self.sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         }
     }
 
@@ -359,6 +460,8 @@ public enum ServerWireAdapter: Sendable {
         public let title: String?
         public let notes: String?
         public let photoAssetID: UUID?
+        public let photoAssetIDs: [UUID]?
+        public let dedupeFingerprint: String?
         public let totalCalories: Double
         public let totalProteinG: Double
         public let totalCarbsG: Double
@@ -366,6 +469,12 @@ public enum ServerWireAdapter: Sendable {
         public let totalFiberG: Double?
         public let totalSugarG: Double?
         public let totalSodiumMg: Double?
+        public let totalSaturatedFatG: Double?
+        public let totalPotassiumMg: Double?
+        public let totalCalciumMg: Double?
+        public let totalIronMg: Double?
+        public let totalVitaminCMg: Double?
+        public let totalVitaminDMcg: Double?
         public let items: [ServerMealEntryItemDTO]
         public let syncSeq: Int64
         public let clientUpdatedAt: Date
@@ -384,6 +493,8 @@ public enum ServerWireAdapter: Sendable {
             case title
             case notes
             case photoAssetID = "photo_asset_id"
+            case photoAssetIDs = "photo_asset_ids"
+            case dedupeFingerprint = "dedupe_fingerprint"
             case totalCalories = "total_calories"
             case totalProteinG = "total_protein_g"
             case totalCarbsG = "total_carbs_g"
@@ -391,6 +502,12 @@ public enum ServerWireAdapter: Sendable {
             case totalFiberG = "total_fiber_g"
             case totalSugarG = "total_sugar_g"
             case totalSodiumMg = "total_sodium_mg"
+            case totalSaturatedFatG = "total_saturated_fat_g"
+            case totalPotassiumMg = "total_potassium_mg"
+            case totalCalciumMg = "total_calcium_mg"
+            case totalIronMg = "total_iron_mg"
+            case totalVitaminCMg = "total_vitamin_c_mg"
+            case totalVitaminDMcg = "total_vitamin_d_mcg"
             case items
             case syncSeq = "sync_seq"
             case clientUpdatedAt = "client_updated_at"
@@ -410,6 +527,8 @@ public enum ServerWireAdapter: Sendable {
             title: String? = nil,
             notes: String? = nil,
             photoAssetID: UUID? = nil,
+            photoAssetIDs: [UUID]? = nil,
+            dedupeFingerprint: String? = nil,
             totalCalories: Double,
             totalProteinG: Double,
             totalCarbsG: Double,
@@ -417,6 +536,12 @@ public enum ServerWireAdapter: Sendable {
             totalFiberG: Double? = nil,
             totalSugarG: Double? = nil,
             totalSodiumMg: Double? = nil,
+            totalSaturatedFatG: Double? = nil,
+            totalPotassiumMg: Double? = nil,
+            totalCalciumMg: Double? = nil,
+            totalIronMg: Double? = nil,
+            totalVitaminCMg: Double? = nil,
+            totalVitaminDMcg: Double? = nil,
             items: [ServerMealEntryItemDTO] = [],
             syncSeq: Int64 = 0,
             clientUpdatedAt: Date = Date(),
@@ -434,6 +559,8 @@ public enum ServerWireAdapter: Sendable {
             self.title = title
             self.notes = notes
             self.photoAssetID = photoAssetID
+            self.photoAssetIDs = photoAssetIDs
+            self.dedupeFingerprint = dedupeFingerprint
             self.totalCalories = totalCalories
             self.totalProteinG = totalProteinG
             self.totalCarbsG = totalCarbsG
@@ -441,11 +568,112 @@ public enum ServerWireAdapter: Sendable {
             self.totalFiberG = totalFiberG
             self.totalSugarG = totalSugarG
             self.totalSodiumMg = totalSodiumMg
+            self.totalSaturatedFatG = totalSaturatedFatG
+            self.totalPotassiumMg = totalPotassiumMg
+            self.totalCalciumMg = totalCalciumMg
+            self.totalIronMg = totalIronMg
+            self.totalVitaminCMg = totalVitaminCMg
+            self.totalVitaminDMcg = totalVitaminDMcg
             self.items = items
             self.syncSeq = syncSeq
             self.clientUpdatedAt = clientUpdatedAt
             self.createdAt = createdAt
             self.updatedAt = updatedAt
+            self.deletedAt = deletedAt
+        }
+    }
+
+    public struct ServerRecipeRecordDTO: Codable, Sendable, Equatable {
+        public let id: UUID
+        public let name: String
+        public let defaultMealType: MealType
+        public let totalServings: Double
+        public let notes: String?
+        public let photoAssetID: UUID?
+        public let items: [ServerMealEntryItemDTO]
+        public let syncSeq: Int64
+        public let createdAt: Date
+        public let updatedAt: Date
+        public let deletedAt: Date?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case name
+            case defaultMealType = "default_meal_type"
+            case totalServings = "total_servings"
+            case notes
+            case photoAssetID = "photo_asset_id"
+            case items
+            case syncSeq = "sync_seq"
+            case createdAt = "created_at"
+            case updatedAt = "updated_at"
+            case deletedAt = "deleted_at"
+        }
+
+        public init(
+            id: UUID = UUID(),
+            name: String,
+            defaultMealType: MealType = .lunch,
+            totalServings: Double = 1.0,
+            notes: String? = nil,
+            photoAssetID: UUID? = nil,
+            items: [ServerMealEntryItemDTO] = [],
+            syncSeq: Int64 = 0,
+            createdAt: Date = Date(),
+            updatedAt: Date = Date(),
+            deletedAt: Date? = nil
+        ) {
+            self.id = id
+            self.name = name
+            self.defaultMealType = defaultMealType
+            self.totalServings = totalServings
+            self.notes = notes
+            self.photoAssetID = photoAssetID
+            self.items = items
+            self.syncSeq = syncSeq
+            self.createdAt = createdAt
+            self.updatedAt = updatedAt
+            self.deletedAt = deletedAt
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.id = try c.decode(UUID.self, forKey: .id)
+            self.name = try c.decode(String.self, forKey: .name)
+            self.defaultMealType = try c.decodeIfPresent(MealType.self, forKey: .defaultMealType) ?? .lunch
+            self.totalServings = try c.decodeIfPresent(Double.self, forKey: .totalServings) ?? 1.0
+            self.notes = try c.decodeIfPresent(String.self, forKey: .notes)
+            self.photoAssetID = try c.decodeIfPresent(UUID.self, forKey: .photoAssetID)
+            self.items = try c.decodeIfPresent([ServerMealEntryItemDTO].self, forKey: .items) ?? []
+            self.syncSeq = try c.decodeIfPresent(Int64.self, forKey: .syncSeq) ?? 0
+            self.createdAt = try c.decode(Date.self, forKey: .createdAt)
+            self.updatedAt = try c.decode(Date.self, forKey: .updatedAt)
+            self.deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+        }
+    }
+
+    public struct ServerRecipeMutationDTO: Codable, Sendable, Equatable {
+        public let op: SyncMutationOp
+        public let recipeID: UUID
+        public let recipe: ServerRecipeRecordDTO?
+        public let deletedAt: Date?
+
+        enum CodingKeys: String, CodingKey {
+            case op
+            case recipeID = "recipe_id"
+            case recipe
+            case deletedAt = "deleted_at"
+        }
+
+        public init(
+            op: SyncMutationOp,
+            recipeID: UUID,
+            recipe: ServerRecipeRecordDTO? = nil,
+            deletedAt: Date? = nil
+        ) {
+            self.op = op
+            self.recipeID = recipeID
+            self.recipe = recipe
             self.deletedAt = deletedAt
         }
     }
@@ -479,15 +707,29 @@ public enum ServerWireAdapter: Sendable {
     public struct ServerSyncPushRequest: Codable, Sendable, Equatable {
         public let idempotencyKey: String
         public let mutations: [ServerSyncMutationDTO]
+        public let recipeMutations: [ServerRecipeMutationDTO]?
 
         enum CodingKeys: String, CodingKey {
             case idempotencyKey = "idempotency_key"
             case mutations
+            case recipeMutations = "recipe_mutations"
         }
 
-        public init(idempotencyKey: String, mutations: [ServerSyncMutationDTO]) {
+        public init(
+            idempotencyKey: String,
+            mutations: [ServerSyncMutationDTO] = [],
+            recipeMutations: [ServerRecipeMutationDTO]? = nil
+        ) {
             self.idempotencyKey = idempotencyKey
             self.mutations = mutations
+            self.recipeMutations = recipeMutations
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
+            self.mutations = try c.decodeIfPresent([ServerSyncMutationDTO].self, forKey: .mutations) ?? []
+            self.recipeMutations = try c.decodeIfPresent([ServerRecipeMutationDTO].self, forKey: .recipeMutations)
         }
     }
 
@@ -496,59 +738,96 @@ public enum ServerWireAdapter: Sendable {
         public let appliedCount: Int
         public let latestSyncSeq: Int64
         public let meals: [ServerMealRecordDTO]
+        public let recipes: [ServerRecipeRecordDTO]?
 
         enum CodingKeys: String, CodingKey {
             case idempotencyKey = "idempotency_key"
             case appliedCount = "applied_count"
             case latestSyncSeq = "latest_sync_seq"
             case meals
+            case recipes
         }
 
         public init(
             idempotencyKey: String,
             appliedCount: Int,
             latestSyncSeq: Int64,
-            meals: [ServerMealRecordDTO]
+            meals: [ServerMealRecordDTO] = [],
+            recipes: [ServerRecipeRecordDTO]? = nil
         ) {
             self.idempotencyKey = idempotencyKey
             self.appliedCount = appliedCount
             self.latestSyncSeq = latestSyncSeq
             self.meals = meals
+            self.recipes = recipes
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.idempotencyKey = try c.decode(String.self, forKey: .idempotencyKey)
+            self.appliedCount = try c.decode(Int.self, forKey: .appliedCount)
+            self.latestSyncSeq = try c.decode(Int64.self, forKey: .latestSyncSeq)
+            self.meals = try c.decodeIfPresent([ServerMealRecordDTO].self, forKey: .meals) ?? []
+            self.recipes = try c.decodeIfPresent([ServerRecipeRecordDTO].self, forKey: .recipes)
         }
     }
 
     public struct ServerSyncChangesResponse: Codable, Sendable, Equatable {
         public let changes: [ServerMealRecordDTO]
+        public let recipeChanges: [ServerRecipeRecordDTO]?
         public let nextSeq: Int64
         public let hasMore: Bool
 
         enum CodingKeys: String, CodingKey {
             case changes
+            case recipeChanges = "recipe_changes"
             case nextSeq = "next_seq"
             case hasMore = "has_more"
         }
 
-        public init(changes: [ServerMealRecordDTO], nextSeq: Int64, hasMore: Bool) {
+        public init(
+            changes: [ServerMealRecordDTO] = [],
+            recipeChanges: [ServerRecipeRecordDTO]? = nil,
+            nextSeq: Int64,
+            hasMore: Bool
+        ) {
             self.changes = changes
+            self.recipeChanges = recipeChanges
             self.nextSeq = nextSeq
             self.hasMore = hasMore
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.changes = try c.decodeIfPresent([ServerMealRecordDTO].self, forKey: .changes) ?? []
+            self.recipeChanges = try c.decodeIfPresent([ServerRecipeRecordDTO].self, forKey: .recipeChanges)
+            self.nextSeq = try c.decode(Int64.self, forKey: .nextSeq)
+            self.hasMore = try c.decode(Bool.self, forKey: .hasMore)
         }
     }
 
     // MARK: - Photos Wire Models
 
     public struct ServerPhotoPresignUploadRequest: Codable, Sendable, Equatable {
+        public let photoID: UUID?
         public let sha256Hash: String
         public let contentType: String?
         public let byteSize: Int64?
 
         enum CodingKeys: String, CodingKey {
+            case photoID = "photo_id"
             case sha256Hash = "sha256_hash"
             case contentType = "content_type"
             case byteSize = "byte_size"
         }
 
-        public init(sha256Hash: String, contentType: String? = "image/heic", byteSize: Int64? = nil) {
+        public init(
+            photoID: UUID? = nil,
+            sha256Hash: String,
+            contentType: String? = "image/heic",
+            byteSize: Int64? = nil
+        ) {
+            self.photoID = photoID
             self.sha256Hash = sha256Hash
             self.contentType = contentType
             self.byteSize = byteSize
@@ -1331,6 +1610,10 @@ public enum ServerWireAdapter: Sendable {
             email: wire.user.email,
             isPrivateEmail: wire.user.isPrivateEmail,
             linkedProviders: [.apple],
+            dailyCalorieTarget: wire.user.dailyCalorieGoal,
+            dailyProteinTargetG: wire.user.dailyProteinGoal,
+            dailyCarbsTargetG: wire.user.dailyCarbsGoal,
+            dailyFatTargetG: wire.user.dailyFatGoal,
             createdAt: wire.user.createdAt,
             updatedAt: wire.user.createdAt
         )
@@ -1343,31 +1626,61 @@ public enum ServerWireAdapter: Sendable {
         )
     }
 
+    public static func toServerDailyTargets(_ targets: DailyNutritionTargets) -> ServerDailyTargetsDTO {
+        ServerDailyTargetsDTO(
+            caloriesKcal: targets.caloriesKcal,
+            proteinG: targets.proteinG,
+            carbsG: targets.carbsG,
+            fatG: targets.fatG
+        )
+    }
+
+    public static func toDomainDailyTargets(_ wire: ServerDailyTargetsDTO) -> DailyNutritionTargets {
+        DailyNutritionTargets(
+            caloriesKcal: wire.caloriesKcal,
+            proteinG: wire.proteinG,
+            carbsG: wire.carbsG,
+            fatG: wire.fatG
+        )
+    }
+
     // MARK: - Sync Mapping
 
     public static func toServerCaptureMethod(_ method: CaptureMethod) -> ServerCaptureMethod {
         switch method {
         case .photoAI:
-            return .photo
+            return .photoAI
         case .barcode:
             return .barcode
+        case .labelOCR:
+            return .labelOCR
         case .manualAI:
-            return .text
-        case .manualDB, .labelOCR, .importedMFP, .importedHealthKit:
-            return .manual
+            return .manualAI
+        case .manualDB:
+            return .manualDB
+        case .importedMFP:
+            return .importedMFP
+        case .importedHealthKit:
+            return .importedHealthKit
         }
     }
 
     public static func toDomainCaptureMethod(_ method: ServerCaptureMethod) -> CaptureMethod {
         switch method {
-        case .photo:
+        case .photo, .photoAI:
             return .photoAI
         case .barcode:
             return .barcode
-        case .text:
+        case .labelOCR:
+            return .labelOCR
+        case .text, .manualAI:
             return .manualAI
-        case .manual, .quickAdd:
+        case .manual, .manualDB, .quickAdd:
             return .manualDB
+        case .importedMFP:
+            return .importedMFP
+        case .importedHealthKit:
+            return .importedHealthKit
         }
     }
 
@@ -1429,6 +1742,7 @@ public enum ServerWireAdapter: Sendable {
 
     public static func toServerMealItem(_ item: MealEntryItem, sortOrder: Int) -> ServerMealEntryItemDTO {
         let effective = item.effectiveNutrition
+        let nonEmptyExtras = effective.extraNutrients.flatMap { $0.isEmpty ? nil : $0 }
         return ServerMealEntryItemDTO(
             id: item.id,
             foodItemID: item.foodItemId,
@@ -1446,15 +1760,23 @@ public enum ServerWireAdapter: Sendable {
             sodiumMg: effective.sodiumMg,
             saturatedFatG: effective.saturatedFatG,
             potassiumMg: effective.potassiumMg,
-            cholesterolMg: effective.extraNutrients?["cholesterol_mg"],
+            cholesterolMg: nonEmptyExtras?["cholesterol_mg"],
+            calciumMg: effective.calciumMg,
+            ironMg: effective.ironMg,
+            vitaminCMg: effective.vitaminCMg,
+            vitaminDMcg: effective.vitaminDMcg,
+            extraNutrients: nonEmptyExtras,
             confidence: item.confidence,
             ingredients: item.ingredients.filter(\.isIncluded).map(toServerIngredient),
             sortOrder: sortOrder
         )
     }
 
-    public static func toDomainMealItem(_ wire: ServerMealEntryItemDTO, mealId: UUID) -> MealEntryItem {
-        let extras: [String: Double]? = wire.cholesterolMg.map { ["cholesterol_mg": $0] }
+    public static func toDomainMealItem(_ wire: ServerMealEntryItemDTO, mealId: UUID?) -> MealEntryItem {
+        var mergedExtras = wire.extraNutrients ?? [:]
+        if let cholesterolMg = wire.cholesterolMg, mergedExtras["cholesterol_mg"] == nil {
+            mergedExtras["cholesterol_mg"] = cholesterolMg
+        }
         let nutrition = NutritionSnapshot(
             caloriesKcal: wire.calories,
             proteinG: wire.proteinG,
@@ -1465,7 +1787,11 @@ public enum ServerWireAdapter: Sendable {
             saturatedFatG: wire.saturatedFatG,
             sodiumMg: wire.sodiumMg,
             potassiumMg: wire.potassiumMg,
-            extraNutrients: extras
+            calciumMg: wire.calciumMg,
+            ironMg: wire.ironMg,
+            vitaminCMg: wire.vitaminCMg,
+            vitaminDMcg: wire.vitaminDMcg,
+            extraNutrients: mergedExtras.isEmpty ? nil : mergedExtras
         )
 
         return MealEntryItem(
@@ -1500,6 +1826,8 @@ public enum ServerWireAdapter: Sendable {
             title: meal.title,
             notes: meal.notes,
             photoAssetID: meal.photoIds.first,
+            photoAssetIDs: meal.photoIds,
+            dedupeFingerprint: meal.dedupeFingerprint,
             totalCalories: totals.caloriesKcal,
             totalProteinG: totals.proteinG,
             totalCarbsG: totals.carbsG,
@@ -1507,6 +1835,12 @@ public enum ServerWireAdapter: Sendable {
             totalFiberG: totals.fiberG,
             totalSugarG: totals.sugarG,
             totalSodiumMg: totals.sodiumMg,
+            totalSaturatedFatG: totals.saturatedFatG,
+            totalPotassiumMg: totals.potassiumMg,
+            totalCalciumMg: totals.calciumMg,
+            totalIronMg: totals.ironMg,
+            totalVitaminCMg: totals.vitaminCMg,
+            totalVitaminDMcg: totals.vitaminDMcg,
             items: serverItems,
             syncSeq: meal.syncSeq ?? 0,
             clientUpdatedAt: meal.updatedAt,
@@ -1543,10 +1877,25 @@ public enum ServerWireAdapter: Sendable {
                         fatG: wire.totalFatG,
                         fiberG: wire.totalFiberG,
                         sugarG: wire.totalSugarG,
-                        sodiumMg: wire.totalSodiumMg
+                        saturatedFatG: wire.totalSaturatedFatG,
+                        sodiumMg: wire.totalSodiumMg,
+                        potassiumMg: wire.totalPotassiumMg,
+                        calciumMg: wire.totalCalciumMg,
+                        ironMg: wire.totalIronMg,
+                        vitaminCMg: wire.totalVitaminCMg,
+                        vitaminDMcg: wire.totalVitaminDMcg
                     )
                 ),
             ]
+        }
+
+        let resolvedPhotoIds: [UUID]
+        if let assetIDs = wire.photoAssetIDs, !assetIDs.isEmpty {
+            resolvedPhotoIds = assetIDs
+        } else if let singlePhotoID = wire.photoAssetID {
+            resolvedPhotoIds = [singlePhotoID]
+        } else {
+            resolvedPhotoIds = []
         }
 
         return Meal(
@@ -1559,22 +1908,63 @@ public enum ServerWireAdapter: Sendable {
             notes: wire.notes,
             captureMethod: toDomainCaptureMethod(wire.captureMethod),
             aiStatus: toDomainAIStatus(wire.aiStatus),
+            dedupeFingerprint: wire.dedupeFingerprint,
             syncSeq: wire.syncSeq,
             items: domainItems,
-            photoIds: wire.photoAssetID.map { [$0] } ?? [],
+            photoIds: resolvedPhotoIds,
             createdAt: wire.createdAt,
             updatedAt: wire.updatedAt,
             deletedAt: wire.deletedAt
         )
     }
 
-    /// Builds a deterministic server `POST /v1/sync/push` request for meal mutations in a batch.
-    /// Returns `nil` when the batch contains no meal mutations (e.g., local-only non-meal records).
+    public static func toServerRecipeRecord(_ recipe: Recipe) -> ServerRecipeRecordDTO {
+        let serverItems = recipe.items.enumerated().map { index, item in
+            toServerMealItem(item, sortOrder: index)
+        }
+        return ServerRecipeRecordDTO(
+            id: recipe.id,
+            name: recipe.name,
+            defaultMealType: recipe.defaultMealType,
+            totalServings: recipe.totalServings,
+            notes: recipe.notes,
+            photoAssetID: recipe.photoAssetId,
+            items: serverItems,
+            syncSeq: recipe.syncSeq ?? 0,
+            createdAt: recipe.createdAt,
+            updatedAt: recipe.updatedAt,
+            deletedAt: recipe.deletedAt
+        )
+    }
+
+    public static func toDomainRecipe(_ wire: ServerRecipeRecordDTO) -> Recipe {
+        let domainItems = wire.items
+            .sorted { $0.sortOrder < $1.sortOrder }
+            .map { toDomainMealItem($0, mealId: nil) }
+        return Recipe(
+            id: wire.id,
+            name: wire.name,
+            defaultMealType: wire.defaultMealType,
+            totalServings: wire.totalServings,
+            notes: wire.notes,
+            photoAssetId: wire.photoAssetID,
+            items: domainItems,
+            createdAt: wire.createdAt,
+            updatedAt: wire.updatedAt,
+            syncSeq: wire.syncSeq,
+            deletedAt: wire.deletedAt
+        )
+    }
+
+    /// Builds a deterministic server `POST /v1/sync/push` request for meal and recipe mutations in a batch.
+    /// Returns `nil` when the batch contains neither meal nor recipe mutations (e.g., local-only non-synced records).
     public static func toServerSyncPushRequest(_ request: SyncPushRequest) -> ServerSyncPushRequest? {
         let mealMutations = request.mutations.filter { $0.entityType == .meal }
-        guard !mealMutations.isEmpty else { return nil }
+        let recipeMutations = request.mutations.filter { $0.entityType == .recipe }
+        guard !mealMutations.isEmpty || !recipeMutations.isEmpty else { return nil }
 
-        let keyMaterial = "push|\(request.deviceId)|" + mealMutations.map { $0.mutationId.uuidString.lowercased() }.joined(separator: ",")
+        let pushedMutations = request.mutations.filter { $0.entityType == .meal || $0.entityType == .recipe }
+        let keyMaterial = "push|\(request.deviceId)|" + pushedMutations.map { $0.mutationId.uuidString.lowercased() }.joined(separator: ",")
         let idempotencyKey = PureSHA256.hex(keyMaterial)
 
         let wireMutations: [ServerSyncMutationDTO] = mealMutations.map { mutation in
@@ -1604,9 +1994,37 @@ public enum ServerWireAdapter: Sendable {
             }
         }
 
+        let wireRecipeMutations: [ServerRecipeMutationDTO] = recipeMutations.map { mutation in
+            switch mutation.op {
+            case .upsert:
+                if case let .recipe(recipe) = mutation.payload {
+                    return ServerRecipeMutationDTO(
+                        op: .upsert,
+                        recipeID: recipe.id,
+                        recipe: toServerRecipeRecord(recipe),
+                        deletedAt: recipe.deletedAt
+                    )
+                }
+                return ServerRecipeMutationDTO(
+                    op: .upsert,
+                    recipeID: mutation.entityId,
+                    recipe: nil,
+                    deletedAt: nil
+                )
+            case .delete:
+                return ServerRecipeMutationDTO(
+                    op: .delete,
+                    recipeID: mutation.entityId,
+                    recipe: nil,
+                    deletedAt: mutation.clientUpdatedAt
+                )
+            }
+        }
+
         return ServerSyncPushRequest(
             idempotencyKey: idempotencyKey,
-            mutations: wireMutations
+            mutations: wireMutations,
+            recipeMutations: wireRecipeMutations.isEmpty ? nil : wireRecipeMutations
         )
     }
 
@@ -1615,17 +2033,20 @@ public enum ServerWireAdapter: Sendable {
         originalMutations: [SyncMutation],
         now: Date = Date()
     ) -> SyncPushResponse {
-        let mealSeqById = Dictionary(
+        var seqById = Dictionary(
             wire.meals.map { ($0.id, $0.syncSeq) },
             uniquingKeysWith: max
         )
+        for recipe in wire.recipes ?? [] {
+            seqById[recipe.id] = max(seqById[recipe.id] ?? 0, recipe.syncSeq)
+        }
         let acks = originalMutations.map { mutation in
             SyncMutationAck(
                 mutationId: mutation.mutationId,
                 entityType: mutation.entityType,
                 entityId: mutation.entityId,
                 status: .applied,
-                syncSeq: mealSeqById[mutation.entityId] ?? wire.latestSyncSeq
+                syncSeq: seqById[mutation.entityId] ?? wire.latestSyncSeq
             )
         }
         return SyncPushResponse(
@@ -1648,6 +2069,7 @@ public enum ServerWireAdapter: Sendable {
             meals: wire.changes.map(toDomainMeal),
             foodItems: [],
             photoAssets: [],
+            recipes: (wire.recipeChanges ?? []).map(toDomainRecipe),
             serverTime: now
         )
     }
@@ -1656,6 +2078,7 @@ public enum ServerWireAdapter: Sendable {
 
     public static func toServerPresignUploadRequest(_ request: PresignUploadRequest) -> ServerPhotoPresignUploadRequest {
         ServerPhotoPresignUploadRequest(
+            photoID: request.photoId,
             sha256Hash: request.sha256Hash,
             contentType: request.mimeType,
             byteSize: request.byteSize

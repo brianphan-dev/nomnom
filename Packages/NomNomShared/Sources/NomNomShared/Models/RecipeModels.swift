@@ -102,8 +102,10 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
     public var notes: String?
     public var photoAssetId: UUID?
     public var items: [MealEntryItem]
+    public var syncSeq: Int64?
     public var createdAt: Date
     public var updatedAt: Date
+    public var deletedAt: Date?
 
     public init(
         id: UUID = UUID(),
@@ -114,7 +116,9 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
         photoAssetId: UUID? = nil,
         items: [MealEntryItem] = [],
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        syncSeq: Int64? = nil,
+        deletedAt: Date? = nil
     ) {
         self.id = id
         self.name = name
@@ -123,8 +127,10 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.notes = notes
         self.photoAssetId = photoAssetId
         self.items = items
+        self.syncSeq = syncSeq
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
     }
 
     public init(
@@ -136,7 +142,9 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
         photoAssetId: UUID? = nil,
         ingredients: [RecipeIngredient],
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        syncSeq: Int64? = nil,
+        deletedAt: Date? = nil
     ) {
         self.init(
             id: id,
@@ -147,7 +155,9 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
             photoAssetId: photoAssetId,
             items: ingredients.map { $0.toMealEntryItem(id: $0.id, mealId: nil, scale: 1.0) },
             createdAt: createdAt,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            syncSeq: syncSeq,
+            deletedAt: deletedAt
         )
     }
 
@@ -159,8 +169,10 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
         case notes
         case photoAssetId = "photo_asset_id"
         case items
+        case syncSeq = "sync_seq"
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+        case deletedAt = "deleted_at"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -172,8 +184,15 @@ public struct Recipe: Codable, Sendable, Equatable, Hashable, Identifiable {
         self.notes = try container.decodeIfPresent(String.self, forKey: .notes)
         self.photoAssetId = try container.decodeIfPresent(UUID.self, forKey: .photoAssetId)
         self.items = try container.decodeIfPresent([MealEntryItem].self, forKey: .items) ?? []
+        self.syncSeq = try container.decodeIfPresent(Int64.self, forKey: .syncSeq)
         self.createdAt = try container.decode(Date.self, forKey: .createdAt)
         self.updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        self.deletedAt = try container.decodeIfPresent(Date.self, forKey: .deletedAt)
+    }
+
+    /// Convenience tombstone flag.
+    public var isDeleted: Bool {
+        deletedAt != nil
     }
 
     /// Flattened ingredient views derived from `items`.

@@ -48,10 +48,24 @@ struct MyFitnessPalParserTests {
         #expect(breakfast.nutrition.fiberG == 7.5)
         #expect(breakfast.nutrition.sugarG == 12.0)
         #expect(breakfast.nutrition.sodiumMg == 420.0)
+        // Official MFP CSV Calcium / Iron / Vitamin C headers without (mg) are % Daily Value -> converted to mg
+        #expect(breakfast.nutrition.vitaminCMg == 13.5) // 15% * 0.9 mg
+        #expect(breakfast.nutrition.calciumMg == 260.0) // 20% * 13.0 mg
+        #expect(breakfast.nutrition.ironMg == 2.16) // 12% * 0.18 mg
+        // Extra nutrients preserved instead of dropped
+        #expect(breakfast.nutrition.extraNutrients?["polyunsaturated_fat_g"] == 2.1)
+        #expect(breakfast.nutrition.extraNutrients?["monounsaturated_fat_g"] == 5.0)
+        #expect(breakfast.nutrition.extraNutrients?["trans_fat_g"] == 0.0)
+        #expect(breakfast.nutrition.extraNutrients?["cholesterol_mg"] == 185.0)
+        #expect(breakfast.nutrition.extraNutrients?["vitamin_a_dv_pct"] == 10.0)
         #expect(breakfast.note == "Oats, berries, and \"extra\" whey")
+        #expect(result.detectedColumns.contains("Polyunsaturated Fat"))
+        #expect(result.detectedColumns.contains("Cholesterol"))
+        #expect(result.detectedColumns.contains("Vitamin A"))
+        #expect(result.detectedColumns.contains("Note"))
 
-        // Deterministic fingerprint check
-        let expectedHash = PureSHA256.hex("mfp|2026-11-20|breakfast|485.5|36.8|52.0|14.2")
+        // Deterministic fingerprint check including normalized rawMealName
+        let expectedHash = PureSHA256.hex("mfp|2026-11-20|breakfast|breakfast|485.5|36.8|52.0|14.2")
         #expect(breakfast.fingerprint == expectedHash)
 
         // Comma-formatted calorie number + Snacks -> .snack + multiline note
@@ -235,5 +249,160 @@ struct MyFitnessPalParserTests {
         #expect(replaceResult.skippedCount == 0)
         // Replaces both active meals on 2026-11-20, leaves 2026-11-19 untouched, ignores already-deleted 2026-11-21 meal.
         #expect(Set(replaceResult.mealIdsToDelete) == Set([existingBreakfast.id, existingSameDayOtherMeal.id]))
+    }
+
+    @Test("Converts MFP % DV micronutrients to mg while preserving explicit (mg) headers without double conversion")
+    func micronutrientDVConversionVsExplicitMg() throws {
+        let dvCSV = """
+        Date,Meal,Calories,Fat (g),Carbohydrates (g),Protein (g),Calcium,Iron,Vitamin C
+        2026-11-20,Breakfast,400,10,50,30,25,50,100
+        """
+        let dvResult = try MyFitnessPalParser.parse(csv: dvCSV)
+        #expect(dvResult.warnings.isEmpty)
+        let dvRow = try #require(dvResult.rows.first)
+        #expect(dvRow.nutrition.calciumMg == 325.0) // 25 * 13.0
+        #expect(dvRow.nutrition.ironMg == 9.0) // 50 * 0.18
+        #expect(dvRow.nutrition.vitaminCMg == 90.0) // 100 * 0.9
+
+        let mgCSV = """
+        Date,Meal,Calories,Fat (g),Carbohydrates (g),Protein (g),Calcium (mg),Iron (mg),Vitamin C (mg)
+        2026-11-20,Breakfast,400,10,50,30,325,9.0,90
+        """
+        let mgResult = try MyFitnessPalParser.parse(csv: mgCSV)
+        #expect(mgResult.warnings.isEmpty)
+        let mgRow = try #require(mgResult.rows.first)
+        #expect(mgRow.nutrition.calciumMg == 325.0)
+        #expect(mgRow.nutrition.ironMg == 9.0)
+        #expect(mgRow.nutrition.vitaminCMg == 90.0)
+    }
+
+    @Test("Custom MFP meal slots produce distinct fingerprints even when macros are identical")
+    func customMealSlotsDoNotCollide() throws {
+        let csv = """
+        Date,Meal,Calories,Fat (g),Carbohydrates (g),Protein (g)
+        2026-11-20,Meal 1,350,10,30,35
+        2026-11-20,Meal 4,350,10,30,35
+        2026-11-20,Pre-Workout,220,2,30,20
+        2026-11-20,Post-Workout,220,2,30,20
+        """
+        let parsed = try MyFitnessPalParser.parse(csv: csv)
+        #expect(parsed.rows.count == 4)
+        #expect(Set(parsed.rows.map(\.fingerprint)).count == 4)
+        #expect(parsed.rows[0].fingerprint != parsed.rows[1].fingerprint)
+        #expect(parsed.rows[2].fingerprint != parsed.rows[3].fingerprint)
+
+        let reconciled = MyFitnessPalParser.reconcile(
+            importedRows: parsed.rows,
+            existingMeals: [],
+            policy: .skip,
+            timezoneId: "UTC"
+        )
+        #expect(reconciled.importedCount == 4)
+        #expect(reconciled.skippedCount == 0)
+
+        // Re-importing the exact same CSV skips all 4 cleanly
+        let reimport = MyFitnessPalParser.reconcile(
+            importedRows: parsed.rows,
+            existingMeals: reconciled.mealsToInsert,
+            policy: .skip,
+            timezoneId: "UTC"
+        )
+        #expect(reimport.importedCount == 0)
+        #expect(reimport.skippedCount == 4)
+    }
+
+    @Test("Parses optional Time column to exact :00 timestamps and falls back to :59 assumed intervals when missing")
+    func timeColumnAndAssumedIntervalTimestamps() throws {
+        let csv = """
+        Date,Time,Meal,Calories,Fat (g),Carbohydrates (g),Protein (g)
+        2026-11-20,8:15 AM,Breakfast,450,14,50,30
+        2026-11-20,12:30 PM,Lunch,650,20,70,45
+        2026-11-20,14:05,Snacks,200,6,25,12
+        2026-11-20,08:15:45,Pre-Workout,180,2,22,18
+        2026-11-20,,Breakfast,400,10,50,28
+        2026-11-20,,Lunch,600,18,65,42
+        2026-11-20,,Dinner,750,25,75,55
+        2026-11-20,,Morning Snack,150,5,18,8
+        2026-11-20,,Snacks,190,7,20,10
+        2026-11-20,,Meal 5,260,8,28,20
+        2026-11-20,not-a-time,Meal 1,300,10,30,22
+        """
+
+        let parsed = try MyFitnessPalParser.parse(csv: csv)
+        #expect(parsed.rows.count == 11)
+        #expect(parsed.warnings.count == 1)
+        #expect(parsed.detectedColumns.contains("Time"))
+
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = TimeZone(identifier: "America/Los_Angeles")!
+        calendar.timeZone = tz
+
+        func hms(_ row: ParsedMyFitnessPalRow) -> (Int, Int, Int) {
+            let meal = row.toMeal(timezoneId: tz.identifier)
+            let comps = calendar.dateComponents([.hour, .minute, .second], from: meal.eatenAt)
+            return (comps.hour ?? -1, comps.minute ?? -1, comps.second ?? -1)
+        }
+
+        // Explicit times -> exact clock time with :00 seconds
+        #expect(hms(parsed.rows[0]) == (8, 15, 0))
+        #expect(hms(parsed.rows[1]) == (12, 30, 0))
+        #expect(hms(parsed.rows[2]) == (14, 5, 0))
+        #expect(hms(parsed.rows[3]) == (8, 15, 0))
+
+        // Blank times -> nomnom :59 assumed-interval schedule
+        #expect(hms(parsed.rows[4]) == (8, 30, 59)) // Breakfast
+        #expect(hms(parsed.rows[5]) == (12, 30, 59)) // Lunch
+        #expect(hms(parsed.rows[6]) == (18, 30, 59)) // Dinner
+        #expect(hms(parsed.rows[7]) == (10, 30, 59)) // Morning Snack
+        #expect(hms(parsed.rows[8]) == (15, 30, 59)) // Default Afternoon Snack
+        #expect(hms(parsed.rows[9]) == (21, 0, 59)) // Meal 5 -> Evening Snack
+        // Invalid time warns and falls back to :59 assumed interval (Meal 1 -> Morning snack)
+        #expect(hms(parsed.rows[10]) == (10, 30, 59))
+    }
+
+    @Test("Handles M/D/YYYY dates, blank macros, Fibre, kJ conversion, European comma decimals, negative rejection, and detectedColumns")
+    func realWorldCSVFormatResilience() throws {
+        let csv = """
+        Date,Meal,Energy (kJ),Fat (g),Carbohydrates (g),Protein (g),Fibre (g),Cholesterol,Trans Fat,Vitamin A
+        1/5/2026,Breakfast,"2,092","14,5","",30,"6,5",120,"0,5",15
+        11/20/2026,Lunch,"1.420,5",10,"48,25",25,8,85,0,20
+        2/30/2026,Dinner,1500,10,20,30,4,0,0,0
+        11/21/2026,Dinner,-500,10,20,30,4,0,0,0
+        11/21/2026,Snacks,836.8,5,-2,10,2,0,0,0
+        11/21/2026,Late Snack,418.4,2,10,5,-3,0,0,0
+        """
+
+        let result = try MyFitnessPalParser.parse(csv: csv)
+        #expect(result.rows.count == 3)
+        // Warnings: invalid date 2/30/2026, negative calories, negative carbs, negative optional fibre
+        #expect(result.warnings.count == 4)
+        #expect(result.detectedColumns == [
+            "Date", "Meal", "Calories (kJ)", "Protein", "Carbs", "Fat",
+            "Fiber", "Trans Fat", "Cholesterol", "Vitamin A",
+        ])
+
+        // Row 0: 1/5/2026 -> 2026-01-05, 2,092 kJ / 4.184 = 500 kcal, blank carbs -> 0.0, comma decimals 14,5 & 6,5 & 0,5
+        let row0 = result.rows[0]
+        #expect(row0.localDate == "2026-01-05")
+        #expect(abs(row0.nutrition.caloriesKcal - 500.0) < 0.01)
+        #expect(row0.nutrition.fatG == 14.5)
+        #expect(row0.nutrition.carbsG == 0.0)
+        #expect(row0.nutrition.proteinG == 30.0)
+        #expect(row0.nutrition.fiberG == 6.5)
+        #expect(row0.nutrition.extraNutrients?["cholesterol_mg"] == 120.0)
+        #expect(row0.nutrition.extraNutrients?["trans_fat_g"] == 0.5)
+        #expect(row0.nutrition.extraNutrients?["vitamin_a_dv_pct"] == 15.0)
+
+        // Row 1: 11/20/2026 -> 2026-11-20, European thousands+decimal "1.420,5" kJ -> ~339.51 kcal, "48,25" -> 48.25
+        let row1 = result.rows[1]
+        #expect(row1.localDate == "2026-11-20")
+        #expect(abs(row1.nutrition.caloriesKcal - (1420.5 / 4.184)) < 0.01)
+        #expect(row1.nutrition.carbsG == 48.25)
+
+        // Row 2: negative optional Fibre omitted with warning while valid meal kept
+        let row2 = result.rows[2]
+        #expect(row2.localDate == "2026-11-21")
+        #expect(abs(row2.nutrition.caloriesKcal - 100.0) < 0.01)
+        #expect(row2.nutrition.fiberG == nil)
     }
 }

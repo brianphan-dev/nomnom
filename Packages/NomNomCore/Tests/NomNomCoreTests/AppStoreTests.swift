@@ -690,4 +690,339 @@ struct AppStoreTests {
         let expectedDBPath = customDir.appendingPathComponent("diary.sqlite").path
         #expect(FileManager.default.fileExists(atPath: expectedDBPath))
     }
+
+    @Test("Cloud targets sync, R2 photo upload/download, and remote recipe sync integrate end-to-end on NomNomAppStore")
+    @MainActor
+    func cloudTargetsR2PhotosAndRecipeSync() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let suiteName = "nomnom.cloudsync.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userId = UUID()
+        let photoId = UUID()
+        let photoBytes = SyntheticImageFactory.makeJPEG(width: 240, height: 180)
+        let remoteRecipe = Recipe(
+            name: "Cloud Synced Ramen",
+            defaultMealType: .dinner,
+            totalServings: 2.0,
+            createdAt: TestFixtures.fixedDate("2026-11-28T09:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-28T09:00:00Z"),
+            syncSeq: 40
+        )
+
+        struct CloudState: Sendable {
+            var targets = ServerWireAdapter.ServerDailyTargetsDTO(
+                caloriesKcal: 2450,
+                proteinG: 185,
+                carbsG: 250,
+                fatG: 78
+            )
+            var putTargetsCount = 0
+            var presignPhotoID: UUID?
+            var uploadedPhotoBytes: Data?
+            var completedPhotoIDs: [UUID] = []
+        }
+        let cloud = OSAllocatedUnfairLock(initialState: CloudState())
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/v1/auth/apple"):
+                let authRes = ServerWireAdapter.ServerAuthSessionResponse(
+                    accessToken: "cloud-access",
+                    expiresIn: 900,
+                    refreshToken: "cloud-refresh",
+                    user: ServerWireAdapter.ServerAuthUserDTO(
+                        id: userId,
+                        displayName: "Brian",
+                        email: "brian@example.com",
+                        isPrivateEmail: false,
+                        dailyCalorieGoal: 2450,
+                        dailyProteinGoal: 185,
+                        dailyCarbsGoal: 250,
+                        dailyFatGoal: 78,
+                        createdAt: TestFixtures.fixedDate("2026-11-01T00:00:00Z")
+                    )
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(authRes))
+
+            case ("GET", "/v1/account/targets"):
+                let current = cloud.withLock(\.targets)
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(current))
+
+            case ("PUT", "/v1/account/targets"):
+                let incoming = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerDailyTargetsDTO.self,
+                    from: try #require(body)
+                )
+                cloud.withLock {
+                    $0.targets = incoming
+                    $0.putTargetsCount += 1
+                }
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(incoming))
+
+            case ("POST", "/v1/photos/presign-upload"):
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerPhotoPresignUploadRequest.self,
+                    from: try #require(body)
+                )
+                let resolvedID = req.photoID ?? photoId
+                cloud.withLock { $0.presignPhotoID = resolvedID }
+                let res = ServerWireAdapter.ServerPhotoPresignUploadResponse(
+                    photoID: resolvedID,
+                    objectKey: "photos/\(resolvedID.uuidString.lowercased()).jpg",
+                    uploadURL: "https://r2.example.invalid/put/\(resolvedID.uuidString.lowercased()).jpg",
+                    method: "PUT",
+                    headers: ["Content-Type": "image/jpeg"],
+                    expiresIn: 900
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+
+            case ("PUT", "/put/\(photoId.uuidString.lowercased()).jpg"):
+                #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                cloud.withLock { $0.uploadedPhotoBytes = body }
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), Data())
+
+            case ("POST", "/v1/photos/\(photoId.uuidString.lowercased())/complete"):
+                cloud.withLock { $0.completedPhotoIDs.append(photoId) }
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 204), Data())
+
+            case ("GET", "/v1/photos/\(photoId.uuidString.lowercased())/url"):
+                let res = ServerWireAdapter.ServerPhotoDownloadURLResponse(
+                    photoID: photoId,
+                    objectKey: "photos/\(photoId.uuidString.lowercased()).jpg",
+                    downloadURL: "https://r2.example.invalid/get/\(photoId.uuidString.lowercased()).jpg",
+                    expiresIn: 900
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+
+            case ("GET", "/get/\(photoId.uuidString.lowercased()).jpg"):
+                #expect(request.value(forHTTPHeaderField: "Authorization") == nil)
+                let bytes = cloud.withLock(\.uploadedPhotoBytes) ?? Data()
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200, headers: ["Content-Type": "image/jpeg"]), bytes)
+
+            case ("POST", "/v1/sync/push"):
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerSyncPushRequest.self,
+                    from: try #require(body)
+                )
+                let res = ServerWireAdapter.ServerSyncPushResponse(
+                    idempotencyKey: req.idempotencyKey,
+                    appliedCount: req.mutations.count + (req.recipeMutations?.count ?? 0),
+                    latestSyncSeq: 39,
+                    meals: req.mutations.compactMap(\.meal),
+                    recipes: (req.recipeMutations ?? []).compactMap(\.recipe)
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+
+            case ("GET", "/v1/sync/changes"):
+                let res = ServerWireAdapter.ServerSyncChangesResponse(
+                    changes: [],
+                    recipeChanges: [ServerWireAdapter.toServerRecipeRecord(remoteRecipe)],
+                    nextSeq: 40,
+                    hasMore: false
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone,
+            userDefaults: defaults
+        )
+
+        // 1. Sign in hydrates daily targets from server.
+        _ = try await appStore.signInWithApple(
+            AppleAuthRequest(identityToken: "jwt", authorizationCode: "code", rawNonce: "nonce", deviceId: "dev-1")
+        )
+        #expect(appStore.targets == DailyNutritionTargets(caloriesKcal: 2450, proteinG: 185, carbsG: 250, fatG: 78))
+
+        // 2. Updating targets persists locally AND pushes PUT /v1/account/targets.
+        let newTargets = DailyNutritionTargets(caloriesKcal: 2600, proteinG: 195, carbsG: 270, fatG: 82)
+        await appStore.updateTargets(newTargets)
+        #expect(appStore.targets == newTargets)
+        #expect(cloud.withLock(\.putTargetsCount) == 1)
+        #expect(cloud.withLock(\.targets.caloriesKcal) == 2600)
+
+        // 3. R2 Photo Upload (presign with photo_id -> PUT -> complete) & Download (url -> GET).
+        try await appStore.uploadMealPhotoToCloud(photoId: photoId, jpegData: photoBytes)
+        #expect(cloud.withLock(\.presignPhotoID) == photoId)
+        #expect(cloud.withLock(\.uploadedPhotoBytes) == photoBytes)
+        #expect(cloud.withLock(\.completedPhotoIDs) == [photoId])
+
+        let downloadedBytes = try await appStore.downloadMealPhotoFromCloud(photoId: photoId)
+        #expect(downloadedBytes == photoBytes)
+
+        // 4. Remote recipe pulled via syncNow() appears immediately in appStore.recipes.
+        let report = try await appStore.syncNow()
+        #expect(report.pulledRecipeCount == 1)
+        #expect(appStore.recipes.contains { $0.id == remoteRecipe.id && $0.name == "Cloud Synced Ramen" })
+        #expect(appStore.syncProgressText == nil)
+    }
+
+    @Test("Offline signOut clears local SQLite/session/preferences, deleteAccount returns receipt, and fresh-install sentinel wipes stale Keychain")
+    @MainActor
+    func offlineSignOutDeleteReceiptAndFreshInstallSentinel() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let suiteName = "nomnom.authhardening.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userId = UUID()
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            if url.path == "/v1/auth/logout" {
+                throw URLError(.notConnectedToInternet)
+            }
+            if request.httpMethod == "DELETE", url.path == "/v1/account" {
+                let res = ServerWireAdapter.ServerAccountDeletionResponse(
+                    deleted: true,
+                    appleTokenRevoked: false,
+                    requiresManualAppleRevocation: true,
+                    userID: userId
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(res))
+            }
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+        }
+
+        // 1. Fresh-install Keychain sentinel clears leftover Keychain session on first launch, then preserves new session.
+        let sentinelStore = try LocalDiaryStore.inMemory()
+        let staleCredentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "stale-from-previous-install",
+            .refreshToken: "stale-refresh",
+            .userId: userId.uuidString,
+            .deviceId: "device-1",
+        ])
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: staleCredentials)
+        let appStore = NomNomAppStore(
+            store: sentinelStore,
+            apiClient: apiClient,
+            credentialStore: staleCredentials,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone,
+            userDefaults: defaults
+        )
+
+        #expect(defaults.bool(forKey: "nomnom.hasLaunchedBefore") == false)
+        appStore.clearStaleKeychainOnFreshInstallIfNeeded()
+        #expect(defaults.bool(forKey: "nomnom.hasLaunchedBefore") == true)
+        #expect(staleCredentials.accessToken == nil)
+        #expect(staleCredentials.refreshToken == nil)
+        #expect(staleCredentials.deviceId == "device-1")
+
+        // Second launch preserves newly saved credentials.
+        try staleCredentials.setAccessToken("fresh-access")
+        try staleCredentials.setRefreshToken("fresh-refresh")
+        try staleCredentials.setUserId(userId.uuidString)
+        appStore.clearStaleKeychainOnFreshInstallIfNeeded()
+        #expect(staleCredentials.accessToken == "fresh-access")
+
+        // 2. Offline signOut wipes session, SQLite meals/recipes/outbox, UserDefaults user state, and re-seeds USDA staples.
+        try await appStore.bootstrap()
+        #expect(appStore.isSignedIn == true)
+        appStore.openToCamera = true
+        appStore.targets = DailyNutritionTargets(caloriesKcal: 2600, proteinG: 190, carbsG: 260, fatG: 80)
+        try await appStore.logMeal(TestFixtures.makeMeal(localDate: "2026-11-28", title: "Private Meal", calories: 500))
+        try await appStore.saveRecipe(Recipe(name: "Private Recipe"))
+        #expect(appStore.todayMeals.count == 1)
+        #expect(appStore.recipes.count == 1)
+
+        try await appStore.signOut()
+        #expect(appStore.isSignedIn == false)
+        #expect(appStore.currentUser == nil)
+        #expect(appStore.todayMeals.isEmpty)
+        #expect(appStore.recipes.isEmpty)
+        #expect(appStore.queuedCount == 0)
+        #expect(appStore.targets == .default)
+        #expect(appStore.openToCamera == false)
+        #expect(staleCredentials.accessToken == nil)
+        #expect(!(try await appStore.searchFoods("chicken")).isEmpty)
+
+        // 3. deleteAccount returns AccountDeletionReceipt with requiresManualAppleRevocation == true and clears apiBaseURL override.
+        try staleCredentials.setAccessToken("del-access")
+        try staleCredentials.setRefreshToken("del-refresh")
+        try staleCredentials.setUserId(userId.uuidString)
+        defaults.set("https://staging.nomnom.test", forKey: "nomnom.apiBaseURL")
+        try await appStore.bootstrap()
+
+        let receipt = try await appStore.deleteAccount()
+        #expect(receipt.deleted == true)
+        #expect(receipt.appleTokenRevoked == false)
+        #expect(receipt.requiresManualAppleRevocation == true)
+        #expect(receipt.userID == userId)
+        #expect(appStore.isSignedIn == false)
+        #expect(defaults.string(forKey: "nomnom.apiBaseURL") == nil)
+    }
+
+    @Test("Pre-parsed importParsedDiaryJSON restores meals, recipes, targets & deleted-meal backup restore, and importParsedMyFitnessPal works")
+    @MainActor
+    func preParsedImportOverloadsAndDeletedBackupRestore() async throws {
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        let apiClient = NomNomAPIClient(baseURL: baseURL, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone
+        )
+
+        let meal = TestFixtures.makeMeal(localDate: "2026-11-28", mealType: .lunch, title: "Backup Bowl", calories: 580)
+        let recipe = Recipe(name: "Backup Chili", defaultMealType: .dinner, totalServings: 4.0)
+        let exportedTargets = DailyNutritionTargets(caloriesKcal: 2300, proteinG: 175, carbsG: 235, fatG: 72)
+
+        let export = PortableExporter.makeDiaryExport(
+            meals: [meal],
+            recipes: [recipe],
+            targets: exportedTargets,
+            appVersion: "1.3.0"
+        )
+        let data = try PortableExporter.encodeJSON(export)
+        let parsedJSON = try DiaryJSONImporter.parse(data: data)
+
+        let summary1 = try await appStore.importParsedDiaryJSON(parsedJSON, policy: .skip)
+        #expect(summary1.importedCount == 1)
+        #expect(appStore.todayMeals.map(\.id) == [meal.id])
+        #expect(appStore.recipes.map(\.id) == [recipe.id])
+        #expect(appStore.targets == exportedTargets)
+
+        // Delete the imported meal, then re-import the exact same backup under .skip:
+        // because softDeleteMeal pruned import_fingerprints, the deleted meal restores cleanly
+        // without duplicating the already-present recipe!
+        try await appStore.deleteMeal(id: meal.id)
+        #expect(appStore.todayMeals.isEmpty)
+
+        let summary2 = try await appStore.importParsedDiaryJSON(parsedJSON, policy: .skip)
+        #expect(summary2.importedCount == 1)
+        #expect(summary2.skippedCount == 0)
+        #expect(appStore.todayMeals.count == 1)
+        #expect(appStore.recipes.count == 1)
+
+        // Pre-parsed MyFitnessPal overload imports cleanly without re-parsing CSV.
+        let mfpCSV = """
+        Date,Meal,Calories,Fat (g),Carbohydrates (g),Protein (g)
+        2026-11-28,Breakfast,410,12,48,28
+        """
+        let parsedMFP = try MyFitnessPalParser.parse(csv: mfpCSV)
+        let mfpSummary = try await appStore.importParsedMyFitnessPal(parsedMFP, policy: .skip)
+        #expect(mfpSummary.importedCount == 1)
+        #expect(appStore.todayMeals.count == 2)
+    }
 }

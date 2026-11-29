@@ -697,6 +697,72 @@ public struct PhotoAsset: Codable, Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+// MARK: - DailyNutritionTargets
+
+/// User-configurable daily calorie and macro targets.
+public struct DailyNutritionTargets: Codable, Sendable, Equatable, Hashable {
+    public var caloriesKcal: Int
+    public var proteinG: Int
+    public var carbsG: Int
+    public var fatG: Int
+
+    public static let `default` = DailyNutritionTargets(
+        caloriesKcal: 2100,
+        proteinG: 150,
+        carbsG: 215,
+        fatG: 70
+    )
+
+    public init(
+        caloriesKcal: Int = 2100,
+        proteinG: Int = 150,
+        carbsG: Int = 215,
+        fatG: Int = 70
+    ) {
+        self.caloriesKcal = caloriesKcal
+        self.proteinG = proteinG
+        self.carbsG = carbsG
+        self.fatG = fatG
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case caloriesKcal
+        case proteinG
+        case carbsG
+        case fatG
+    }
+
+    private enum SnakeCodingKeys: String, CodingKey {
+        case caloriesKcal = "calories_kcal"
+        case proteinG = "protein_g"
+        case carbsG = "carbs_g"
+        case fatG = "fat_g"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let camel = try decoder.container(keyedBy: CodingKeys.self)
+        let snake = try decoder.container(keyedBy: SnakeCodingKeys.self)
+        self.caloriesKcal = try camel.decodeIfPresent(Int.self, forKey: .caloriesKcal)
+            ?? snake.decode(Int.self, forKey: .caloriesKcal)
+        self.proteinG = try camel.decodeIfPresent(Int.self, forKey: .proteinG)
+            ?? snake.decode(Int.self, forKey: .proteinG)
+        self.carbsG = try camel.decodeIfPresent(Int.self, forKey: .carbsG)
+            ?? snake.decode(Int.self, forKey: .carbsG)
+        self.fatG = try camel.decodeIfPresent(Int.self, forKey: .fatG)
+            ?? snake.decode(Int.self, forKey: .fatG)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(caloriesKcal, forKey: .caloriesKcal)
+        try container.encode(proteinG, forKey: .proteinG)
+        try container.encode(carbsG, forKey: .carbsG)
+        try container.encode(fatG, forKey: .fatG)
+    }
+}
+
+public typealias MacroTargets = DailyNutritionTargets
+
 // MARK: - Internal Locale-Independent Numeric Formatting
 
 internal enum CanonicalNumberFormatter: Sendable {

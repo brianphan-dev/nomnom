@@ -304,8 +304,8 @@ public struct SignInView: View {
                     deviceId: deviceId,
                     deviceName: deviceName
                 )
-                try? store.credentialStore.setAppleUserId(result.appleUserId)
                 _ = try await store.signInWithApple(result.request)
+                try? store.credentialStore.setAppleUserId(result.appleUserId)
                 Task {
                     _ = try? await store.syncNow()
                 }

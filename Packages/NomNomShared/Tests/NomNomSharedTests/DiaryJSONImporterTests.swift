@@ -441,4 +441,47 @@ struct DiaryJSONImporterTests {
         #expect(Set(replaceResult.mealIdsToDelete) == Set([existingBreakfast.id, existingLunchByStoredFp.id]))
         #expect(replaceResult.replacedCount == 2)
     }
+
+    @Test("Preserves optional recipes and DailyNutritionTargets through parse and reconcile")
+    func preservesRecipesAndTargets() throws {
+        let now = NomNomJSON.parseISO8601("2026-11-27T18:00:00.000Z")!
+        let activeRecipe = Recipe(
+            name: "Matcha Overnight Oats",
+            defaultMealType: .breakfast,
+            totalServings: 2,
+            items: [
+                MealEntryItem(
+                    displayName: "Rolled Oats",
+                    servingLabel: "1 cup",
+                    nutrition: NutritionSnapshot(caloriesKcal: 300, proteinG: 10, carbsG: 54, fatG: 5)
+                ),
+            ],
+            createdAt: now,
+            updatedAt: now,
+            syncSeq: 99
+        )
+        let deletedRecipe = Recipe(
+            name: "Old Recipe",
+            createdAt: now,
+            updatedAt: now,
+            deletedAt: now
+        )
+        let targets = DailyNutritionTargets(caloriesKcal: 2400, proteinG: 180, carbsG: 250, fatG: 75)
+
+        var export = makeRichSampleExport(includeDeleted: false)
+        export.recipes = [activeRecipe, deletedRecipe]
+        export.targets = targets
+        export.manifest.recipeCount = 2
+
+        let data = try PortableExporter.encodeJSON(export)
+        let parsed = try DiaryJSONImporter.parse(data: data)
+        #expect(parsed.recipes == [activeRecipe])
+        #expect(parsed.targets == targets)
+
+        let reconciled = DiaryJSONImporter.reconcile(parsed: parsed, existingMeals: [], policy: .skip)
+        #expect(reconciled.recipeCount == 1)
+        #expect(reconciled.recipesToUpsert[0].id == activeRecipe.id)
+        #expect(reconciled.recipesToUpsert[0].syncSeq == nil)
+        #expect(reconciled.targets == targets)
+    }
 }

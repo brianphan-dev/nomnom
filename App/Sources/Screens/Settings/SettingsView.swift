@@ -12,6 +12,8 @@ public struct SettingsView: View {
     private let onOpenImport: () -> Void
     private let onOpenRecipes: () -> Void
     private let onOpenImportShare: () -> Void
+    private let onDeletedAccount: (AccountDeletionReceipt) -> Void
+    private let onSignedOut: () -> Void
 
     @State private var isSyncing: Bool = false
     @State private var isSigningOut: Bool = false
@@ -20,7 +22,6 @@ public struct SettingsView: View {
     @State private var statusBannerTitle: String?
     @State private var statusBannerMessage: String?
     @State private var showDeleteDialog: Bool = false
-    @State private var showRevocationNotice: Bool = false
     @State private var activeShareFile: ExportedShareFile?
     @State private var lastExportedFile: ExportedShareFile?
 
@@ -29,13 +30,42 @@ public struct SettingsView: View {
         onClose: @escaping () -> Void,
         onOpenImport: @escaping () -> Void,
         onOpenRecipes: @escaping () -> Void = {},
-        onOpenImportShare: @escaping () -> Void = {}
+        onOpenImportShare: @escaping () -> Void = {},
+        onDeletedAccount: @escaping (AccountDeletionReceipt) -> Void = { _ in },
+        onSignedOut: @escaping () -> Void = {}
     ) {
         self.store = store
         self.onClose = onClose
         self.onOpenImport = onOpenImport
         self.onOpenRecipes = onOpenRecipes
         self.onOpenImportShare = onOpenImportShare
+        self.onDeletedAccount = onDeletedAccount
+        self.onSignedOut = onSignedOut
+    }
+
+    private var appVersionString: String {
+        let short = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let short, !short.isEmpty {
+            return short
+        }
+        return "0.1.0"
+    }
+
+    private var appBuildString: String? {
+        let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let build, !build.isEmpty {
+            return build
+        }
+        return nil
+    }
+
+    private var footerVersionLabel: String {
+        if let build = appBuildString {
+            return "nomnom \(appVersionString) (\(build)) \u{00B7} No ads, no trackers"
+        }
+        return "nomnom \(appVersionString) \u{00B7} No ads, no trackers"
     }
 
     private var userDisplayName: String {
@@ -127,7 +157,7 @@ public struct SettingsView: View {
                     dataPortabilitySection
                     accountActionsSection
 
-                    Text("nomnom 0.1 \u{00B7} No ads, no trackers")
+                    Text(footerVersionLabel)
                         .nnTextStyle(.caption)
                         .foregroundStyle(NNColor.textTertiary)
                         .frame(maxWidth: .infinity, alignment: .center)
@@ -159,17 +189,6 @@ public struct SettingsView: View {
                 },
                 NNDialogAction(label: "Keep account", variant: .secondary) {
                     showDeleteDialog = false
-                },
-            ]
-        )
-        .nnDialog(
-            isPresented: $showRevocationNotice,
-            title: "Account deleted",
-            message: "Your diary and synced meals have been deleted. If nomnom still appears under Settings \u{00B7} Apple Account \u{00B7} Sign in with Apple, you can revoke access manually there.",
-            actions: [
-                NNDialogAction(label: "Done", variant: .primary) {
-                    showRevocationNotice = false
-                    onClose()
                 },
             ]
         )
@@ -222,6 +241,7 @@ public struct SettingsView: View {
 
     private var syncSection: some View {
         let badge = serverStatusBadge
+        let syncBusy = isSyncing || store.syncStatus == .syncing
         return VStack(alignment: .leading, spacing: NNSpacing.s2) {
             HStack {
                 Text("Sync")
@@ -243,19 +263,28 @@ public struct SettingsView: View {
                 )
             }
 
+            if let progress = store.syncProgressText, !progress.isEmpty {
+                NNBanner(
+                    tone: .neutral,
+                    icon: .sparkle,
+                    title: "Syncing diary",
+                    message: progress
+                )
+            }
+
             NNButton(
-                isSyncing ? "Syncing\u{2026}" : "Sync now",
+                syncBusy ? (store.syncProgressText ?? "Syncing\u{2026}") : "Sync now",
                 variant: .secondary,
                 size: .md,
                 icon: .syncing,
                 fullWidth: true,
-                loading: isSyncing
+                loading: syncBusy
             ) {
                 Task {
                     await performSyncNow()
                 }
             }
-            .disabled(!store.isSignedIn)
+            .disabled(!store.isSignedIn || syncBusy)
         }
     }
 
@@ -548,6 +577,22 @@ public struct SettingsView: View {
                 }
             }
 
+            if isExporting {
+                NNCard(tone: .sunken, padding: .md) {
+                    HStack(spacing: NNSpacing.s3) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(NNColor.accentText)
+
+                        Text("Preparing export archive\u{2026}")
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
             if let lastExportedFile {
                 NNCard(tone: .sunken, padding: .md) {
                     HStack(spacing: NNSpacing.s3) {
@@ -654,29 +699,26 @@ public struct SettingsView: View {
 
         do {
             let meals = try await store.store.allMeals(includeDeleted: false)
-            var photosById: [UUID: Data] = [:]
-            for meal in meals {
-                let attachments = AppPhotoStorage.loadPhotos(for: meal)
-                for attachment in attachments where !attachment.jpegData.isEmpty {
-                    photosById[attachment.id] = attachment.jpegData
-                }
-                if let primary = attachments.first, !primary.jpegData.isEmpty {
-                    if meal.photoIds.isEmpty {
-                        photosById[meal.id] = primary.jpegData
-                    } else if !meal.photoIds.contains(where: { photosById[$0] != nil }),
-                              let firstPhotoId = meal.photoIds.first
-                    {
-                        photosById[firstPhotoId] = primary.jpegData
-                    }
-                }
-            }
-
-            let data = try await store.exportFullArchiveZIP(
-                photosById: photosById,
-                appVersion: "0.1.0"
-            )
+            let foodItems = try await store.store.allFoodItems(includeDeleted: false)
+            let recipes = try await store.store.allRecipes()
+            let targets = store.targets
+            let version = appVersionString
             let filename = "nomnom-archive-\(store.selectedLocalDate).zip"
-            try presentExportFile(data: data, filename: filename)
+
+            let url: URL = try await Task.detached(priority: .userInitiated) {
+                let photosById = AppPhotoStorage.loadAllPhotosById(for: meals)
+                let data = try PortableArchiveBuilder.buildFullArchiveZIP(
+                    meals: meals,
+                    foodItems: foodItems,
+                    recipes: recipes,
+                    targets: targets,
+                    photosById: photosById,
+                    appVersion: version
+                )
+                return try Self.writeExportFile(data: data, filename: filename)
+            }.value
+
+            presentPreparedExportFile(url: url, filename: filename)
         } catch {
             statusBannerTitle = "Export failed"
             statusBannerMessage = error.localizedDescription
@@ -686,12 +728,33 @@ public struct SettingsView: View {
     private func exportJSONArchive() async {
         guard !isExporting else { return }
         isExporting = true
+        statusBannerTitle = nil
+        statusBannerMessage = nil
         defer { isExporting = false }
 
         do {
-            let data = try await store.exportDiaryJSON()
+            let meals = try await store.store.allMeals(includeDeleted: false)
+            let foodItems = try await store.store.allFoodItems(includeDeleted: false)
+            let photoAssets = try await store.store.allPhotoAssets(includeDeleted: false)
+            let recipes = try await store.store.allRecipes()
+            let targets = store.targets
+            let version = appVersionString
             let filename = "nomnom-diary-\(store.selectedLocalDate).json"
-            try presentExportFile(data: data, filename: filename)
+
+            let url: URL = try await Task.detached(priority: .userInitiated) {
+                let export = PortableExporter.makeDiaryExport(
+                    meals: meals,
+                    foodItems: foodItems,
+                    photoAssets: photoAssets,
+                    recipes: recipes,
+                    targets: targets,
+                    appVersion: version
+                )
+                let data = try PortableExporter.encodeJSON(export, prettyPrinted: true)
+                return try Self.writeExportFile(data: data, filename: filename)
+            }.value
+
+            presentPreparedExportFile(url: url, filename: filename)
         } catch {
             statusBannerTitle = "Export failed"
             statusBannerMessage = error.localizedDescription
@@ -701,13 +764,18 @@ public struct SettingsView: View {
     private func exportObsidianNote() async {
         guard !isExporting else { return }
         isExporting = true
+        statusBannerTitle = nil
+        statusBannerMessage = nil
         defer { isExporting = false }
 
         do {
             let markdown = try await store.exportObsidianMarkdown()
             let data = Data(markdown.utf8)
             let filename = "nomnom-\(store.selectedLocalDate).md"
-            try presentExportFile(data: data, filename: filename)
+            let url: URL = try await Task.detached(priority: .userInitiated) {
+                try Self.writeExportFile(data: data, filename: filename)
+            }.value
+            presentPreparedExportFile(url: url, filename: filename)
         } catch {
             statusBannerTitle = "Export failed"
             statusBannerMessage = error.localizedDescription
@@ -717,26 +785,34 @@ public struct SettingsView: View {
     private func exportMealsCSV() async {
         guard !isExporting else { return }
         isExporting = true
+        statusBannerTitle = nil
+        statusBannerMessage = nil
         defer { isExporting = false }
 
         do {
-            let csv = try await store.exportMealsCSV()
-            let data = Data(csv.utf8)
+            let meals = try await store.store.allMeals(includeDeleted: false)
             let filename = "nomnom-meals-\(store.selectedLocalDate).csv"
-            try presentExportFile(data: data, filename: filename)
+            let url: URL = try await Task.detached(priority: .userInitiated) {
+                let csv = PortableExporter.mealsCSV(meals: meals)
+                return try Self.writeExportFile(data: Data(csv.utf8), filename: filename)
+            }.value
+            presentPreparedExportFile(url: url, filename: filename)
         } catch {
             statusBannerTitle = "Export failed"
             statusBannerMessage = error.localizedDescription
         }
     }
 
-    private func presentExportFile(data: Data, filename: String) throws {
+    private nonisolated static func writeExportFile(data: Data, filename: String) throws -> URL {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("nomnom-exports", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let url = directory.appendingPathComponent(filename)
         try data.write(to: url, options: .atomic)
+        return url
+    }
 
+    private func presentPreparedExportFile(url: URL, filename: String) {
         let exported = ExportedShareFile(url: url, filename: filename)
         lastExportedFile = exported
         activeShareFile = exported
@@ -749,13 +825,10 @@ public struct SettingsView: View {
         statusBannerMessage = nil
         defer { isSigningOut = false }
 
-        do {
-            try await store.signOut()
-            onClose()
-        } catch {
-            statusBannerTitle = "Couldn't sign out"
-            statusBannerMessage = error.localizedDescription
-        }
+        try? await store.signOut()
+        LocalAppDataCleaner.clearAllLocalFilesAndCaches()
+        onSignedOut()
+        onClose()
     }
 
     private func performDeleteAccount() async {
@@ -766,8 +839,10 @@ public struct SettingsView: View {
         defer { isDeletingAccount = false }
 
         do {
-            try await store.deleteAccount()
-            showRevocationNotice = true
+            let receipt = try await store.deleteAccount()
+            LocalAppDataCleaner.clearAllLocalFilesAndCaches()
+            onDeletedAccount(receipt)
+            onClose()
         } catch {
             statusBannerTitle = "Couldn't delete account"
             statusBannerMessage = error.localizedDescription

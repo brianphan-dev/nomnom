@@ -8,30 +8,44 @@ import NomNomDesignSystem
 // MARK: - Camera Capture Controller
 
 /// Hardware-aware camera capture controller wrapping `AVCaptureSession` and `AVCapturePhotoOutput`
-/// on physical devices, with a deterministic sample-plate fallback in the iOS Simulator or when
-/// no rear camera is available.
+/// on physical devices, with a lazy Simulator preview fallback strictly in the iOS Simulator.
 @Observable
 @MainActor
 public final class CameraCaptureController {
     public private(set) var isSimulatorFallback: Bool
+    public private(set) var isCameraAvailable: Bool
     public private(set) var authorizationStatus: AVAuthorizationStatus
     public private(set) var isSessionRunning: Bool = false
+    public private(set) var isSessionInterrupted: Bool = false
+    public private(set) var interruptionMessage: String?
     public var isFlashEnabled: Bool = false
 
-    public let simulatorSampleJPEG: Data
+    #if targetEnvironment(simulator)
+    private var cachedSimulatorSampleJPEG: Data?
+
+    public var simulatorSampleJPEG: Data {
+        if let cached = cachedSimulatorSampleJPEG {
+            return cached
+        }
+        let generated = AppPhotoStorage.makeSimulatorSamplePlateJPEG()
+        cachedSimulatorSampleJPEG = generated
+        return generated
+    }
+    #endif
 
     private let engine: CameraSessionEngine
+    private let observerLock = OSAllocatedUnfairLock<SessionObserverBox>(uncheckedState: SessionObserverBox())
 
     public var previewSession: AVCaptureSession {
         engine.session
     }
 
     public init() {
-        self.simulatorSampleJPEG = AppPhotoStorage.makeSimulatorSamplePlateJPEG()
         self.engine = CameraSessionEngine()
 
         #if targetEnvironment(simulator)
         self.isSimulatorFallback = true
+        self.isCameraAvailable = false
         self.authorizationStatus = .authorized
         #else
         let hasBackCamera = AVCaptureDevice.default(
@@ -39,21 +53,39 @@ public final class CameraCaptureController {
             for: .video,
             position: .back
         ) != nil
-        self.isSimulatorFallback = !hasBackCamera
+        self.isSimulatorFallback = false
+        self.isCameraAvailable = hasBackCamera
         self.authorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
         #endif
     }
 
+    deinit {
+        let tokens = observerLock.withLockUnchecked { box -> [NSObjectProtocol] in
+            let current = box.tokens
+            box.tokens.removeAll()
+            return current
+        }
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
     public func toggleFlash() {
-        guard !isSimulatorFallback else { return }
+        guard !isSimulatorFallback, isCameraAvailable else { return }
         isFlashEnabled.toggle()
     }
 
     public func start() async {
-        guard !isSimulatorFallback else {
-            isSessionRunning = true
+        #if targetEnvironment(simulator)
+        isSessionRunning = true
+        return
+        #else
+        guard isCameraAvailable else {
+            isSessionRunning = false
             return
         }
+
+        registerSessionObservers()
 
         let currentStatus = AVCaptureDevice.authorizationStatus(for: .video)
         authorizationStatus = currentStatus
@@ -74,27 +106,131 @@ public final class CameraCaptureController {
         @unknown default:
             isSessionRunning = false
         }
+        #endif
     }
 
     public func stop() {
+        removeSessionObservers()
         isSessionRunning = false
-        guard !isSimulatorFallback else { return }
+        isSessionInterrupted = false
+        interruptionMessage = nil
+        #if !targetEnvironment(simulator)
         engine.stopSession()
+        #endif
     }
 
     /// Captures a JPEG photo from `AVCapturePhotoOutput` on real hardware,
-    /// or returns the bundled sample plate JPEG in the Simulator / no-camera fallback.
-    public func capturePhoto() async -> Data {
-        if isSimulatorFallback || authorizationStatus != .authorized {
-            return simulatorSampleJPEG
-        }
-
-        if let data = await engine.capturePhoto(flashEnabled: isFlashEnabled), !data.isEmpty {
-            return data
-        }
-
+    /// returning `nil` if camera access is denied, hardware is unavailable, or capture fails.
+    /// In the iOS Simulator, returns a lazily generated sample plate JPEG.
+    public func capturePhoto() async -> Data? {
+        #if targetEnvironment(simulator)
         return simulatorSampleJPEG
+        #else
+        guard isCameraAvailable, authorizationStatus == .authorized, !isSessionInterrupted else {
+            return nil
+        }
+
+        guard let data = await engine.capturePhoto(flashEnabled: isFlashEnabled), !data.isEmpty else {
+            return nil
+        }
+
+        return data
+        #endif
     }
+
+    // MARK: - Session Interruption Observers
+
+    private func registerSessionObservers() {
+        let alreadyRegistered = observerLock.withLockUnchecked { !$0.tokens.isEmpty }
+        guard !alreadyRegistered else { return }
+
+        let session = engine.session
+        let center = NotificationCenter.default
+
+        let interruptedToken = center.addObserver(
+            forName: AVCaptureSession.wasInterruptedNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] notification in
+            let rawReason = (notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? NSNumber)?.intValue
+            Task { @MainActor [weak self] in
+                self?.handleSessionInterrupted(rawReason: rawReason)
+            }
+        }
+
+        let endedToken = center.addObserver(
+            forName: AVCaptureSession.interruptionEndedNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSessionInterruptionEnded()
+            }
+        }
+
+        let runtimeErrorToken = center.addObserver(
+            forName: AVCaptureSession.runtimeErrorNotification,
+            object: session,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.isSessionRunning = false
+            }
+        }
+
+        observerLock.withLockUnchecked { box in
+            box.tokens = [interruptedToken, endedToken, runtimeErrorToken]
+        }
+    }
+
+    private func removeSessionObservers() {
+        let tokens = observerLock.withLockUnchecked { box -> [NSObjectProtocol] in
+            let current = box.tokens
+            box.tokens.removeAll()
+            return current
+        }
+        for token in tokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+    }
+
+    private func handleSessionInterrupted(rawReason: Int?) {
+        isSessionInterrupted = true
+        isSessionRunning = false
+
+        if let rawReason, let reason = AVCaptureSession.InterruptionReason(rawValue: rawReason) {
+            switch reason {
+            case .videoDeviceNotAvailableWithMultipleForegroundApps:
+                interruptionMessage = "Camera unavailable in Split View"
+            case .videoDeviceInUseByAnotherClient:
+                interruptionMessage = "Camera is in use by another app"
+            case .audioDeviceInUseByAnotherClient:
+                interruptionMessage = "Camera paused during audio session"
+            case .videoDeviceNotAvailableDueToSystemPressure:
+                interruptionMessage = "Camera paused while device cools down"
+            default:
+                interruptionMessage = "Camera paused"
+            }
+        } else {
+            interruptionMessage = "Camera paused"
+        }
+    }
+
+    private func handleSessionInterruptionEnded() {
+        isSessionInterrupted = false
+        interruptionMessage = nil
+
+        guard authorizationStatus == .authorized, isCameraAvailable else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            let started = await self.engine.startSession()
+            self.isSessionRunning = started
+        }
+    }
+}
+
+private struct SessionObserverBox {
+    var tokens: [NSObjectProtocol] = []
 }
 
 // MARK: - Thread-Safe AVFoundation Session Engine
@@ -157,6 +293,14 @@ private final class CameraSessionEngine: @unchecked Sendable {
                 }
                 if !self.session.isRunning {
                     self.session.startRunning()
+                }
+                guard self.session.isRunning,
+                      let videoConnection = self.photoOutput.connection(with: .video),
+                      videoConnection.isActive,
+                      videoConnection.isEnabled
+                else {
+                    continuation.resume(returning: nil)
+                    return
                 }
 
                 let settings = AVCapturePhotoSettings(format: [
@@ -226,6 +370,21 @@ private final class PhotoCaptureDelegateBox: NSObject, AVCapturePhotoCaptureDele
         error: (any Error)?
     ) {
         let data: Data? = error == nil ? photo.fileDataRepresentation() : nil
+        finish(with: data)
+    }
+
+    func photoOutput(
+        _ output: AVCapturePhotoOutput,
+        didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings,
+        error: (any Error)?
+    ) {
+        // Terminal AVFoundation callback: if capture aborted or errored prior to
+        // `didFinishProcessingPhoto`, always resume the continuation with `nil`
+        // and remove this delegate so the shutter never wedges.
+        finish(with: nil)
+    }
+
+    private func finish(with data: Data?) {
         let callback = completionLock.withLock { stored -> (@Sendable (Data?) -> Void)? in
             let current = stored
             stored = nil
@@ -252,15 +411,26 @@ public struct CameraPreviewView: View {
             NNColor.viewfinder
                 .ignoresSafeArea()
 
-            if controller.isSimulatorFallback {
-                simulatorFallbackView
+            #if targetEnvironment(simulator)
+            simulatorFallbackView
+            #else
+            if !controller.isCameraAvailable {
+                cameraUnavailableView
             } else if controller.authorizationStatus == .denied || controller.authorizationStatus == .restricted {
                 cameraPermissionDeniedView
             } else {
-                AVCameraPreviewRepresentable(session: controller.previewSession)
-                    .ignoresSafeArea()
+                AVCameraPreviewRepresentable(
+                    session: controller.previewSession,
+                    isSessionRunning: controller.isSessionRunning
+                )
+                .ignoresSafeArea()
                 cornerReticleOverlay
+
+                if controller.isSessionInterrupted {
+                    interruptionOverlay
+                }
             }
+            #endif
         }
         .task {
             await controller.start()
@@ -270,6 +440,7 @@ public struct CameraPreviewView: View {
         }
     }
 
+    #if targetEnvironment(simulator)
     private var simulatorFallbackView: some View {
         ZStack {
             if let uiImage = UIImage(data: controller.simulatorSampleJPEG) {
@@ -296,6 +467,41 @@ public struct CameraPreviewView: View {
                 Spacer()
             }
         }
+    }
+    #endif
+
+    private var interruptionOverlay: some View {
+        VStack {
+            Spacer()
+                .frame(height: 140)
+            Text(controller.interruptionMessage ?? "Camera paused")
+                .nnTextStyle(.caption)
+                .foregroundStyle(NNColor.onPhoto)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().fill(Color.black.opacity(0.35)))
+                .environment(\.colorScheme, .dark)
+            Spacer()
+        }
+    }
+
+    private var cameraUnavailableView: some View {
+        VStack(spacing: NNSpacing.s3) {
+            NNIconView(.camera, size: 32, weight: .regular, color: NNColor.onPhoto.opacity(0.7))
+
+            Text("Camera is unavailable")
+                .nnTextStyle(.title2)
+                .foregroundStyle(NNColor.onPhoto)
+                .multilineTextAlignment(.center)
+
+            Text("This device does not have a rear camera available. Choose a photo from your library below.")
+                .nnTextStyle(.subhead)
+                .foregroundStyle(NNColor.onPhoto.opacity(0.75))
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 280)
+        }
+        .padding(.horizontal, NNSpacing.screenMargin)
     }
 
     private var cornerReticleOverlay: some View {
@@ -389,11 +595,13 @@ private struct CornerBracket: Shape {
 
 private struct AVCameraPreviewRepresentable: UIViewRepresentable {
     let session: AVCaptureSession
+    let isSessionRunning: Bool
 
     func makeUIView(context: Context) -> VideoPreviewContainerView {
         let view = VideoPreviewContainerView()
         view.videoPreviewLayer.videoGravity = .resizeAspectFill
         view.videoPreviewLayer.session = session
+        view.refreshRotation()
         return view
     }
 
@@ -401,15 +609,122 @@ private struct AVCameraPreviewRepresentable: UIViewRepresentable {
         if uiView.videoPreviewLayer.session !== session {
             uiView.videoPreviewLayer.session = session
         }
+        if isSessionRunning {
+            uiView.refreshRotation()
+        }
     }
 }
 
 private final class VideoPreviewContainerView: UIView {
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var previewRotationObservation: NSKeyValueObservation?
+    private var isObservingOrientation = false
+
     override class var layerClass: AnyClass {
         AVCaptureVideoPreviewLayer.self
     }
 
     var videoPreviewLayer: AVCaptureVideoPreviewLayer {
         layer as! AVCaptureVideoPreviewLayer
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            startObservingOrientationIfNeeded()
+            refreshRotation()
+        } else {
+            stopObservingOrientation()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        refreshRotation()
+    }
+
+    func refreshRotation() {
+        configureRotationCoordinatorIfNeeded()
+        applyCurrentVideoRotation()
+    }
+
+    private func startObservingOrientationIfNeeded() {
+        guard !isObservingOrientation else { return }
+        isObservingOrientation = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleOrientationDidChange),
+            name: UIDevice.orientationDidChangeNotification,
+            object: nil
+        )
+    }
+
+    private func stopObservingOrientation() {
+        if isObservingOrientation {
+            isObservingOrientation = false
+            NotificationCenter.default.removeObserver(
+                self,
+                name: UIDevice.orientationDidChangeNotification,
+                object: nil
+            )
+        }
+        previewRotationObservation?.invalidate()
+        previewRotationObservation = nil
+        rotationCoordinator = nil
+    }
+
+    @objc private func handleOrientationDidChange() {
+        applyCurrentVideoRotation()
+    }
+
+    private func configureRotationCoordinatorIfNeeded() {
+        guard rotationCoordinator == nil else { return }
+        let activeDevice = videoPreviewLayer.session?.inputs
+            .compactMap { ($0 as? AVCaptureDeviceInput)?.device }
+            .first
+            ?? AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+        guard let device = activeDevice else { return }
+
+        let coordinator = AVCaptureDevice.RotationCoordinator(
+            device: device,
+            previewLayer: videoPreviewLayer
+        )
+        rotationCoordinator = coordinator
+        previewRotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.initial, .new]
+        ) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.applyCurrentVideoRotation()
+            }
+        }
+    }
+
+    private func applyCurrentVideoRotation() {
+        guard let connection = videoPreviewLayer.connection else { return }
+        let angle: CGFloat
+        if let coordinator = rotationCoordinator {
+            angle = coordinator.videoRotationAngleForHorizonLevelPreview
+        } else {
+            angle = Self.fallbackRotationAngle(for: window?.windowScene?.interfaceOrientation)
+        }
+        if connection.isVideoRotationAngleSupported(angle), connection.videoRotationAngle != angle {
+            connection.videoRotationAngle = angle
+        }
+    }
+
+    private static func fallbackRotationAngle(for orientation: UIInterfaceOrientation?) -> CGFloat {
+        switch orientation {
+        case .portrait:
+            90
+        case .portraitUpsideDown:
+            270
+        case .landscapeLeft:
+            180
+        case .landscapeRight:
+            0
+        default:
+            90
+        }
     }
 }

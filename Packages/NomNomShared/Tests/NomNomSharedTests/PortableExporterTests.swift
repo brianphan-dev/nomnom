@@ -239,4 +239,111 @@ struct PortableExporterTests {
         #expect(md.contains("calories_kcal: 0"))
         #expect(md.contains("_No meals logged._"))
     }
+
+    @Test("obsidianDailyMarkdownByDate matches single-day rendering and scales linearly on large histories")
+    func obsidianDailyMarkdownByDateEquivalenceAndSpeed() throws {
+        let meals = sampleMeals()
+        let batch = PortableExporter.obsidianDailyMarkdownByDate(meals: meals)
+        #expect(batch.map(\.localDate) == ["2026-11-26", "2026-11-27"])
+
+        for entry in batch {
+            let single = PortableExporter.obsidianDailyMarkdown(date: entry.localDate, meals: meals)
+            #expect(entry.markdown == single)
+        }
+
+        // Verify optional DailyNutritionTargets frontmatter rendering
+        let targets = DailyNutritionTargets(caloriesKcal: 2250, proteinG: 165, carbsG: 230, fatG: 75)
+        let batchWithTargets = PortableExporter.obsidianDailyMarkdownByDate(meals: meals, targets: targets)
+        let day27 = try #require(batchWithTargets.first { $0.localDate == "2026-11-27" })
+        #expect(day27.markdown.contains("target_calories_kcal: 2250\n"))
+        #expect(day27.markdown.contains("target_protein_g: 165\n"))
+        let singleWithTargets = PortableExporter.obsidianDailyMarkdown(
+            localDate: "2026-11-27",
+            mealsForDate: meals.filter { $0.localDate == "2026-11-27" },
+            targets: targets
+        )
+        #expect(day27.markdown == singleWithTargets)
+
+        // O(M) performance sanity check across 1,500 days x 4 meals = 6,000 meals
+        let baseDate = NomNomJSON.parseISO8601("2022-01-01T12:00:00.000Z")!
+        var bulkMeals: [Meal] = []
+        bulkMeals.reserveCapacity(6_000)
+        for dayIdx in 0..<1_500 {
+            let year = 2022 + (dayIdx / 365)
+            let rem = dayIdx % 365
+            let month = (rem / 28) + 1
+            let day = (rem % 28) + 1
+            let localDate = "\(year)-\(month < 10 ? "0" : "")\(month)-\(day < 10 ? "0" : "")\(day)"
+            for slot in 0..<4 {
+                let ts = baseDate.addingTimeInterval(Double(dayIdx * 86_400 + slot * 10_800))
+                bulkMeals.append(
+                    Meal(
+                        localDate: localDate,
+                        eatenAt: ts,
+                        mealType: MealType.allCases[slot],
+                        title: "Meal \(slot + 1)",
+                        captureMethod: .importedMFP,
+                        items: [
+                            MealEntryItem(
+                                displayName: "Item \(slot)",
+                                servingLabel: "1 serving",
+                                nutrition: NutritionSnapshot(caloriesKcal: 500, proteinG: 30, carbsG: 50, fatG: 18)
+                            ),
+                        ],
+                        createdAt: ts,
+                        updatedAt: ts
+                    )
+                )
+            }
+        }
+
+        let start = ContinuousClock.now
+        let generated = PortableExporter.obsidianDailyMarkdownByDate(meals: bulkMeals)
+        let elapsed = ContinuousClock.now - start
+        #expect(generated.count == Set(bulkMeals.map(\.localDate)).count)
+        #expect(elapsed < .seconds(5))
+    }
+
+    @Test("DiaryExport round-trips optional recipes and targets while remaining backwards compatible")
+    func diaryExportWithRecipesAndTargets() throws {
+        let exportedAt = NomNomJSON.parseISO8601("2026-11-27T23:59:59.000Z")!
+        let meals = sampleMeals()
+        let recipe = Recipe(
+            name: "Chicken & Rice Prep",
+            defaultMealType: .lunch,
+            totalServings: 4,
+            items: [
+                MealEntryItem(
+                    displayName: "Chicken Thighs",
+                    servingLabel: "500g",
+                    nutrition: NutritionSnapshot(caloriesKcal: 900, proteinG: 100, carbsG: 0, fatG: 50)
+                ),
+            ],
+            createdAt: exportedAt,
+            updatedAt: exportedAt
+        )
+        let deletedRecipe = Recipe(
+            name: "Archived Soup",
+            createdAt: exportedAt,
+            updatedAt: exportedAt,
+            deletedAt: exportedAt
+        )
+        let targets = DailyNutritionTargets(caloriesKcal: 2300, proteinG: 170, carbsG: 240, fatG: 72)
+
+        let export = PortableExporter.makeDiaryExport(
+            meals: meals,
+            recipes: [recipe, deletedRecipe],
+            targets: targets,
+            appVersion: "1.1.0",
+            exportedAt: exportedAt
+        )
+
+        #expect(export.manifest.recipeCount == 1)
+        #expect(export.recipes == [recipe])
+        #expect(export.targets == targets)
+
+        let encoded = try PortableExporter.encodeJSON(export)
+        let decoded = try PortableExporter.decodeJSON(encoded)
+        #expect(decoded == export)
+    }
 }

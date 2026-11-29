@@ -210,6 +210,7 @@ private final class SpeechCaptureEngine: @unchecked Sendable {
         var audioEngine: AVAudioEngine?
         var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
         var recognitionTask: SFSpeechRecognitionTask?
+        var notificationObservers: [NSObjectProtocol] = []
         var hasInstalledTap: Bool = false
         var isStopping: Bool = false
         var lastLevelEmitTime: CFAbsoluteTime = 0
@@ -259,7 +260,9 @@ private final class SpeechCaptureEngine: @unchecked Sendable {
 
         let requestBox = UncheckedSendableBox(value: request)
 
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+        // Pass `format: nil` so AVAudioEngine binds to the hardware input format dynamically,
+        // avoiding an Obj-C NSException when Bluetooth HFP / AirPods sample rates change.
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
             requestBox.value.append(buffer)
 
             guard let self else { return }
@@ -279,12 +282,64 @@ private final class SpeechCaptureEngine: @unchecked Sendable {
             }
         }
 
+        let center = NotificationCenter.default
+        let interruptionObserver = center.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: audioSession,
+            queue: nil
+        ) { [weak self] notification in
+            guard let rawType = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: rawType),
+                  type == .began
+            else {
+                return
+            }
+            self?.handleSystemInterruption(onError: onError)
+        }
+
+        let routeChangeObserver = center.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: audioSession,
+            queue: nil
+        ) { [weak self] notification in
+            guard let rawReason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: rawReason)
+            else {
+                return
+            }
+            switch reason {
+            case .oldDeviceUnavailable, .newDeviceAvailable, .noSuitableRouteForCategory:
+                self?.handleSystemInterruption(onError: onError)
+            default:
+                break
+            }
+        }
+
+        let configChangeObserver = center.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: audioEngine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleSystemInterruption(onError: onError)
+        }
+
+        // Clear `isStopping` and publish active engine/observers BEFORE starting audio or
+        // recognition so early audio levels, errors, or interruptions are never dropped.
+        stateLock.withLockUnchecked { state in
+            state.audioEngine = audioEngine
+            state.recognitionRequest = request
+            state.recognitionTask = nil
+            state.notificationObservers = [interruptionObserver, routeChangeObserver, configChangeObserver]
+            state.hasInstalledTap = true
+            state.isStopping = false
+            state.lastLevelEmitTime = 0
+        }
+
         audioEngine.prepare()
         do {
             try audioEngine.start()
         } catch {
-            inputNode.removeTap(onBus: 0)
-            try? audioSession.setActive(false, options: .notifyOthersOnDeactivation)
+            stop()
             return .audioSessionFailed
         }
 
@@ -315,30 +370,50 @@ private final class SpeechCaptureEngine: @unchecked Sendable {
             }
         }
 
-        stateLock.withLockUnchecked { state in
-            state.audioEngine = audioEngine
-            state.recognitionRequest = request
+        let stoppedDuringStartup = stateLock.withLockUnchecked { state -> Bool in
+            if state.isStopping {
+                return true
+            }
             state.recognitionTask = recognitionTask
-            state.hasInstalledTap = true
-            state.isStopping = false
-            state.lastLevelEmitTime = 0
+            return false
+        }
+
+        if stoppedDuringStartup {
+            recognitionTask.cancel()
         }
 
         return nil
     }
 
     func stop() {
-        let snapshot = stateLock.withLockUnchecked { state -> (AVAudioEngine?, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, Bool) in
+        let snapshot = stateLock.withLockUnchecked { state -> (
+            AVAudioEngine?,
+            SFSpeechAudioBufferRecognitionRequest?,
+            SFSpeechRecognitionTask?,
+            [NSObjectProtocol],
+            Bool
+        ) in
             state.isStopping = true
-            let current = (state.audioEngine, state.recognitionRequest, state.recognitionTask, state.hasInstalledTap)
+            let current = (
+                state.audioEngine,
+                state.recognitionRequest,
+                state.recognitionTask,
+                state.notificationObservers,
+                state.hasInstalledTap
+            )
             state.audioEngine = nil
             state.recognitionRequest = nil
             state.recognitionTask = nil
+            state.notificationObservers.removeAll()
             state.hasInstalledTap = false
             return current
         }
 
-        let (audioEngine, request, task, hasTap) = snapshot
+        let (audioEngine, request, task, observers, hasTap) = snapshot
+
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
 
         if let audioEngine {
             if audioEngine.isRunning {
@@ -357,20 +432,39 @@ private final class SpeechCaptureEngine: @unchecked Sendable {
         }
     }
 
+    private func handleSystemInterruption(onError: @escaping @Sendable (SpeechEngineFailure) -> Void) {
+        let shouldHandle = stateLock.withLockUnchecked { !$0.isStopping }
+        guard shouldHandle else { return }
+        stop()
+        onError(.recognitionInterrupted)
+    }
+
     private static func normalizedAudioLevel(from buffer: AVAudioPCMBuffer) -> Double {
         let frameCount = Int(buffer.frameLength)
-        guard frameCount > 0, let channelData = buffer.floatChannelData else {
+        guard frameCount > 0 else { return 0 }
+
+        let rms: Double
+        if let channelData = buffer.floatChannelData {
+            let samples = channelData[0]
+            var sumSquares: Double = 0
+            for index in 0..<frameCount {
+                let sample = Double(samples[index])
+                sumSquares += sample * sample
+            }
+            rms = sqrt(sumSquares / Double(frameCount))
+        } else if let int16Data = buffer.int16ChannelData {
+            let samples = int16Data[0]
+            let scale = 1.0 / Double(Int16.max)
+            var sumSquares: Double = 0
+            for index in 0..<frameCount {
+                let sample = Double(samples[index]) * scale
+                sumSquares += sample * sample
+            }
+            rms = sqrt(sumSquares / Double(frameCount))
+        } else {
             return 0
         }
 
-        let samples = channelData[0]
-        var sumSquares: Double = 0
-        for index in 0..<frameCount {
-            let sample = Double(samples[index])
-            sumSquares += sample * sample
-        }
-
-        let rms = sqrt(sumSquares / Double(frameCount))
         let decibels = 20.0 * log10(max(rms, 1e-6))
         // Map typical spoken voice range (-55 dB to -12 dB) onto 0...1.
         return min(max((decibels + 55.0) / 43.0, 0), 1)

@@ -1,10 +1,11 @@
 import Foundation
 import CoreGraphics
+import UIKit
 import Testing
 @testable import nomnom
 import NomNomShared
 
-@Suite("nomnom App Adaptive Layout & Review Draft")
+@Suite("nomnom App Adaptive Layout & Review Draft", .serialized)
 struct NomNomAppTests {
     @Test("Resolves iPhone, iPhone Duo folded, iPhone Duo unfolded, and iPad form factors")
     func layoutClassResolution() {
@@ -857,5 +858,212 @@ struct NomNomAppTests {
         #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(mealBId.uuidString).jpg").path))
         #expect(AppPhotoStorage.loadPhotos(for: mealBWithIds, in: tempDir).isEmpty)
         #expect(AppPhotoStorage.loadPhotos(for: mealBEmptyIds, in: tempDir).isEmpty)
+    }
+
+    @Test("AppPhotoStorage.saveSinglePhoto round-trips and deleteAllLocalPhotos / LocalAppDataCleaner clear local files")
+    func photoSingleSaveAndLocalDataCleanup() throws {
+        let tempPhotosDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-single-photo-tests-\(UUID().uuidString)", isDirectory: true)
+        let tempPendingDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-pending-cleanup-tests-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempPhotosDir)
+            try? FileManager.default.removeItem(at: tempPendingDir)
+        }
+
+        let mealId = UUID()
+        let eatenAt = Date(timeIntervalSince1970: 1_764_320_400)
+        let photo1Id = UUID()
+        let photo2Id = UUID()
+        let photo1Bytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
+        let photo2Bytes = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x03, 0x04])
+
+        AppPhotoStorage.saveSinglePhoto(photo1Bytes, photoId: photo1Id, forMealId: mealId, in: tempPhotosDir)
+        AppPhotoStorage.saveSinglePhoto(photo2Bytes, photoId: photo2Id, forMealId: mealId, in: tempPhotosDir)
+        // Saving the same photoId again should not duplicate its entry in the meal index.
+        AppPhotoStorage.saveSinglePhoto(photo1Bytes, photoId: photo1Id, forMealId: mealId, in: tempPhotosDir)
+
+        let mealWithIds = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .lunch,
+            title: "Cloud synced lunch",
+            captureMethod: .photoAI,
+            photoIds: [photo1Id, photo2Id]
+        )
+        let mealWithoutIds = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .lunch,
+            title: "Cloud synced lunch",
+            captureMethod: .photoAI,
+            photoIds: []
+        )
+
+        let loaded = AppPhotoStorage.loadPhotos(for: mealWithIds, in: tempPhotosDir)
+        #expect(loaded.map(\.id) == [photo1Id, photo2Id])
+        #expect(loaded.map(\.jpegData) == [photo1Bytes, photo2Bytes])
+        #expect(AppPhotoStorage.loadPrimaryPhotoData(for: mealWithIds, in: tempPhotosDir) == photo1Bytes)
+
+        let recoveredViaIndex = AppPhotoStorage.loadPhotos(for: mealWithoutIds, in: tempPhotosDir)
+        #expect(recoveredViaIndex.map(\.id) == [photo1Id, photo2Id])
+
+        AppPhotoStorage.deleteAllLocalPhotos(in: tempPhotosDir)
+        #expect(AppPhotoStorage.loadPhotos(for: mealWithIds, in: tempPhotosDir).isEmpty)
+        #expect(AppPhotoStorage.loadPhotos(for: mealWithoutIds, in: tempPhotosDir).isEmpty)
+
+        let pendingContext = PendingAIContext(
+            mealId: mealId,
+            description: "Pending cleanup meal",
+            combinedPromptContext: "Meal category: Lunch"
+        )
+        PendingAIContextStorage.save(pendingContext, in: tempPendingDir)
+        #expect(PendingAIContextStorage.load(forMealId: mealId, in: tempPendingDir) != nil)
+        PendingAIContextStorage.deleteAll(in: tempPendingDir)
+        #expect(PendingAIContextStorage.load(forMealId: mealId, in: tempPendingDir) == nil)
+
+        // Verify LocalAppDataCleaner.clearAllLocalFilesAndCaches() wipes default local photos,
+        // pending AI context files, quick summary cache, and queued Siri handoffs.
+        let defaultMealId = UUID()
+        let defaultPhotoId = UUID()
+        let defaultMeal = Meal(
+            id: defaultMealId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .dinner,
+            title: "Cleanup check",
+            captureMethod: .photoAI,
+            photoIds: [defaultPhotoId]
+        )
+        AppPhotoStorage.saveSinglePhoto(photo1Bytes, photoId: defaultPhotoId, forMealId: defaultMealId)
+        PendingAIContextStorage.save(
+            PendingAIContext(
+                mealId: defaultMealId,
+                description: "Cleanup check",
+                combinedPromptContext: "Meal category: Dinner"
+            )
+        )
+        NomNomQuickSummaryCache.save(
+            NomNomQuickSummarySnapshot(
+                kcal: 1100,
+                targetKcal: 2100,
+                proteinG: 80,
+                carbsG: 110,
+                fatG: 35,
+                mealCount: 2,
+                localDate: "2026-11-28"
+            )
+        )
+        NomNomQuickSummaryCache.markOpenLogMealRequested()
+        NomNomQuickSummaryCache.enqueueQuickLog(PendingQuickLogMeal(description: "Matcha latte", mealType: .breakfast))
+
+        LocalAppDataCleaner.clearAllLocalFilesAndCaches()
+
+        #expect(AppPhotoStorage.loadPhotos(for: defaultMeal).isEmpty)
+        #expect(PendingAIContextStorage.load(forMealId: defaultMealId) == nil)
+        #expect(NomNomQuickSummaryCache.load() == nil)
+        #expect(NomNomQuickSummaryCache.consumeOpenLogMealRequest() == false)
+        #expect(NomNomQuickSummaryCache.loadPendingQuickLogs().isEmpty)
+    }
+
+    @Test("NomNomQuickSummarySnapshot encodes and decodes optional macro targets cleanly")
+    func quickSummarySnapshotOptionalMacroTargetsCodable() throws {
+        let encoder = NomNomJSON.makeEncoder()
+        let decoder = NomNomJSON.makeDecoder()
+        let fixedDate = Date(timeIntervalSince1970: 1_764_350_000)
+
+        let snapshotWithTargets = NomNomQuickSummarySnapshot(
+            kcal: 1540,
+            targetKcal: 2200,
+            proteinG: 118,
+            carbsG: 152,
+            fatG: 49,
+            targetProteinG: 165,
+            targetCarbsG: 230,
+            targetFatG: 72,
+            mealCount: 3,
+            localDate: "2026-11-28",
+            updatedAt: fixedDate
+        )
+
+        let encoded = try encoder.encode(snapshotWithTargets)
+        let decoded = try decoder.decode(NomNomQuickSummarySnapshot.self, from: encoded)
+        #expect(decoded == snapshotWithTargets)
+        #expect(decoded.targetProteinG == 165)
+        #expect(decoded.targetCarbsG == 230)
+        #expect(decoded.targetFatG == 72)
+
+        // Verify legacy JSON without macro target fields decodes with nil optional targets.
+        let legacyJSON = """
+        {
+            "kcal": 1200,
+            "targetKcal": 2100,
+            "proteinG": 90,
+            "carbsG": 120,
+            "fatG": 40,
+            "mealCount": 2,
+            "localDate": "2026-11-28",
+            "updatedAt": "2026-11-28T12:00:00.000Z"
+        }
+        """
+        let legacyDecoded = try decoder.decode(NomNomQuickSummarySnapshot.self, from: Data(legacyJSON.utf8))
+        #expect(legacyDecoded.kcal == 1200)
+        #expect(legacyDecoded.targetKcal == 2100)
+        #expect(legacyDecoded.targetProteinG == nil)
+        #expect(legacyDecoded.targetCarbsG == nil)
+        #expect(legacyDecoded.targetFatG == nil)
+
+        // Verify default initializer omits optional macro targets cleanly as nil.
+        let snapshotWithoutTargets = NomNomQuickSummarySnapshot(
+            kcal: 900,
+            targetKcal: 2000,
+            proteinG: 70,
+            carbsG: 90,
+            fatG: 30,
+            mealCount: 1,
+            localDate: "2026-11-28",
+            updatedAt: fixedDate
+        )
+        let encodedWithoutTargets = try encoder.encode(snapshotWithoutTargets)
+        let decodedWithoutTargets = try decoder.decode(NomNomQuickSummarySnapshot.self, from: encodedWithoutTargets)
+        #expect(decodedWithoutTargets.targetProteinG == nil)
+        #expect(decodedWithoutTargets.targetCarbsG == nil)
+        #expect(decodedWithoutTargets.targetFatG == nil)
+    }
+
+    @Test("AppPhotoStorage.compressForArchival produces valid downscaled JPEG bytes")
+    func photoCompressForArchivalProducesDownscaledJPEG() throws {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        let sourceSize = CGSize(width: 2400, height: 1600)
+        let renderer = UIGraphicsImageRenderer(size: sourceSize, format: format)
+        let sourceImage = renderer.image { ctx in
+            UIColor(red: 0.94, green: 0.91, blue: 0.86, alpha: 1).setFill()
+            ctx.fill(CGRect(origin: .zero, size: sourceSize))
+            UIColor(red: 0.85, green: 0.42, blue: 0.24, alpha: 1).setFill()
+            ctx.fill(CGRect(x: 400, y: 300, width: 1200, height: 800))
+        }
+        let rawPNG = try #require(sourceImage.pngData())
+
+        let compressed = AppPhotoStorage.compressForArchival(rawPNG)
+        #expect(!compressed.isEmpty)
+        // JPEG files start with SOI marker 0xFF 0xD8.
+        #expect(compressed.count >= 2)
+        #expect(compressed[0] == 0xFF)
+        #expect(compressed[1] == 0xD8)
+
+        let decodedImage = try #require(UIImage(data: compressed))
+        let cgImage = try #require(decodedImage.cgImage)
+        #expect(max(cgImage.width, cgImage.height) <= 1200)
+        #expect(max(cgImage.width, cgImage.height) < 2400)
+        #expect(cgImage.width > cgImage.height)
+        #expect(min(cgImage.width, cgImage.height) > 0)
+
+        // Non-image bytes fall back cleanly without crashing.
+        let fallbackBytes = Data("not-an-image".utf8)
+        #expect(AppPhotoStorage.compressForArchival(fallbackBytes) == fallbackBytes)
     }
 }

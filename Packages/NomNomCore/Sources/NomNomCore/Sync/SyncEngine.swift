@@ -29,17 +29,23 @@ public struct SyncSnapshot: Sendable, Equatable {
     public var queuedCount: Int
     public var lastSyncedAt: Date?
     public var lastSyncSeq: Int64
+    public var totalToPush: Int
+    public var pushedSoFar: Int
 
     public init(
         status: SyncStatus = .synced,
         queuedCount: Int = 0,
         lastSyncedAt: Date? = nil,
-        lastSyncSeq: Int64 = 0
+        lastSyncSeq: Int64 = 0,
+        totalToPush: Int = 0,
+        pushedSoFar: Int = 0
     ) {
         self.status = status
         self.queuedCount = queuedCount
         self.lastSyncedAt = lastSyncedAt
         self.lastSyncSeq = lastSyncSeq
+        self.totalToPush = totalToPush
+        self.pushedSoFar = pushedSoFar
     }
 }
 
@@ -48,6 +54,7 @@ public struct SyncReport: Sendable, Equatable {
     public var pulledMealCount: Int
     public var pulledFoodItemCount: Int
     public var pulledPhotoAssetCount: Int
+    public var pulledRecipeCount: Int
     public var latestSyncSeq: Int64
     public var syncedAt: Date
 
@@ -56,6 +63,7 @@ public struct SyncReport: Sendable, Equatable {
         pulledMealCount: Int,
         pulledFoodItemCount: Int,
         pulledPhotoAssetCount: Int,
+        pulledRecipeCount: Int = 0,
         latestSyncSeq: Int64,
         syncedAt: Date
     ) {
@@ -63,6 +71,7 @@ public struct SyncReport: Sendable, Equatable {
         self.pulledMealCount = pulledMealCount
         self.pulledFoodItemCount = pulledFoodItemCount
         self.pulledPhotoAssetCount = pulledPhotoAssetCount
+        self.pulledRecipeCount = pulledRecipeCount
         self.latestSyncSeq = latestSyncSeq
         self.syncedAt = syncedAt
     }
@@ -91,12 +100,17 @@ public actor SyncEngine {
     private let credentialStore: any SessionCredentialStore
     private let pushBatchSize: Int
     private let pullPageLimit: Int
+    private let maxRetryAttempts: Int
+    private let retryBaseDelayNanoseconds: UInt64
+    private let maxRetryAfterNanoseconds: UInt64
     private let decoder: JSONDecoder
 
     private var status: SyncStatus = .synced
     private var queuedCount: Int = 0
     private var lastSyncedAt: Date?
     private var lastSyncSeq: Int64 = 0
+    private var totalToPush: Int = 0
+    private var pushedSoFar: Int = 0
     private var inFlightSyncTask: Task<SyncReport, Error>?
     private var observers: [UUID: AsyncStream<SyncSnapshot>.Continuation] = [:]
 
@@ -104,14 +118,20 @@ public actor SyncEngine {
         store: LocalDiaryStore,
         apiClient: any NomNomAPIClientProtocol,
         credentialStore: any SessionCredentialStore,
-        pushBatchSize: Int = 50,
-        pullPageLimit: Int = 200
+        pushBatchSize: Int = 100,
+        pullPageLimit: Int = 200,
+        maxRetryAttempts: Int = 3,
+        retryBaseDelayNanoseconds: UInt64 = 250_000_000,
+        maxRetryAfterNanoseconds: UInt64 = 15_000_000_000
     ) {
         self.store = store
         self.apiClient = apiClient
         self.credentialStore = credentialStore
         self.pushBatchSize = max(1, pushBatchSize)
         self.pullPageLimit = max(1, pullPageLimit)
+        self.maxRetryAttempts = max(1, maxRetryAttempts)
+        self.retryBaseDelayNanoseconds = retryBaseDelayNanoseconds
+        self.maxRetryAfterNanoseconds = maxRetryAfterNanoseconds
         self.decoder = NomNomJSON.makeDecoder()
     }
 
@@ -120,7 +140,9 @@ public actor SyncEngine {
             status: status,
             queuedCount: queuedCount,
             lastSyncedAt: lastSyncedAt,
-            lastSyncSeq: lastSyncSeq
+            lastSyncSeq: lastSyncSeq,
+            totalToPush: totalToPush,
+            pushedSoFar: pushedSoFar
         )
     }
 
@@ -189,6 +211,8 @@ public actor SyncEngine {
 
     private func performSync() async throws -> SyncReport {
         queuedCount = try await store.pendingOutboxCount()
+        totalToPush = queuedCount
+        pushedSoFar = 0
         lastSyncSeq = try await store.lastSyncSeq()
         lastSyncedAt = try await store.lastSyncedAt()
         status = .syncing
@@ -198,7 +222,7 @@ public actor SyncEngine {
             let deviceId = try credentialStore.getOrCreateDeviceId()
             var totalPushed = 0
 
-            // Phase 1: Drain local outbox in chronological batches.
+            // Phase 1: Drain local outbox in chronological FIFO batches.
             while true {
                 let batchRecords = try await store.pendingOutboxMutations(limit: pushBatchSize)
                 if batchRecords.isEmpty {
@@ -207,7 +231,9 @@ public actor SyncEngine {
 
                 let mutations = try batchRecords.map { try $0.toSyncMutation(decoder: decoder) }
                 let pushRequest = SyncPushRequest(deviceId: deviceId, mutations: mutations)
-                let pushResponse = try await apiClient.pushSync(pushRequest)
+                let pushResponse = try await withTransientRetry {
+                    try await self.apiClient.pushSync(pushRequest)
+                }
 
                 var completedIds: [UUID] = []
                 var rejectedAcks: [SyncMutationAck] = []
@@ -231,7 +257,9 @@ public actor SyncEngine {
                 if !completedIds.isEmpty {
                     try await store.markOutboxCompleted(ids: completedIds)
                     totalPushed += completedIds.count
+                    pushedSoFar = totalPushed
                     queuedCount = try await store.pendingOutboxCount()
+                    totalToPush = max(totalToPush, pushedSoFar + queuedCount)
                     broadcast(currentSnapshot())
                 }
 
@@ -252,18 +280,23 @@ public actor SyncEngine {
             var pulledMeals = 0
             var pulledFoodItems = 0
             var pulledPhotoAssets = 0
+            var pulledRecipes = 0
             var latestServerTime = Date()
 
             while true {
-                let changes = try await apiClient.fetchSyncChanges(
-                    afterSeq: cursor,
-                    limit: pullPageLimit
-                )
+                let currentCursor = cursor
+                let changes = try await withTransientRetry {
+                    try await self.apiClient.fetchSyncChanges(
+                        afterSeq: currentCursor,
+                        limit: self.pullPageLimit
+                    )
+                }
                 try await store.applyRemoteChanges(changes)
 
                 pulledMeals += changes.meals.count
                 pulledFoodItems += changes.foodItems.count
                 pulledPhotoAssets += changes.photoAssets.count
+                pulledRecipes += changes.recipes.count
                 latestServerTime = changes.serverTime
 
                 let nextCursor = max(cursor, changes.nextSeq)
@@ -277,6 +310,8 @@ public actor SyncEngine {
             lastSyncSeq = try await store.lastSyncSeq()
             lastSyncedAt = try await store.lastSyncedAt() ?? latestServerTime
             queuedCount = try await store.pendingOutboxCount()
+            totalToPush = 0
+            pushedSoFar = 0
             status = .synced
             broadcast(currentSnapshot())
 
@@ -285,11 +320,14 @@ public actor SyncEngine {
                 pulledMealCount: pulledMeals,
                 pulledFoodItemCount: pulledFoodItems,
                 pulledPhotoAssetCount: pulledPhotoAssets,
+                pulledRecipeCount: pulledRecipes,
                 latestSyncSeq: lastSyncSeq,
                 syncedAt: lastSyncedAt ?? latestServerTime
             )
         } catch {
             queuedCount = (try? await store.pendingOutboxCount()) ?? queuedCount
+            totalToPush = 0
+            pushedSoFar = 0
             if Self.isOfflineError(error) {
                 status = .offline
             } else {
@@ -298,6 +336,73 @@ public actor SyncEngine {
             broadcast(currentSnapshot())
             throw error
         }
+    }
+
+    private func withTransientRetry<T: Sendable>(
+        operation: () async throws -> T
+    ) async throws -> T {
+        var attempt = 0
+        while true {
+            attempt += 1
+            do {
+                return try await operation()
+            } catch {
+                guard attempt < maxRetryAttempts,
+                      !Task.isCancelled,
+                      let delayNanos = retryDelayNanoseconds(for: error, attempt: attempt)
+                else {
+                    throw error
+                }
+                if delayNanos > 0 {
+                    try await Task.sleep(nanoseconds: delayNanos)
+                }
+            }
+        }
+    }
+
+    private func retryDelayNanoseconds(for error: Error, attempt: Int) -> UInt64? {
+        if let apiError = error as? NomNomAPIError {
+            switch apiError {
+            case let .serverError(statusCode, _) where statusCode == 502 || statusCode == 503 || statusCode == 504:
+                return exponentialBackoffNanoseconds(attempt: attempt)
+            case let .quotaExceeded(_, retryAfterSeconds, _):
+                if let retryAfterSeconds, retryAfterSeconds >= 0 {
+                    let requested = UInt64(retryAfterSeconds) * 1_000_000_000
+                    return min(requested, maxRetryAfterNanoseconds)
+                }
+                return exponentialBackoffNanoseconds(attempt: attempt)
+            case let .transportError(code, _):
+                let transientCodes: Set<Int> = [
+                    URLError.networkConnectionLost.rawValue,
+                    URLError.timedOut.rawValue,
+                    URLError.cannotConnectToHost.rawValue,
+                    URLError.cannotFindHost.rawValue,
+                    URLError.dnsLookupFailed.rawValue,
+                ]
+                return transientCodes.contains(code) ? exponentialBackoffNanoseconds(attempt: attempt) : nil
+            default:
+                return nil
+            }
+        }
+
+        if let urlError = error as? URLError {
+            let transientCodes: Set<URLError.Code> = [
+                .networkConnectionLost,
+                .timedOut,
+                .cannotConnectToHost,
+                .cannotFindHost,
+                .dnsLookupFailed,
+            ]
+            return transientCodes.contains(urlError.code) ? exponentialBackoffNanoseconds(attempt: attempt) : nil
+        }
+
+        return nil
+    }
+
+    private func exponentialBackoffNanoseconds(attempt: Int) -> UInt64 {
+        let shift = UInt64(max(0, min(attempt - 1, 6)))
+        let scaled = retryBaseDelayNanoseconds << shift
+        return min(scaled, maxRetryAfterNanoseconds)
     }
 
     private static func isOfflineError(_ error: Error) -> Bool {

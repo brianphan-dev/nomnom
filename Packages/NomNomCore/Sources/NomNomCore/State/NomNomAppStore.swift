@@ -4,35 +4,6 @@ import Observation
 
 // MARK: - Supporting State Models
 
-/// User-configurable daily calorie and macro targets.
-public struct DailyNutritionTargets: Codable, Sendable, Equatable {
-    public var caloriesKcal: Int
-    public var proteinG: Int
-    public var carbsG: Int
-    public var fatG: Int
-
-    public static let `default` = DailyNutritionTargets(
-        caloriesKcal: 2100,
-        proteinG: 150,
-        carbsG: 215,
-        fatG: 70
-    )
-
-    public init(
-        caloriesKcal: Int = 2100,
-        proteinG: Int = 150,
-        carbsG: Int = 215,
-        fatG: Int = 70
-    ) {
-        self.caloriesKcal = caloriesKcal
-        self.proteinG = proteinG
-        self.carbsG = carbsG
-        self.fatG = fatG
-    }
-}
-
-public typealias MacroTargets = DailyNutritionTargets
-
 /// Daily aggregated totals powering the iPhone Duo & iPad 7-day trend panel.
 public struct DayCaloriePoint: Sendable, Equatable, Identifiable {
     public var id: String { localDate }
@@ -104,6 +75,7 @@ public final class NomNomAppStore {
     private let userDefaults: UserDefaults?
     private let timeZone: TimeZone
     private var reachabilityTask: Task<Void, Never>?
+    private var isHydratingRemoteTargets: Bool = false
 
     // MARK: Auth State
 
@@ -111,7 +83,13 @@ public final class NomNomAppStore {
     public private(set) var currentUser: UserProfileDTO?
     public var apiBaseURL: URL {
         didSet {
+            guard NomNomAPIClient.isAllowedBaseURL(apiBaseURL) else {
+                apiBaseURL = oldValue
+                return
+            }
+            #if DEBUG
             userDefaults?.set(apiBaseURL.absoluteString, forKey: DefaultsKey.apiBaseURL)
+            #endif
             let updatedURL = apiBaseURL
             Task { await apiClient.setBaseURL(updatedURL) }
         }
@@ -128,12 +106,21 @@ public final class NomNomAppStore {
     public private(set) var recentMealsList: [Meal] = []
     public private(set) var adaptiveEnergyEstimate: AdaptiveEnergyEstimate?
     public var targets: DailyNutritionTargets {
-        didSet { persistTargets() }
+        didSet {
+            persistTargets()
+            guard !isHydratingRemoteTargets, targets != oldValue, isSignedIn else { return }
+            let updatedTargets = targets
+            let client = apiClient
+            Task {
+                _ = try? await client.updateDailyTargets(updatedTargets)
+            }
+        }
     }
 
     // MARK: Sync & Connectivity State
 
     public private(set) var syncStatus: SyncStatus = .synced
+    public private(set) var syncProgressText: String?
     public private(set) var queuedCount: Int = 0
     public private(set) var lastSyncedAt: Date?
     public private(set) var quotaRemaining: Int?
@@ -207,13 +194,21 @@ public final class NomNomAppStore {
         self.userDefaults = userDefaults
         self.selectedDate = selectedDate
 
+        let sanitizedDefault = NomNomAPIClient.isAllowedBaseURL(apiBaseURL)
+            ? apiBaseURL
+            : NomNomAPIClient.defaultBaseURL
+        #if DEBUG
         if let storedURLString = userDefaults?.string(forKey: DefaultsKey.apiBaseURL),
-           let storedURL = URL(string: storedURLString)
+           let storedURL = URL(string: storedURLString),
+           NomNomAPIClient.isAllowedBaseURL(storedURL)
         {
             self.apiBaseURL = storedURL
         } else {
-            self.apiBaseURL = apiBaseURL
+            self.apiBaseURL = sanitizedDefault
         }
+        #else
+        self.apiBaseURL = sanitizedDefault
+        #endif
 
         self.openToCamera = userDefaults?.bool(forKey: DefaultsKey.openToCamera) ?? false
         self.healthKitEnabled = userDefaults?.bool(forKey: DefaultsKey.healthKitEnabled) ?? false
@@ -255,12 +250,15 @@ public final class NomNomAppStore {
         let localStore = try LocalDiaryStore(url: dbURL)
         let keychain = KeychainStore()
         let effectiveURL: URL = {
+            #if DEBUG
             if let saved = userDefaults.string(forKey: DefaultsKey.apiBaseURL),
-               let parsed = URL(string: saved)
+               let parsed = URL(string: saved),
+               NomNomAPIClient.isAllowedBaseURL(parsed)
             {
                 return parsed
             }
-            return baseURL
+            #endif
+            return NomNomAPIClient.isAllowedBaseURL(baseURL) ? baseURL : NomNomAPIClient.defaultBaseURL
         }()
         let client = NomNomAPIClient(baseURL: effectiveURL, credentialStore: keychain)
 
@@ -282,11 +280,27 @@ public final class NomNomAppStore {
 
     // MARK: - Lifecycle & Reachability
 
+    /// Clears leftover Keychain session tokens on a fresh install detected via the `UserDefaults` sentinel.
+    /// Deleting and reinstalling the app wipes `UserDefaults` while Keychain items survive on iOS.
+    public func clearStaleKeychainOnFreshInstallIfNeeded() {
+        guard let userDefaults else { return }
+        if !userDefaults.bool(forKey: DefaultsKey.hasLaunchedBefore) {
+            try? credentialStore.clearSession()
+            isSignedIn = false
+            currentUser = nil
+            userDefaults.set(true, forKey: DefaultsKey.hasLaunchedBefore)
+        }
+    }
+
     /// Seeds local offline USDA staples on first launch, restores stored session credentials,
-    /// and hydrates today's meals, 7-day trend, and sync queue counts.
+    /// and hydrates today's meals, 7-day trend, daily targets, and sync queue counts.
     public func bootstrap(startReachability: Bool = false) async throws {
         isLoading = true
         defer { isLoading = false }
+
+        if credentialStore is KeychainStore {
+            clearStaleKeychainOnFreshInstallIfNeeded()
+        }
 
         _ = try await store.seedFoodItemsIfEmpty(DefaultUSDAStaples.catalog())
         restorePersistedSession()
@@ -294,6 +308,10 @@ public final class NomNomAppStore {
 
         if startReachability {
             startReachabilityMonitoring()
+        }
+
+        if isSignedIn, !isOffline {
+            await hydrateRemoteTargetsIfSignedIn()
         }
     }
 
@@ -326,6 +344,15 @@ public final class NomNomAppStore {
         try await reloadDiaryState()
     }
 
+    /// Updates daily calorie and macro targets locally and syncs them to the cloud when signed in.
+    public func updateTargets(_ newTargets: DailyNutritionTargets) async {
+        applyHydratedTargets(newTargets)
+        guard isSignedIn else { return }
+        if let synced = try? await apiClient.updateDailyTargets(newTargets) {
+            applyHydratedTargets(synced)
+        }
+    }
+
     // MARK: - Auth Actions
 
     @discardableResult
@@ -339,6 +366,7 @@ public final class NomNomAppStore {
             isSignedIn = true
             currentUser = response.user
             applyUserTargetsIfPresent(response.user)
+            await hydrateRemoteTargetsIfSignedIn()
             try await reloadDiaryState()
             return response
         } catch {
@@ -352,24 +380,34 @@ public final class NomNomAppStore {
         lastErrorMessage = nil
         defer { isLoading = false }
 
-        do {
-            try await apiClient.signOut()
-            isSignedIn = false
-            currentUser = nil
-            quotaRemaining = nil
-        } catch {
-            lastErrorMessage = error.localizedDescription
-            throw error
-        }
+        // Best-effort remote sign-out; always clears local credentials, SQLite, and user preferences
+        // so the user is never trapped signed in offline and a subsequent Apple ID starts clean.
+        try? await apiClient.signOut()
+        try? credentialStore.clearSession()
+
+        isSignedIn = false
+        currentUser = nil
+        quotaRemaining = nil
+        lastSyncedAt = nil
+        adaptiveEnergyEstimate = nil
+        syncStatus = .synced
+        syncProgressText = nil
+
+        try? await store.clearAllData()
+        _ = try? await store.seedFoodItemsIfEmpty(DefaultUSDAStaples.catalog())
+        resetUserDefaultsState(clearAPIBaseURLOverride: false)
+        try? await reloadDiaryState()
     }
 
-    public func deleteAccount() async throws {
+    @discardableResult
+    public func deleteAccount() async throws -> AccountDeletionReceipt {
         isLoading = true
         lastErrorMessage = nil
         defer { isLoading = false }
 
         do {
-            try await apiClient.deleteAccount()
+            let receipt = try await apiClient.deleteAccountWithReceipt()
+            try? credentialStore.clearSession()
             try await store.clearAllData()
             _ = try await store.seedFoodItemsIfEmpty(DefaultUSDAStaples.catalog())
             isSignedIn = false
@@ -378,7 +416,10 @@ public final class NomNomAppStore {
             lastSyncedAt = nil
             adaptiveEnergyEstimate = nil
             syncStatus = .synced
+            syncProgressText = nil
+            resetUserDefaultsState(clearAPIBaseURLOverride: true)
             try await reloadDiaryState()
+            return receipt
         } catch {
             lastErrorMessage = error.localizedDescription
             throw error
@@ -406,6 +447,7 @@ public final class NomNomAppStore {
     }
 
     public func updateAPIBaseURL(_ url: URL) async {
+        guard NomNomAPIClient.isAllowedBaseURL(url) else { return }
         apiBaseURL = url
         await apiClient.setBaseURL(url)
     }
@@ -524,14 +566,18 @@ public final class NomNomAppStore {
 
     public func saveRecipe(_ recipe: Recipe) async throws {
         lastErrorMessage = nil
-        try await store.saveRecipe(recipe)
+        try await store.saveRecipe(recipe, enqueueSync: true)
         recipes = try await store.allRecipes()
+        queuedCount = try await store.pendingOutboxCount()
+        triggerBackgroundSyncIfOnline()
     }
 
     public func deleteRecipe(id: UUID) async throws {
         lastErrorMessage = nil
-        try await store.deleteRecipe(id: id)
+        try await store.deleteRecipe(id: id, at: Date(), enqueueSync: true)
         recipes = try await store.allRecipes()
+        queuedCount = try await store.pendingOutboxCount()
+        triggerBackgroundSyncIfOnline()
     }
 
     // MARK: - AI Capture, Barcode & Food Search
@@ -819,8 +865,17 @@ public final class NomNomAppStore {
         _ data: Data,
         policy: DuplicatePolicy = .skip
     ) async throws -> ImportSummary {
-        lastErrorMessage = nil
         let parsed = try DiaryJSONImporter.parse(data: data)
+        return try await importParsedDiaryJSON(parsed, policy: policy)
+    }
+
+    /// Imports an already-parsed `DiaryJSONParseResult` without re-parsing JSON bytes,
+    /// restoring active meals, custom food items, non-duplicate recipes, and optional targets.
+    public func importParsedDiaryJSON(
+        _ parsed: DiaryJSONParseResult,
+        policy: DuplicatePolicy = .skip
+    ) async throws -> ImportSummary {
+        lastErrorMessage = nil
         let existingMeals = try await store.allMeals(includeDeleted: false)
 
         let reconciled = DiaryJSONImporter.reconcile(
@@ -849,13 +904,40 @@ public final class NomNomAppStore {
             mealsToInsert = filtered
         }
 
+        // Restore non-duplicate recipes cleanly when present in the archive.
+        var recipesToUpsert: [Recipe] = []
+        if !reconciled.recipesToUpsert.isEmpty {
+            let existingRecipes = try await store.allRecipes(includeDeleted: false)
+            let existingIds = Set(existingRecipes.map(\.id))
+            let existingNames = Set(
+                existingRecipes.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            )
+            var seenIds = existingIds
+            var seenNames = existingNames
+            for recipe in reconciled.recipesToUpsert where !recipe.isDeleted {
+                let normalizedName = recipe.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if seenIds.contains(recipe.id) || (policy == .skip && seenNames.contains(normalizedName)) {
+                    continue
+                }
+                seenIds.insert(recipe.id)
+                seenNames.insert(normalizedName)
+                recipesToUpsert.append(recipe)
+            }
+        }
+
         try await store.applyImport(
             mealsToInsert: mealsToInsert,
             mealIdsToDelete: reconciled.mealIdsToDelete,
             foodItemsToUpsert: reconciled.foodItemsToUpsert,
+            recipesToUpsert: recipesToUpsert,
             source: "nomnom_json",
             enqueueSync: true
         )
+
+        if let importedTargets = reconciled.targets {
+            targets = importedTargets
+        }
+
         try await reloadDiaryState()
 
         return ImportSummary(
@@ -871,8 +953,16 @@ public final class NomNomAppStore {
         _ csv: String,
         policy: DuplicatePolicy = .skip
     ) async throws -> ImportSummary {
-        lastErrorMessage = nil
         let parsed = try MyFitnessPalParser.parse(csv: csv)
+        return try await importParsedMyFitnessPal(parsed, policy: policy)
+    }
+
+    /// Imports an already-parsed `MyFitnessPalParseResult` without re-parsing the CSV string.
+    public func importParsedMyFitnessPal(
+        _ parsed: MyFitnessPalParseResult,
+        policy: DuplicatePolicy = .skip
+    ) async throws -> ImportSummary {
+        lastErrorMessage = nil
         let existingMeals = try await store.allMeals(includeDeleted: false)
 
         let reconciled = MyFitnessPalParser.reconcile(
@@ -973,10 +1063,13 @@ public final class NomNomAppStore {
         let meals = try await store.allMeals(includeDeleted: false)
         let foodItems = try await store.allFoodItems(includeDeleted: false)
         let photoAssets = try await store.allPhotoAssets(includeDeleted: false)
+        let savedRecipes = try await store.allRecipes()
         let export = PortableExporter.makeDiaryExport(
             meals: meals,
             foodItems: foodItems,
             photoAssets: photoAssets,
+            recipes: savedRecipes,
+            targets: targets,
             appVersion: appVersion
         )
         return try PortableExporter.encodeJSON(export, prettyPrinted: true)
@@ -1051,26 +1144,103 @@ public final class NomNomAppStore {
         )
     }
 
+    // MARK: - Cloud Photo Sync (Cloudflare R2)
+
+    /// Uploads a local meal JPEG photo to Cloudflare R2 using presign → PUT → complete,
+    /// preserving the local `photoId` as the canonical server `photo_assets.id`.
+    public func uploadMealPhotoToCloud(
+        photoId: UUID,
+        jpegData: Data,
+        mealId: UUID? = nil
+    ) async throws {
+        guard isSignedIn else {
+            throw NomNomAPIError.missingAccessToken
+        }
+        let hash = PureSHA256.hex(jpegData)
+        let request = PresignUploadRequest(
+            photoId: photoId,
+            mealId: mealId ?? photoId,
+            mimeType: "image/jpeg",
+            byteSize: Int64(jpegData.count),
+            sha256Hash: hash
+        )
+        let presigned = try await apiClient.presignPhotoUpload(request)
+        guard let uploadURL = URL(string: presigned.uploadUrl) else {
+            throw NomNomAPIError.invalidURL(presigned.uploadUrl)
+        }
+        try await apiClient.uploadPhotoToPresignedURL(
+            uploadURL,
+            data: jpegData,
+            contentType: "image/jpeg",
+            extraHeaders: presigned.requiredHeaders
+        )
+        try await apiClient.completePhotoUpload(photoId: presigned.photoId)
+    }
+
+    /// Downloads a synced meal photo's bytes from Cloudflare R2 via a short-lived presigned GET URL.
+    public func downloadMealPhotoFromCloud(photoId: UUID) async throws -> Data {
+        guard isSignedIn else {
+            throw NomNomAPIError.missingAccessToken
+        }
+        let downloadInfo = try await apiClient.photoDownloadURL(photoId: photoId)
+        guard let downloadURL = URL(string: downloadInfo.downloadUrl) else {
+            throw NomNomAPIError.invalidURL(downloadInfo.downloadUrl)
+        }
+        return try await apiClient.downloadPhotoData(from: downloadURL)
+    }
+
+    /// Uploads any locally tracked `PhotoAsset` rows that have not yet reached `.synced` state.
+    public func syncPendingPhotoUploads(photoLoader: @Sendable (UUID) -> Data?) async {
+        guard isSignedIn, !isOffline else { return }
+        guard let assets = try? await store.allPhotoAssets(includeDeleted: false) else { return }
+        for var asset in assets where asset.uploadState != .synced {
+            guard let jpegData = photoLoader(asset.id) else { continue }
+            do {
+                try await uploadMealPhotoToCloud(
+                    photoId: asset.id,
+                    jpegData: jpegData,
+                    mealId: asset.mealId
+                )
+                asset.uploadState = .synced
+                asset.updatedAt = Date()
+                try? await store.upsertRemotePhotoAsset(asset)
+            } catch {
+                continue
+            }
+        }
+    }
+
     // MARK: - Cloud Sync
 
     @discardableResult
     public func syncNow() async throws -> SyncReport {
         lastErrorMessage = nil
         syncStatus = .syncing
+        let engine = syncEngine
+        let progressTask = Task { [weak self] in
+            let stream = await engine.snapshots()
+            for await snapshot in stream {
+                guard let self, !Task.isCancelled else { break }
+                self.applySyncSnapshot(snapshot)
+            }
+        }
+        defer {
+            progressTask.cancel()
+            syncProgressText = nil
+        }
+
         do {
             let report = try await syncEngine.syncNow()
             isOffline = false
             isBackendHealthy = true
+            await hydrateRemoteTargetsIfSignedIn()
             try await reloadDiaryState()
             let snapshot = await syncEngine.currentSnapshot()
-            syncStatus = snapshot.status
-            queuedCount = snapshot.queuedCount
-            lastSyncedAt = snapshot.lastSyncedAt
+            applySyncSnapshot(snapshot)
             return report
         } catch {
             let snapshot = await syncEngine.currentSnapshot()
-            syncStatus = snapshot.status
-            queuedCount = snapshot.queuedCount
+            applySyncSnapshot(snapshot)
             if snapshot.status == .offline {
                 isOffline = true
             }
@@ -1080,6 +1250,36 @@ public final class NomNomAppStore {
     }
 
     // MARK: - Internal Helpers
+
+    private func applySyncSnapshot(_ snapshot: SyncSnapshot) {
+        syncStatus = snapshot.status
+        queuedCount = snapshot.queuedCount
+        lastSyncedAt = snapshot.lastSyncedAt
+        if snapshot.status == .syncing {
+            if snapshot.totalToPush > 0 {
+                syncProgressText = "Syncing \(snapshot.pushedSoFar) of \(snapshot.totalToPush)..."
+            } else {
+                syncProgressText = "Checking for updates..."
+            }
+        } else {
+            syncProgressText = nil
+        }
+    }
+
+    private func triggerBackgroundSyncIfOnline() {
+        guard isSignedIn, !isOffline else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.syncEngine.syncNow()
+            let snapshot = await self.syncEngine.currentSnapshot()
+            self.queuedCount = snapshot.queuedCount
+            if snapshot.status == .synced {
+                self.syncStatus = .synced
+                self.lastSyncedAt = snapshot.lastSyncedAt
+                try? await self.reloadDiaryState()
+            }
+        }
+    }
 
     private func restorePersistedSession() {
         guard let creds = try? credentialStore.loadCredentials(), creds.isSignedIn else {
@@ -1099,11 +1299,53 @@ public final class NomNomAppStore {
         }
     }
 
+    private func applyHydratedTargets(_ remote: DailyNutritionTargets) {
+        isHydratingRemoteTargets = true
+        targets = remote
+        isHydratingRemoteTargets = false
+        persistTargets()
+    }
+
     private func applyUserTargetsIfPresent(_ user: UserProfileDTO) {
-        if let kcal = user.dailyCalorieTarget { targets.caloriesKcal = kcal }
-        if let protein = user.dailyProteinTargetG { targets.proteinG = protein }
-        if let carbs = user.dailyCarbsTargetG { targets.carbsG = carbs }
-        if let fat = user.dailyFatTargetG { targets.fatG = fat }
+        var updated = targets
+        var changed = false
+        if let kcal = user.dailyCalorieTarget { updated.caloriesKcal = kcal; changed = true }
+        if let protein = user.dailyProteinTargetG { updated.proteinG = protein; changed = true }
+        if let carbs = user.dailyCarbsTargetG { updated.carbsG = carbs; changed = true }
+        if let fat = user.dailyFatTargetG { updated.fatG = fat; changed = true }
+        if changed {
+            applyHydratedTargets(updated)
+        }
+    }
+
+    private func hydrateRemoteTargetsIfSignedIn() async {
+        guard isSignedIn, !isOffline else { return }
+        if let remoteTargets = try? await apiClient.fetchDailyTargets() {
+            applyHydratedTargets(remoteTargets)
+        }
+    }
+
+    private func resetUserDefaultsState(clearAPIBaseURLOverride: Bool) {
+        isHydratingRemoteTargets = true
+        targets = .default
+        isHydratingRemoteTargets = false
+
+        openToCamera = false
+        healthKitEnabled = false
+        obsidianSyncEnabled = false
+        accurateModeEnabled = true
+        autoSavePhotosToLibrary = false
+
+        guard let userDefaults else { return }
+        userDefaults.removeObject(forKey: DefaultsKey.targets)
+        userDefaults.removeObject(forKey: DefaultsKey.openToCamera)
+        userDefaults.removeObject(forKey: DefaultsKey.healthKitEnabled)
+        userDefaults.removeObject(forKey: DefaultsKey.obsidianSyncEnabled)
+        userDefaults.removeObject(forKey: DefaultsKey.accurateModeEnabled)
+        userDefaults.removeObject(forKey: DefaultsKey.autoSavePhotosToLibrary)
+        if clearAPIBaseURLOverride {
+            userDefaults.removeObject(forKey: DefaultsKey.apiBaseURL)
+        }
     }
 
     private func reloadDiaryState() async throws {
@@ -1173,6 +1415,7 @@ public final class NomNomAppStore {
     }
 
     private enum DefaultsKey {
+        static let hasLaunchedBefore = "nomnom.hasLaunchedBefore"
         static let apiBaseURL = "nomnom.apiBaseURL"
         static let openToCamera = "nomnom.openToCamera"
         static let healthKitEnabled = "nomnom.healthKitEnabled"
