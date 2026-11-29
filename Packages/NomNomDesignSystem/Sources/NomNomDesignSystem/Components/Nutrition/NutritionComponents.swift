@@ -1090,11 +1090,22 @@ public struct NNWeekTrend: View {
                     )
                 }
 
-                NNCard {
-                    HStack(spacing: 14) {
-                        NNMacroBar(macro: .protein, value: averageProtein.value, target: averageProtein.target)
-                        NNMacroBar(macro: .carbs, value: averageCarbs.value, target: averageCarbs.target)
-                        NNMacroBar(macro: .fat, value: averageFat.value, target: averageFat.target)
+                VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("Weekly macros")
+                            .nnOverlineStyle()
+                        Spacer()
+                        Text("7-day daily avg")
+                            .nnOverlineStyle()
+                    }
+                    .padding(.horizontal, NNSpacing.s1)
+
+                    NNCard {
+                        HStack(spacing: 14) {
+                            NNMacroBar(macro: .protein, value: averageProtein.value, target: averageProtein.target)
+                            NNMacroBar(macro: .carbs, value: averageCarbs.value, target: averageCarbs.target)
+                            NNMacroBar(macro: .fat, value: averageFat.value, target: averageFat.target)
+                        }
                     }
                 }
 
