@@ -619,6 +619,7 @@ public enum ServerWireAdapter: Sendable {
         public let contentType: String?
         public let userHint: String?
         public let localDate: String?
+        public let accurateMode: Bool?
 
         enum CodingKeys: String, CodingKey {
             case photoID = "photo_id"
@@ -627,6 +628,7 @@ public enum ServerWireAdapter: Sendable {
             case contentType = "content_type"
             case userHint = "user_hint"
             case localDate = "local_date"
+            case accurateMode = "accurate_mode"
         }
 
         public init(
@@ -635,7 +637,8 @@ public enum ServerWireAdapter: Sendable {
             additionalImagesBase64: [String]? = nil,
             contentType: String? = "image/jpeg",
             userHint: String? = nil,
-            localDate: String? = nil
+            localDate: String? = nil,
+            accurateMode: Bool? = nil
         ) {
             self.photoID = photoID
             self.imageBase64 = imageBase64
@@ -643,6 +646,7 @@ public enum ServerWireAdapter: Sendable {
             self.contentType = contentType
             self.userHint = userHint
             self.localDate = localDate
+            self.accurateMode = accurateMode
         }
     }
 
@@ -650,17 +654,25 @@ public enum ServerWireAdapter: Sendable {
         public let description: String
         public let mealType: MealType?
         public let localDate: String?
+        public let accurateMode: Bool?
 
         enum CodingKeys: String, CodingKey {
             case description
             case mealType = "meal_type"
             case localDate = "local_date"
+            case accurateMode = "accurate_mode"
         }
 
-        public init(description: String, mealType: MealType? = nil, localDate: String? = nil) {
+        public init(
+            description: String,
+            mealType: MealType? = nil,
+            localDate: String? = nil,
+            accurateMode: Bool? = nil
+        ) {
             self.description = description
             self.mealType = mealType
             self.localDate = localDate
+            self.accurateMode = accurateMode
         }
     }
 
@@ -828,6 +840,318 @@ public enum ServerWireAdapter: Sendable {
             self.warnings = warnings
             self.quotaRemaining = quotaRemaining
             self.quotaLimit = quotaLimit
+        }
+    }
+
+    public struct ServerParseNutritionLabelRequest: Codable, Sendable, Equatable {
+        public let imageBase64: String
+        public let mimeType: String
+        public let contentType: String
+        public let barcodeGTIN: String?
+        public let localDate: String?
+
+        enum CodingKeys: String, CodingKey {
+            case imageBase64 = "image_base64"
+            case mimeType = "mime_type"
+            case contentType = "content_type"
+            case barcodeGTIN = "barcode_gtin"
+            case localDate = "local_date"
+        }
+
+        public init(
+            imageBase64: String,
+            mimeType: String = "image/jpeg",
+            barcodeGTIN: String? = nil,
+            localDate: String? = nil
+        ) {
+            self.imageBase64 = imageBase64
+            self.mimeType = mimeType
+            self.contentType = mimeType
+            self.barcodeGTIN = barcodeGTIN
+            self.localDate = localDate
+        }
+    }
+
+    public struct ServerParseNutritionLabelResponse: Codable, Sendable, Equatable {
+        public let foodItem: FoodItem
+        public let confidence: Double
+        public let provider: String
+        public let model: String
+        public let quotaRemaining: Int?
+        public let quotaLimit: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case food
+            case foodItem = "food_item"
+            case confidence
+            case provider
+            case model
+            case quotaRemaining = "quota_remaining"
+            case quotaLimit = "quota_limit"
+            // Fallback flat fields if a server returns label fields at top level
+            case id
+            case name
+            case brand
+            case barcodeGTIN = "barcode_gtin"
+            case barcode
+            case servingSizeG = "serving_size_g"
+            case servingDescription = "serving_description"
+            case caloriesPer100g = "calories_per_100g"
+            case proteinGPer100g = "protein_g_per_100g"
+            case carbsGPer100g = "carbs_g_per_100g"
+            case fatGPer100g = "fat_g_per_100g"
+            case fiberGPer100g = "fiber_g_per_100g"
+            case sugarGPer100g = "sugar_g_per_100g"
+            case sodiumMgPer100g = "sodium_mg_per_100g"
+            case saturatedFatGPer100g = "saturated_fat_g_per_100g"
+            case potassiumMgPer100g = "potassium_mg_per_100g"
+            case calories
+            case proteinG = "protein_g"
+            case carbsG = "carbs_g"
+            case fatG = "fat_g"
+            case fiberG = "fiber_g"
+            case sugarG = "sugar_g"
+            case sodiumMg = "sodium_mg"
+            case saturatedFatG = "saturated_fat_g"
+            case potassiumMg = "potassium_mg"
+        }
+
+        public init(
+            foodItem: FoodItem,
+            confidence: Double,
+            provider: String,
+            model: String,
+            quotaRemaining: Int? = nil,
+            quotaLimit: Int? = nil
+        ) {
+            self.foodItem = foodItem
+            self.confidence = confidence
+            self.provider = provider
+            self.model = model
+            self.quotaRemaining = quotaRemaining
+            self.quotaLimit = quotaLimit
+        }
+
+        public init(
+            serverFoodItem: ServerFoodItemDTO,
+            confidence: Double,
+            provider: String,
+            model: String,
+            quotaRemaining: Int? = nil,
+            quotaLimit: Int? = nil
+        ) {
+            self.foodItem = ServerWireAdapter.toDomainFoodItem(serverFoodItem)
+            self.confidence = confidence
+            self.provider = provider
+            self.model = model
+            self.quotaRemaining = quotaRemaining
+            self.quotaLimit = quotaLimit
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            self.confidence = try c.decodeIfPresent(Double.self, forKey: .confidence) ?? 0.85
+            self.provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+            self.model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+            self.quotaRemaining = try c.decodeIfPresent(Int.self, forKey: .quotaRemaining)
+            self.quotaLimit = try c.decodeIfPresent(Int.self, forKey: .quotaLimit)
+
+            for key in [CodingKeys.food, CodingKeys.foodItem] where c.contains(key) {
+                if let serverFood = try? c.decode(ServerFoodItemDTO.self, forKey: key) {
+                    self.foodItem = ServerWireAdapter.toDomainFoodItem(serverFood)
+                    return
+                }
+                if let domainFood = try? c.decode(FoodItem.self, forKey: key) {
+                    self.foodItem = domainFood
+                    return
+                }
+            }
+
+            // Fallback: flat nutrition-label response
+            let name = try c.decode(String.self, forKey: .name)
+            let brand = try c.decodeIfPresent(String.self, forKey: .brand)
+            let barcode = try c.decodeIfPresent(String.self, forKey: .barcodeGTIN)
+                ?? c.decodeIfPresent(String.self, forKey: .barcode)
+            let servingSizeG = try c.decodeIfPresent(Double.self, forKey: .servingSizeG)
+            let servingDesc = try c.decodeIfPresent(String.self, forKey: .servingDescription)
+            let id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+
+            let per100g: NutritionSnapshot
+            if let cal100 = try c.decodeIfPresent(Double.self, forKey: .caloriesPer100g) {
+                per100g = NutritionSnapshot(
+                    caloriesKcal: cal100,
+                    proteinG: try c.decodeIfPresent(Double.self, forKey: .proteinGPer100g) ?? 0,
+                    carbsG: try c.decodeIfPresent(Double.self, forKey: .carbsGPer100g) ?? 0,
+                    fatG: try c.decodeIfPresent(Double.self, forKey: .fatGPer100g) ?? 0,
+                    fiberG: try c.decodeIfPresent(Double.self, forKey: .fiberGPer100g),
+                    sugarG: try c.decodeIfPresent(Double.self, forKey: .sugarGPer100g),
+                    saturatedFatG: try c.decodeIfPresent(Double.self, forKey: .saturatedFatGPer100g),
+                    sodiumMg: try c.decodeIfPresent(Double.self, forKey: .sodiumMgPer100g),
+                    potassiumMg: try c.decodeIfPresent(Double.self, forKey: .potassiumMgPer100g)
+                )
+            } else {
+                let cal = try c.decode(Double.self, forKey: .calories)
+                let grams = (servingSizeG ?? 100.0) > 0 ? (servingSizeG ?? 100.0) : 100.0
+                let factor = 100.0 / grams
+                per100g = NutritionSnapshot(
+                    caloriesKcal: cal,
+                    proteinG: try c.decodeIfPresent(Double.self, forKey: .proteinG) ?? 0,
+                    carbsG: try c.decodeIfPresent(Double.self, forKey: .carbsG) ?? 0,
+                    fatG: try c.decodeIfPresent(Double.self, forKey: .fatG) ?? 0,
+                    fiberG: try c.decodeIfPresent(Double.self, forKey: .fiberG),
+                    sugarG: try c.decodeIfPresent(Double.self, forKey: .sugarG),
+                    saturatedFatG: try c.decodeIfPresent(Double.self, forKey: .saturatedFatG),
+                    sodiumMg: try c.decodeIfPresent(Double.self, forKey: .sodiumMg),
+                    potassiumMg: try c.decodeIfPresent(Double.self, forKey: .potassiumMg)
+                ).scaled(by: factor)
+            }
+
+            var servingOptions: [ServingOption] = []
+            if let grams = servingSizeG, grams > 0 {
+                let label = servingDesc?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                    ? servingDesc!
+                    : "1 serving (\(Int(grams.rounded()))g)"
+                servingOptions = [ServingOption(label: label, gramWeight: grams, isDefault: true)]
+            }
+
+            self.foodItem = FoodItem(
+                id: id,
+                name: name,
+                brand: brand,
+                barcode: barcode,
+                source: .labelOCR,
+                nutritionPer100g: per100g,
+                servingOptions: servingOptions
+            )
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(foodItem, forKey: .foodItem)
+            try c.encode(confidence, forKey: .confidence)
+            try c.encode(provider, forKey: .provider)
+            try c.encode(model, forKey: .model)
+            try c.encodeIfPresent(quotaRemaining, forKey: .quotaRemaining)
+            try c.encodeIfPresent(quotaLimit, forKey: .quotaLimit)
+        }
+    }
+
+    // MARK: - Meal Share Wire Models
+
+    public struct ServerCreateMealShareRequest: Codable, Sendable, Equatable {
+        public let title: String
+        public let mealType: MealType
+        public let notes: String?
+        public let servingsCount: Double
+        public let items: [ServerMealEntryItemDTO]
+        public let expiresInHours: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case title
+            case mealType = "meal_type"
+            case notes
+            case servingsCount = "servings_count"
+            case items
+            case expiresInHours = "expires_in_hours"
+        }
+
+        public init(
+            title: String,
+            mealType: MealType,
+            notes: String? = nil,
+            servingsCount: Double = 1.0,
+            items: [ServerMealEntryItemDTO],
+            expiresInHours: Int? = nil
+        ) {
+            self.title = title
+            self.mealType = mealType
+            self.notes = notes
+            self.servingsCount = servingsCount
+            self.items = items
+            self.expiresInHours = expiresInHours
+        }
+    }
+
+    /// Flexible wire envelope decoding both direct `MealSharePayload` responses
+    /// and wrapped `{ "share_code": "...", "expires_at": "...", "payload": { ... } }` responses.
+    public struct ServerMealShareResponse: Codable, Sendable, Equatable {
+        public let payload: MealSharePayload
+
+        enum CodingKeys: String, CodingKey {
+            case shareCode = "share_code"
+            case code
+            case creatorName = "creator_name"
+            case title
+            case mealType = "meal_type"
+            case notes
+            case servingsCount = "servings_count"
+            case items
+            case createdAt = "created_at"
+            case expiresAt = "expires_at"
+            case payload
+        }
+
+        public init(payload: MealSharePayload) {
+            self.payload = payload
+        }
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            let topShareCode = try c.decodeIfPresent(String.self, forKey: .shareCode)
+                ?? c.decodeIfPresent(String.self, forKey: .code)
+            let topCreatorName = try c.decodeIfPresent(String.self, forKey: .creatorName)
+            let topCreatedAt = try c.decodeIfPresent(Date.self, forKey: .createdAt)
+            let topExpiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+
+            if c.contains(.payload), var nested = try? c.decode(MealSharePayload.self, forKey: .payload) {
+                if let topShareCode, !topShareCode.isEmpty {
+                    nested.shareCode = topShareCode
+                }
+                if let topCreatorName, !topCreatorName.isEmpty, nested.creatorName == nil {
+                    nested.creatorName = topCreatorName
+                }
+                if let topCreatedAt {
+                    nested.createdAt = topCreatedAt
+                }
+                if let topExpiresAt {
+                    nested.expiresAt = topExpiresAt
+                }
+                self.payload = nested
+                return
+            }
+
+            let title = try c.decode(String.self, forKey: .title)
+            let mealType = try c.decodeIfPresent(MealType.self, forKey: .mealType) ?? .lunch
+            let notes = try c.decodeIfPresent(String.self, forKey: .notes)
+            let servingsCount = try c.decodeIfPresent(Double.self, forKey: .servingsCount) ?? 1.0
+
+            let items: [MealEntryItem]
+            if let domainItems = try? c.decode([MealEntryItem].self, forKey: .items) {
+                items = domainItems
+            } else if let serverItems = try? c.decode([ServerMealEntryItemDTO].self, forKey: .items) {
+                let placeholderMealId = UUID()
+                items = serverItems
+                    .sorted { $0.sortOrder < $1.sortOrder }
+                    .map { ServerWireAdapter.toDomainMealItem($0, mealId: placeholderMealId) }
+            } else {
+                items = []
+            }
+
+            self.payload = MealSharePayload(
+                shareCode: topShareCode,
+                creatorName: topCreatorName,
+                title: title,
+                mealType: mealType,
+                notes: notes,
+                servingsCount: servingsCount,
+                items: items,
+                createdAt: topCreatedAt ?? Date(),
+                expiresAt: topExpiresAt
+            )
+        }
+
+        public func encode(to encoder: any Encoder) throws {
+            try payload.encode(to: encoder)
         }
     }
 
@@ -1376,7 +1700,8 @@ public enum ServerWireAdapter: Sendable {
             additionalImagesBase64: request.additionalImagesBase64,
             contentType: request.mimeType,
             userHint: request.contextHint,
-            localDate: localDate ?? utcLocalDateString()
+            localDate: localDate ?? utcLocalDateString(),
+            accurateMode: request.accurateMode
         )
     }
 
@@ -1387,8 +1712,53 @@ public enum ServerWireAdapter: Sendable {
         ServerEstimateMealTextRequest(
             description: request.text,
             mealType: request.mealTypeHint,
+            localDate: localDate ?? utcLocalDateString(),
+            accurateMode: request.accurateMode
+        )
+    }
+
+    public static func toServerParseNutritionLabelRequest(
+        _ request: ParseNutritionLabelRequest,
+        localDate: String? = nil
+    ) -> ServerParseNutritionLabelRequest {
+        ServerParseNutritionLabelRequest(
+            imageBase64: request.imageBase64,
+            mimeType: request.mimeType,
+            barcodeGTIN: request.barcodeGTIN,
             localDate: localDate ?? utcLocalDateString()
         )
+    }
+
+    public static func toDomainParseNutritionLabelResponse(
+        _ wire: ServerParseNutritionLabelResponse
+    ) -> ParseNutritionLabelResponse {
+        ParseNutritionLabelResponse(
+            foodItem: wire.foodItem,
+            confidence: wire.confidence,
+            provider: wire.provider,
+            model: wire.model
+        )
+    }
+
+    public static func toServerCreateMealShareRequest(
+        _ payload: MealSharePayload
+    ) -> ServerCreateMealShareRequest {
+        let serverItems = payload.items.enumerated().map { idx, item in
+            toServerMealItem(item, sortOrder: idx)
+        }
+        return ServerCreateMealShareRequest(
+            title: payload.title,
+            mealType: payload.mealType,
+            notes: payload.notes,
+            servingsCount: payload.servingsCount,
+            items: serverItems
+        )
+    }
+
+    public static func toDomainMealSharePayload(
+        _ wire: ServerMealShareResponse
+    ) -> MealSharePayload {
+        wire.payload
     }
 
     public static func toDomainAnalyzeMealResponse(

@@ -529,6 +529,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
     public var contextHint: String?
     public var mealTypeHint: MealType?
     public var locale: String?
+    public var accurateMode: Bool?
 
     public init(
         photoId: UUID? = nil,
@@ -538,7 +539,8 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         mimeType: String = "image/jpeg",
         contextHint: String? = nil,
         mealTypeHint: MealType? = nil,
-        locale: String? = nil
+        locale: String? = nil,
+        accurateMode: Bool? = nil
     ) {
         self.photoId = photoId
         self.r2ObjectKey = r2ObjectKey
@@ -548,6 +550,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         self.contextHint = contextHint
         self.mealTypeHint = mealTypeHint
         self.locale = locale
+        self.accurateMode = accurateMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -559,6 +562,7 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
         case contextHint = "context_hint"
         case mealTypeHint = "meal_type_hint"
         case locale
+        case accurateMode = "accurate_mode"
     }
 }
 
@@ -567,17 +571,20 @@ public struct EstimateMealTextRequest: Codable, Sendable, Equatable {
     public var mealTypeHint: MealType?
     public var existingMealId: UUID?
     public var locale: String?
+    public var accurateMode: Bool?
 
     public init(
         text: String,
         mealTypeHint: MealType? = nil,
         existingMealId: UUID? = nil,
-        locale: String? = nil
+        locale: String? = nil,
+        accurateMode: Bool? = nil
     ) {
         self.text = text
         self.mealTypeHint = mealTypeHint
         self.existingMealId = existingMealId
         self.locale = locale
+        self.accurateMode = accurateMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -585,6 +592,7 @@ public struct EstimateMealTextRequest: Codable, Sendable, Equatable {
         case mealTypeHint = "meal_type_hint"
         case existingMealId = "existing_meal_id"
         case locale
+        case accurateMode = "accurate_mode"
     }
 }
 
@@ -861,5 +869,174 @@ public struct PhotoDownloadURLResponse: Codable, Sendable, Equatable {
         case r2ObjectKey = "r2_object_key"
         case downloadUrl = "download_url"
         case expiresAt = "expires_at"
+    }
+}
+
+// MARK: - Nutrition Label OCR DTOs
+
+public struct ParseNutritionLabelRequest: Codable, Sendable, Equatable {
+    public var imageBase64: String
+    public var mimeType: String
+    public var barcodeGTIN: String?
+
+    public init(
+        imageBase64: String,
+        mimeType: String = "image/jpeg",
+        barcodeGTIN: String? = nil
+    ) {
+        self.imageBase64 = imageBase64
+        self.mimeType = mimeType
+        self.barcodeGTIN = barcodeGTIN
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case imageBase64 = "image_base64"
+        case mimeType = "mime_type"
+        case barcodeGTIN = "barcode_gtin"
+    }
+}
+
+public struct ParseNutritionLabelResponse: Codable, Sendable, Equatable {
+    public var foodItem: FoodItem
+    public var confidence: Double
+    public var provider: String
+    public var model: String
+
+    public init(
+        foodItem: FoodItem,
+        confidence: Double,
+        provider: String,
+        model: String
+    ) {
+        self.foodItem = foodItem
+        self.confidence = confidence
+        self.provider = provider
+        self.model = model
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case foodItem = "food_item"
+        case confidence
+        case provider
+        case model
+    }
+}
+
+// MARK: - Meal & Recipe Sharing DTO
+
+/// Portable representation for both `.nomnommeal` AirDrop/iMessage file sharing
+/// and VPS `POST /v1/shares` / `GET /v1/shares/:code` share links.
+public struct MealSharePayload: Codable, Sendable, Equatable {
+    public var shareCode: String?
+    public var creatorName: String?
+    public var title: String
+    public var mealType: MealType
+    public var notes: String?
+    public var servingsCount: Double
+    public var items: [MealEntryItem]
+    public var createdAt: Date
+    public var expiresAt: Date?
+
+    public init(
+        shareCode: String? = nil,
+        creatorName: String? = nil,
+        title: String,
+        mealType: MealType,
+        notes: String? = nil,
+        servingsCount: Double = 1.0,
+        items: [MealEntryItem] = [],
+        createdAt: Date = Date(),
+        expiresAt: Date? = nil
+    ) {
+        self.shareCode = shareCode
+        self.creatorName = creatorName
+        self.title = title
+        self.mealType = mealType
+        self.notes = notes
+        self.servingsCount = servingsCount
+        self.items = items
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shareCode = "share_code"
+        case creatorName = "creator_name"
+        case title
+        case mealType = "meal_type"
+        case notes
+        case servingsCount = "servings_count"
+        case items
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shareCode = try container.decodeIfPresent(String.self, forKey: .shareCode)
+        self.creatorName = try container.decodeIfPresent(String.self, forKey: .creatorName)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.mealType = try container.decodeIfPresent(MealType.self, forKey: .mealType) ?? .lunch
+        self.notes = try container.decodeIfPresent(String.self, forKey: .notes)
+        self.servingsCount = try container.decodeIfPresent(Double.self, forKey: .servingsCount) ?? 1.0
+        self.items = try container.decodeIfPresent([MealEntryItem].self, forKey: .items) ?? []
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.expiresAt = try container.decodeIfPresent(Date.self, forKey: .expiresAt)
+    }
+
+    /// Total effective nutrition across all items in the shared payload.
+    public var totalNutrition: NutritionSnapshot {
+        NutritionSnapshot.sum(items.map(\.effectiveNutrition))
+    }
+
+    /// Per-serving nutrition dividing `totalNutrition` by `max(servingsCount, 0.25)`.
+    public var nutritionPerServing: NutritionSnapshot {
+        let safeServings = servingsCount.isFinite ? max(servingsCount, 0.25) : 1.0
+        return totalNutrition.scaled(by: 1.0 / safeServings)
+    }
+
+    /// Converts this shared payload into a fresh `Meal` scaled by `servingsMultiplier`,
+    /// assigning new UUIDs to the meal, items, and sub-ingredients.
+    public func toMeal(
+        servingsMultiplier: Double = 1.0,
+        eatenAt: Date = Date(),
+        localDate: String,
+        timezoneId: String = TimeZone.current.identifier
+    ) -> Meal {
+        let mealId = UUID()
+        let now = Date()
+        let scaledItems = Recipe.scaleItems(items, by: servingsMultiplier, mealId: mealId)
+        return Meal(
+            id: mealId,
+            localDate: localDate,
+            eatenAt: eatenAt,
+            timezoneId: timezoneId,
+            mealType: mealType,
+            title: title,
+            notes: notes,
+            captureMethod: .manualDB,
+            aiStatus: .none,
+            items: scaledItems,
+            photoIds: [],
+            createdAt: now,
+            updatedAt: now
+        )
+    }
+
+    /// Convenience overload for logging a specific number of servings from a multi-serving shared recipe.
+    public func toMeal(
+        servingsEaten: Double,
+        eatenAt: Date = Date(),
+        localDate: String,
+        timezoneId: String = TimeZone.current.identifier
+    ) -> Meal {
+        let safeServings = servingsCount.isFinite ? max(servingsCount, 0.25) : 1.0
+        let safeEaten = servingsEaten.isFinite ? max(0, servingsEaten) : 0
+        return toMeal(
+            servingsMultiplier: safeEaten / safeServings,
+            eatenAt: eatenAt,
+            localDate: localDate,
+            timezoneId: timezoneId
+        )
     }
 }

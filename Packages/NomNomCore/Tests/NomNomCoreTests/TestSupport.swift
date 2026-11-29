@@ -156,13 +156,22 @@ final class MockHealthKitService: HealthKitSyncing {
         var importableMeals: [Meal]
         var syncedMeals: [Meal] = []
         var deletedMealIds: [UUID] = []
+        var bodyMassTrend: BodyMassTrend?
     }
 
     private let state: OSAllocatedUnfairLock<State>
 
-    init(isAvailable: Bool = true, importableMeals: [Meal] = []) {
+    init(
+        isAvailable: Bool = true,
+        importableMeals: [Meal] = [],
+        bodyMassTrend: BodyMassTrend? = nil
+    ) {
         self.state = OSAllocatedUnfairLock(
-            initialState: State(isAvailable: isAvailable, importableMeals: importableMeals)
+            initialState: State(
+                isAvailable: isAvailable,
+                importableMeals: importableMeals,
+                bodyMassTrend: bodyMassTrend
+            )
         )
     }
 
@@ -182,6 +191,10 @@ final class MockHealthKitService: HealthKitSyncing {
         state.withLock(\.deletedMealIds)
     }
 
+    func setBodyMassTrend(_ trend: BodyMassTrend?) {
+        state.withLock { $0.bodyMassTrend = trend }
+    }
+
     func requestAuthorization() async throws {
         state.withLock { $0.authorizationRequestCount += 1 }
     }
@@ -198,6 +211,10 @@ final class MockHealthKitService: HealthKitSyncing {
 
     func deleteSyncedMeal(mealId: UUID) async throws {
         state.withLock { $0.deletedMealIds.append(mealId) }
+    }
+
+    func fetchBodyMassTrend(days: Int) async throws -> BodyMassTrend? {
+        state.withLock(\.bodyMassTrend)
     }
 }
 

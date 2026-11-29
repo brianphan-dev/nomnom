@@ -253,9 +253,14 @@ public enum PortableExporter: Sendable {
     // MARK: - Obsidian Daily Markdown
 
     /// Formats a single day's diary entries into an Obsidian Markdown note with
-    /// YAML frontmatter, daily totals, per-meal headings, macro bullets, and a
-    /// collapsible sauces/oils callout whenever applicable.
-    public static func obsidianDailyMarkdown(date: String, meals: [Meal]) -> String {
+    /// YAML frontmatter, daily totals, per-meal headings, optional photo embeds,
+    /// macro bullets, and a collapsible sauces/oils callout whenever applicable.
+    public static func obsidianDailyMarkdown(
+        date: String,
+        meals: [Meal],
+        includedPhotoIds: Set<UUID>? = nil,
+        photoRelativePrefix: String = "../photos"
+    ) -> String {
         let dayMeals = sortMeals(
             meals.filter { !$0.isDeleted && $0.localDate == date }
         )
@@ -301,6 +306,10 @@ public enum PortableExporter: Sendable {
             return lines.joined(separator: "\n")
         }
 
+        let normalizedPrefix = photoRelativePrefix.hasSuffix("/")
+            ? String(photoRelativePrefix.dropLast())
+            : photoRelativePrefix
+
         for meal in dayMeals {
             let mealTotal = meal.totalNutrition
             lines.append("")
@@ -315,6 +324,24 @@ public enum PortableExporter: Sendable {
             }
             lines.append(mealHeading)
             lines.append("")
+
+            if let includedPhotoIds {
+                let candidatePhotoIds: [UUID]
+                if !meal.photoIds.isEmpty {
+                    candidatePhotoIds = meal.photoIds.filter { includedPhotoIds.contains($0) }
+                } else if includedPhotoIds.contains(meal.id) {
+                    candidatePhotoIds = [meal.id]
+                } else {
+                    candidatePhotoIds = []
+                }
+
+                if !candidatePhotoIds.isEmpty {
+                    for photoId in candidatePhotoIds {
+                        lines.append("![[\(normalizedPrefix)/\(photoId.uuidString).jpg]]")
+                    }
+                    lines.append("")
+                }
+            }
 
             lines.append("- **Calories:** \(CanonicalNumberFormatter.integerRounded(mealTotal.caloriesKcal)) kcal")
             lines.append(

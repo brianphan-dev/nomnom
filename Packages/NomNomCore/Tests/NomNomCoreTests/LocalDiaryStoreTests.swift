@@ -284,4 +284,130 @@ struct LocalDiaryStoreTests {
         // Remote upsert must not add a second outbox row.
         #expect(try await store.pendingOutboxCount() == 1)
     }
+
+    @Test("Recipes persist across reopen, update via upsert, and delete cleanly")
+    func recipePersistenceAndCRUD() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-recipe-test-\(UUID().uuidString)", isDirectory: true)
+        let dbURL = tempDir.appendingPathComponent("diary.sqlite")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let t1 = TestFixtures.fixedDate("2026-11-26T10:00:00Z")
+        let t2 = TestFixtures.fixedDate("2026-11-27T11:00:00Z")
+        var oats = Recipe(
+            name: "Overnight Protein Oats",
+            defaultMealType: .breakfast,
+            totalServings: 2.0,
+            notes: "Use oat milk",
+            items: [
+                MealEntryItem(
+                    displayName: "Rolled Oats",
+                    servingLabel: "1 cup",
+                    nutrition: NutritionSnapshot(caloriesKcal: 300, proteinG: 10, carbsG: 54, fatG: 6)
+                ),
+                MealEntryItem(
+                    displayName: "Whey Isolate",
+                    servingLabel: "2 scoops",
+                    nutrition: NutritionSnapshot(caloriesKcal: 240, proteinG: 50, carbsG: 4, fatG: 2)
+                ),
+            ],
+            createdAt: t1,
+            updatedAt: t1
+        )
+        let chili = Recipe(
+            name: "Turkey Chili",
+            defaultMealType: .dinner,
+            totalServings: 6.0,
+            items: [
+                MealEntryItem(
+                    displayName: "Ground Turkey",
+                    servingLabel: "1 lb",
+                    nutrition: NutritionSnapshot(caloriesKcal: 720, proteinG: 90, carbsG: 0, fatG: 36)
+                ),
+            ],
+            createdAt: t2,
+            updatedAt: t2
+        )
+
+        do {
+            let store = try LocalDiaryStore(url: dbURL)
+            try await store.saveRecipe(oats)
+            try await store.saveRecipe(chili)
+
+            let all = try await store.allRecipes()
+            #expect(all.map(\.id) == [chili.id, oats.id]) // newest updated_at first
+        }
+
+        let reopened = try LocalDiaryStore(url: dbURL)
+        oats.name = "Overnight Berry Protein Oats"
+        oats.updatedAt = TestFixtures.fixedDate("2026-11-28T09:00:00Z")
+        try await reopened.saveRecipe(oats)
+
+        let afterUpdate = try await reopened.allRecipes()
+        #expect(afterUpdate.map(\.id) == [oats.id, chili.id])
+        #expect(afterUpdate.first?.name == "Overnight Berry Protein Oats")
+        #expect(try await reopened.recipe(id: oats.id)?.totalServings == 2.0)
+
+        try await reopened.deleteRecipe(id: chili.id)
+        #expect(try await reopened.allRecipes().map(\.id) == [oats.id])
+        #expect(try await reopened.recipe(id: chili.id) == nil)
+    }
+
+    @Test("recentMeals excludes deleted, pending, and empty-item meals and orders by eaten_at DESC")
+    func recentMealsFilteringAndOrdering() async throws {
+        let store = try LocalDiaryStore.inMemory()
+
+        let oldest = TestFixtures.makeMeal(
+            localDate: "2026-11-25",
+            eatenAt: TestFixtures.fixedDate("2026-11-25T08:00:00Z"),
+            title: "Oldest Breakfast",
+            calories: 400
+        )
+        let middle = TestFixtures.makeMeal(
+            localDate: "2026-11-26",
+            eatenAt: TestFixtures.fixedDate("2026-11-26T12:30:00Z"),
+            title: "Middle Lunch",
+            calories: 600
+        )
+        let newest = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            eatenAt: TestFixtures.fixedDate("2026-11-27T19:00:00Z"),
+            title: "Newest Dinner",
+            calories: 750
+        )
+        var pending = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            eatenAt: TestFixtures.fixedDate("2026-11-27T20:00:00Z"),
+            title: "Analyzing Photo...",
+            calories: 500
+        )
+        pending.aiStatus = .pending
+
+        let emptyItems = Meal(
+            localDate: "2026-11-27",
+            eatenAt: TestFixtures.fixedDate("2026-11-27T21:00:00Z"),
+            mealType: .snack,
+            title: "Empty Draft",
+            captureMethod: .manualDB,
+            items: []
+        )
+
+        let deleted = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            eatenAt: TestFixtures.fixedDate("2026-11-27T22:00:00Z"),
+            title: "Deleted Snack",
+            calories: 200,
+            deletedAt: TestFixtures.fixedDate("2026-11-27T22:05:00Z")
+        )
+
+        for meal in [oldest, middle, newest, pending, emptyItems, deleted] {
+            try await store.saveMeal(meal, enqueueSync: false)
+        }
+
+        let recentAll = try await store.recentMeals(limit: 20)
+        #expect(recentAll.map(\.id) == [newest.id, middle.id, oldest.id])
+
+        let recentTop2 = try await store.recentMeals(limit: 2)
+        #expect(recentTop2.map(\.id) == [newest.id, middle.id])
+    }
 }

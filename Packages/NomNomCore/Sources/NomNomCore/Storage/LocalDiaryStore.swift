@@ -239,6 +239,16 @@ public actor LocalDiaryStore {
 
         CREATE INDEX IF NOT EXISTS idx_import_fingerprints_source
             ON import_fingerprints(source);
+
+        CREATE TABLE IF NOT EXISTS recipes (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            updated_at REAL NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_recipes_updated_at
+            ON recipes(updated_at DESC);
         """
 
         try executeStaticSQL(handle, sql: schemaSQL)
@@ -304,10 +314,11 @@ public actor LocalDiaryStore {
         }
     }
 
-    /// Applies an external import batch (such as MyFitnessPal or HealthKit) in one atomic transaction.
+    /// Applies an external import batch (such as MyFitnessPal, HealthKit, or Nom Nom JSON) in one atomic transaction.
     public func applyImport(
         mealsToInsert: [Meal],
         mealIdsToDelete: [UUID] = [],
+        foodItemsToUpsert: [FoodItem] = [],
         source: String,
         deletedAt: Date = Date(),
         enqueueSync: Bool = true
@@ -351,6 +362,11 @@ public actor LocalDiaryStore {
                         createdAt: meal.updatedAt
                     )
                 }
+            }
+
+            for foodItem in foodItemsToUpsert where foodItem.deletedAt == nil {
+                let payloadJSON = try encodeJSONString(foodItem)
+                try upsertFoodItemRow(foodItem, payloadJSON: payloadJSON)
             }
         }
     }
@@ -411,6 +427,100 @@ public actor LocalDiaryStore {
         bindText(stmt, index: 1, value: startLocalDate)
         bindText(stmt, index: 2, value: endLocalDate)
         return try readDecodedRows(stmt, as: Meal.self)
+    }
+
+    /// Returns recent non-deleted, non-pending meals that have at least one item,
+    /// ordered by `eaten_at DESC` for 1-tap "Log again" and personal staples memory.
+    public func recentMeals(limit: Int = 20) throws -> [Meal] {
+        let safeLimit = max(1, limit)
+        let sql = """
+        SELECT payload_json
+        FROM meals
+        WHERE deleted_at IS NULL
+        ORDER BY eaten_at DESC, updated_at DESC, id DESC;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [Meal] = []
+        results.reserveCapacity(safeLimit)
+
+        while results.count < safeLimit {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_ROW {
+                guard let json = readText(stmt, column: 0),
+                      let data = json.data(using: .utf8)
+                else {
+                    throw LocalDiaryStoreError.invalidData("Missing payload_json column.")
+                }
+                let meal: Meal
+                do {
+                    meal = try decoder.decode(Meal.self, from: data)
+                } catch {
+                    throw LocalDiaryStoreError.serializationError(String(describing: error))
+                }
+                guard !meal.isDeleted, meal.aiStatus != .pending, !meal.items.isEmpty else {
+                    continue
+                }
+                results.append(meal)
+            } else if step == SQLITE_DONE {
+                break
+            } else {
+                throw lastSQLiteError()
+            }
+        }
+        return results
+    }
+
+    // MARK: - Recipes
+
+    public func saveRecipe(_ recipe: Recipe) throws {
+        try withImmediateTransaction {
+            let payloadJSON = try encodeJSONString(recipe)
+            let sql = """
+            INSERT INTO recipes (id, name, payload_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at;
+            """
+            let stmt = try prepare(sql)
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: recipe.id.uuidString)
+            bindText(stmt, index: 2, value: recipe.name)
+            bindText(stmt, index: 3, value: payloadJSON)
+            sqlite3_bind_double(stmt, 4, recipe.updatedAt.timeIntervalSince1970)
+            try stepDone(stmt)
+        }
+    }
+
+    public func allRecipes() throws -> [Recipe] {
+        let sql = """
+        SELECT payload_json
+        FROM recipes
+        ORDER BY updated_at DESC, name ASC, id ASC;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        return try readDecodedRows(stmt, as: Recipe.self)
+    }
+
+    public func recipe(id: UUID) throws -> Recipe? {
+        let sql = "SELECT payload_json FROM recipes WHERE id = ? LIMIT 1;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: id.uuidString)
+        return try readDecodedRows(stmt, as: Recipe.self).first
+    }
+
+    public func deleteRecipe(id: UUID) throws {
+        try withImmediateTransaction {
+            let stmt = try prepare("DELETE FROM recipes WHERE id = ?;")
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, index: 1, value: id.uuidString)
+            try stepDone(stmt)
+        }
     }
 
     // MARK: - Food Catalog & FTS5 Search
@@ -782,6 +892,7 @@ public actor LocalDiaryStore {
             try executeSQL("DELETE FROM sync_outbox;")
             try executeSQL("DELETE FROM sync_state;")
             try executeSQL("DELETE FROM import_fingerprints;")
+            try executeSQL("DELETE FROM recipes;")
         }
     }
 

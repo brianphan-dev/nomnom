@@ -796,6 +796,275 @@ struct APIClientAndAuthTests {
         #expect(correlation.metadata?[HKMetadataKeySyncIdentifier] as? String == meal.id.uuidString)
         #expect((correlation.metadata?[HKMetadataKeySyncVersion] as? NSNumber)?.intValue ?? 0 > 0)
         #expect(correlation.objects.count == 5)
+        #expect(LiveHealthKitService.readQuantityTypes.contains(HKQuantityType(.bodyMass)))
+        #expect(!LiveHealthKitService.dietaryQuantityTypes.contains(HKQuantityType(.bodyMass)))
         #endif
+    }
+
+    @Test("accurate_mode wires onto photo & text AI requests, and parse-nutrition-label decodes VPS & flat formats")
+    func accurateModeAndParseNutritionLabelWireContracts() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let capturedBodies = OSAllocatedUnfairLock<[String: Data]>(initialState: [:])
+        let parsedFoodId = UUID()
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            if let body {
+                capturedBodies.withLock { $0[url.path] = body }
+            }
+
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/v1/ai/analyze-meal-photo"), ("POST", "/v1/ai/estimate-meal-text"):
+                let ai = ServerWireAdapter.ServerAIMealAnalysisResponse(
+                    provider: "gemini",
+                    model: "gemini-2.5-pro",
+                    mealTitle: "Accurate Test",
+                    items: [],
+                    totalCalories: 400,
+                    totalProteinG: 30,
+                    totalCarbsG: 40,
+                    totalFatG: 12,
+                    quotaRemaining: 19,
+                    quotaLimit: 20
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200, headers: ["X-AI-Quota-Remaining": "19"]),
+                    try TestFixtures.encodeJSON(ai)
+                )
+
+            case ("POST", "/v1/ai/parse-nutrition-label"):
+                // Return VPS ServerFoodItemDTO wrapped payload
+                let serverFood = ServerWireAdapter.ServerFoodItemDTO(
+                    id: parsedFoodId,
+                    barcodeGTIN: "0012345000012",
+                    name: "Organic Hemp Hearts",
+                    brand: "Manitoba Harvest",
+                    source: "label_ocr",
+                    servingSizeG: 30,
+                    servingDescription: "3 tbsp (30g)",
+                    caloriesPer100g: 600,
+                    proteinGPer100g: 33.3,
+                    carbsGPer100g: 6.7,
+                    fatGPer100g: 50.0,
+                    fiberGPer100g: 3.3,
+                    sodiumMgPer100g: 0,
+                    servingOptions: [
+                        ServerWireAdapter.ServerServingOptionDTO(label: "3 tbsp (30g)", grams: 30, isDefault: true),
+                    ]
+                )
+                let wireJSON: [String: Any] = [
+                    "food_item": try JSONSerialization.jsonObject(with: try TestFixtures.encodeJSON(serverFood)),
+                    "confidence": 0.96,
+                    "provider": "gemini",
+                    "model": "gemini-2.5-flash",
+                    "quota_remaining": 17,
+                    "quota_limit": 20,
+                ]
+                let data = try JSONSerialization.data(withJSONObject: wireJSON)
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200, headers: ["X-AI-Quota-Remaining": "17"]),
+                    data
+                )
+
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let credentials = InMemoryCredentialStore(initialValues: [.accessToken: "valid-access"])
+        let client = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+
+        _ = try await client.analyzeMealPhoto(
+            AnalyzeMealPhotoRequest(imageBase64: "AAAA", mimeType: "image/jpeg", accurateMode: true)
+        )
+        _ = try await client.estimateMealText(
+            EstimateMealTextRequest(text: "steak and potatoes", mealTypeHint: .dinner, accurateMode: false)
+        )
+
+        let (labelResp, remaining) = try await client.parseNutritionLabel(
+            ParseNutritionLabelRequest(imageBase64: "LABEL", mimeType: "image/jpeg", barcodeGTIN: "0012345000012")
+        )
+        #expect(remaining == 17)
+        #expect(labelResp.confidence == 0.96)
+        #expect(labelResp.provider == "gemini")
+        #expect(labelResp.model == "gemini-2.5-flash")
+        #expect(labelResp.foodItem.id == parsedFoodId)
+        #expect(labelResp.foodItem.name == "Organic Hemp Hearts")
+        #expect(labelResp.foodItem.source == .labelOCR)
+        #expect(labelResp.foodItem.barcode == "0012345000012")
+        #expect(labelResp.foodItem.servingOptions.first?.gramWeight == 30)
+
+        let bodies = capturedBodies.withLock { $0 }
+        let photoRawBody = try #require(bodies["/v1/ai/analyze-meal-photo"])
+        let photoJSON = try #require(JSONSerialization.jsonObject(with: photoRawBody) as? [String: Any])
+        #expect(photoJSON["accurate_mode"] as? Bool == true)
+
+        let textRawBody = try #require(bodies["/v1/ai/estimate-meal-text"])
+        let textJSON = try #require(JSONSerialization.jsonObject(with: textRawBody) as? [String: Any])
+        #expect(textJSON["accurate_mode"] as? Bool == false)
+
+        let labelRawBody = try #require(bodies["/v1/ai/parse-nutrition-label"])
+        let labelJSON = try #require(JSONSerialization.jsonObject(with: labelRawBody) as? [String: Any])
+        #expect(labelJSON["image_base64"] as? String == "LABEL")
+        #expect(labelJSON["mime_type"] as? String == "image/jpeg")
+        #expect(labelJSON["content_type"] as? String == "image/jpeg")
+        #expect(labelJSON["barcode_gtin"] as? String == "0012345000012")
+
+        // Verify ServerParseNutritionLabelResponse also decodes flat per-serving fallback responses cleanly
+        let flatLabelJSON = Data(
+            """
+            {
+              "name": "Matcha Almond Bar",
+              "brand": "NomNom Co",
+              "serving_size_g": 50,
+              "serving_description": "1 bar (50g)",
+              "calories": 220,
+              "protein_g": 12,
+              "carbs_g": 20,
+              "fat_g": 10,
+              "confidence": 0.91,
+              "provider": "gemini",
+              "model": "gemini-2.5-flash"
+            }
+            """.utf8
+        )
+        let decodedFlat = try NomNomJSON.makeDecoder().decode(
+            ServerWireAdapter.ServerParseNutritionLabelResponse.self,
+            from: flatLabelJSON
+        )
+        #expect(decodedFlat.foodItem.name == "Matcha Almond Bar")
+        #expect(decodedFlat.foodItem.source == .labelOCR)
+        #expect(decodedFlat.foodItem.nutritionPer100g.caloriesKcal == 440)
+        #expect(decodedFlat.foodItem.nutritionPer100g.proteinG == 24)
+    }
+
+    @Test("POST /v1/shares and GET /v1/shares/:code handle direct and wrapped payloads across signed-in and public fetches")
+    func mealShareWireContracts() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let now = TestFixtures.fixedDate("2026-11-28T12:00:00Z")
+        let expires = TestFixtures.fixedDate("2026-12-05T12:00:00Z")
+        let sampleItem = MealEntryItem(
+            displayName: "Banh Mi",
+            servingLabel: "1 sandwich",
+            nutrition: NutritionSnapshot(caloriesKcal: 580, proteinG: 28, carbsG: 66, fatG: 22)
+        )
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/v1/shares"):
+                #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer share-token")
+                let incoming = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerCreateMealShareRequest.self,
+                    from: try #require(body)
+                )
+                let responseDict: [String: Any] = [
+                    "share_code": "BANH42",
+                    "creator_name": "Brian",
+                    "title": incoming.title,
+                    "meal_type": incoming.mealType.rawValue,
+                    "notes": incoming.notes as Any,
+                    "servings_count": incoming.servingsCount,
+                    "items": try JSONSerialization.jsonObject(with: try TestFixtures.encodeJSON(incoming.items)),
+                    "created_at": NomNomJSON.formatISO8601(now),
+                    "expires_at": NomNomJSON.formatISO8601(expires),
+                ]
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 201),
+                    try JSONSerialization.data(withJSONObject: responseDict)
+                )
+
+            case ("GET", "/v1/shares/BANH42"):
+                // Return wrapped { share_code, expires_at, payload } format
+                let inner = MealSharePayload(
+                    creatorName: "Brian",
+                    title: "Grilled Pork Banh Mi",
+                    mealType: .lunch,
+                    notes: "Pickled carrots & daikon",
+                    servingsCount: 1.0,
+                    items: [sampleItem],
+                    createdAt: now
+                )
+                let wrapped: [String: Any] = [
+                    "share_code": "BANH42",
+                    "expires_at": NomNomJSON.formatISO8601(expires),
+                    "payload": try JSONSerialization.jsonObject(with: try TestFixtures.encodeJSON(inner)),
+                ]
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try JSONSerialization.data(withJSONObject: wrapped)
+                )
+
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        // Signed-in creation
+        let signedInClient = NomNomAPIClient(
+            baseURL: baseURL,
+            session: session,
+            credentialStore: InMemoryCredentialStore(initialValues: [.accessToken: "share-token"])
+        )
+        let created = try await signedInClient.createMealShare(
+            MealSharePayload(
+                creatorName: "Brian",
+                title: "Grilled Pork Banh Mi",
+                mealType: .lunch,
+                notes: "Pickled carrots & daikon",
+                servingsCount: 1.0,
+                items: [sampleItem],
+                createdAt: now
+            )
+        )
+        #expect(created.shareCode == "BANH42")
+        #expect(created.expiresAt == expires)
+
+        // Signed-out public fetch works cleanly without Authorization header
+        let publicClient = NomNomAPIClient(
+            baseURL: baseURL,
+            session: session,
+            credentialStore: InMemoryCredentialStore()
+        )
+        let fetched = try await publicClient.fetchMealShare(code: " BANH42 ")
+        #expect(fetched.shareCode == "BANH42")
+        #expect(fetched.title == "Grilled Pork Banh Mi")
+        #expect(fetched.items.count == 1)
+        #expect(fetched.totalNutrition.caloriesKcal == 580)
+        #expect(fetched.expiresAt == expires)
+    }
+
+    @Test("HealthKitBodyMassAnalyzer computes smooth OLS weekly weight trends and rejects insufficient spans")
+    func bodyMassTrendAnalyzer() {
+        let day0 = TestFixtures.fixedDate("2026-11-01T08:00:00Z")
+        func sample(_ dayOffset: Double, _ kg: Double) -> HealthKitBodyMassSample {
+            HealthKitBodyMassSample(date: day0.addingTimeInterval(dayOffset * 86_400), kilograms: kg)
+        }
+
+        // Fewer than 2 samples or same-day samples -> nil
+        #expect(HealthKitBodyMassAnalyzer.computeTrend(samples: [sample(0, 75.0)], windowDays: 14) == nil)
+        #expect(
+            HealthKitBodyMassAnalyzer.computeTrend(
+                samples: [sample(0, 75.0), sample(0.25, 74.8)],
+                windowDays: 14
+            ) == nil
+        )
+
+        // Linear -0.5 kg/week loss over 14 days
+        let samples = [
+            sample(0, 75.0),
+            sample(7, 74.5),
+            sample(14, 74.0),
+        ]
+        let trend = HealthKitBodyMassAnalyzer.computeTrend(samples: samples, windowDays: 14)
+        #expect(trend != nil)
+        #expect(trend?.sampleCount == 3)
+        #expect(trend?.latestKg == 74.0)
+        #expect(trend?.windowDays == 14)
+        #expect(abs((trend?.weeklyChangeKg ?? 0) - (-0.5)) < 1e-6)
     }
 }

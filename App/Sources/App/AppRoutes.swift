@@ -734,6 +734,20 @@ public enum AppPhotoStorage {
         loadPhotos(for: meal).first?.jpegData
     }
 
+    /// Loads all persisted photos across `meals` keyed by photo UUID, supporting both
+    /// multi-photo `meal.photoIds` and legacy single `<meal.id>.jpg` fallback.
+    public static func loadAllPhotosById(for meals: [Meal]) -> [UUID: Data] {
+        var photosById: [UUID: Data] = [:]
+        for meal in meals {
+            for attachment in loadPhotos(for: meal) where !attachment.jpegData.isEmpty {
+                if photosById[attachment.id] == nil {
+                    photosById[attachment.id] = attachment.jpegData
+                }
+            }
+        }
+        return photosById
+    }
+
     public static func loadUIImage(forMealId mealId: UUID) -> UIImage? {
         guard let url = photosDirectory?.appendingPathComponent("\(mealId.uuidString).jpg"),
               let data = try? Data(contentsOf: url)
@@ -877,12 +891,132 @@ public enum PendingMealAnalysisError: Error, LocalizedError, Sendable {
 }
 
 public enum PendingMealAnalyzer {
+    public static let recentStaplesMarker = "User's recent staples:"
+
     private static let placeholderTitles: Set<String> = [
         "pending plate",
         "meal photo",
         "analyzing meal\u{2026}",
         "analyzing meal...",
     ]
+
+    /// Builds a compact personal-staples memory block from recent meals and saved recipes
+    /// to help AI keep recurring meal names and portions consistent, capped cleanly at `maxCharacters`.
+    public static func recentStaplesContext(
+        recentMeals: [Meal],
+        recipes: [Recipe] = [],
+        excludingMealId: UUID? = nil,
+        maxEntries: Int = 8,
+        maxCharacters: Int = 600
+    ) -> String? {
+        guard maxEntries > 0, maxCharacters > 0 else { return nil }
+
+        let mealCandidates: [(key: String, line: String)] = recentMeals.compactMap { meal in
+            guard meal.id != excludingMealId, meal.aiStatus != .pending, !meal.items.isEmpty else {
+                return nil
+            }
+            let cleanTitle = compactLabel(meal.title, maxLength: 44)
+            guard !cleanTitle.isEmpty, !placeholderTitles.contains(cleanTitle.lowercased()) else {
+                return nil
+            }
+            let totals = meal.totalNutrition
+            guard hasNonZeroNutrition(totals) else { return nil }
+
+            let servingDetail: String? = {
+                guard meal.items.count == 1 else { return nil }
+                let serving = compactLabel(meal.items[0].servingLabel, maxLength: 24)
+                guard !serving.isEmpty, !cleanTitle.lowercased().contains(serving.lowercased()) else {
+                    return nil
+                }
+                return serving
+            }()
+
+            let line = formatStapleLine(name: cleanTitle, serving: servingDetail, nutrition: totals)
+            return (cleanTitle.lowercased(), line)
+        }
+
+        let recipeCandidates: [(key: String, line: String)] = recipes.compactMap { recipe in
+            guard !recipe.items.isEmpty else { return nil }
+            let cleanName = compactLabel(recipe.name, maxLength: 44)
+            guard !cleanName.isEmpty else { return nil }
+            let perServing = recipe.nutritionPerServing
+            guard hasNonZeroNutrition(perServing) else { return nil }
+
+            let line = formatStapleLine(name: cleanName, serving: "1 serving", nutrition: perServing)
+            return (cleanName.lowercased(), line)
+        }
+
+        var seenKeys = Set<String>()
+        var selectedLines: [String] = []
+
+        let reservedRecipeSlots = recipeCandidates.isEmpty ? 0 : min(3, max(1, maxEntries / 3))
+        let primaryMealTarget = max(0, maxEntries - reservedRecipeSlots)
+
+        for candidate in mealCandidates where selectedLines.count < primaryMealTarget {
+            if seenKeys.insert(candidate.key).inserted {
+                selectedLines.append(candidate.line)
+            }
+        }
+        for candidate in recipeCandidates where selectedLines.count < maxEntries {
+            if seenKeys.insert(candidate.key).inserted {
+                selectedLines.append(candidate.line)
+            }
+        }
+        for candidate in mealCandidates where selectedLines.count < maxEntries {
+            if seenKeys.insert(candidate.key).inserted {
+                selectedLines.append(candidate.line)
+            }
+        }
+
+        guard !selectedLines.isEmpty else { return nil }
+
+        let header = "\(recentStaplesMarker) (recent staple foods & meals for consistent naming/portions when relevant)"
+        var result = header
+        var appendedCount = 0
+
+        for line in selectedLines {
+            let nextLength = result.count + 1 + line.count
+            guard nextLength <= maxCharacters else { break }
+            result.append("\n")
+            result.append(line)
+            appendedCount += 1
+        }
+
+        return appendedCount > 0 ? result : nil
+    }
+
+    private static func hasNonZeroNutrition(_ nutrition: NutritionSnapshot) -> Bool {
+        nutrition.caloriesKcal > 0
+            || nutrition.proteinG > 0
+            || nutrition.carbsG > 0
+            || nutrition.fatG > 0
+    }
+
+    private static func compactLabel(_ raw: String, maxLength: Int) -> String {
+        let collapsed = raw
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        guard collapsed.count > maxLength else { return collapsed }
+        let prefix = collapsed.prefix(max(1, maxLength - 1)).trimmingCharacters(in: .whitespaces)
+        return "\(prefix)\u{2026}"
+    }
+
+    private static func formatStapleLine(
+        name: String,
+        serving: String?,
+        nutrition: NutritionSnapshot
+    ) -> String {
+        let kcal = Int(nutrition.caloriesKcal.rounded())
+        let protein = Int(nutrition.proteinG.rounded())
+        let carbs = Int(nutrition.carbsG.rounded())
+        let fat = Int(nutrition.fatG.rounded())
+        let macroSummary = "\(kcal) kcal, P\(protein) C\(carbs) F\(fat)"
+        if let serving, !serving.isEmpty {
+            return "- \(name) (\(serving), \(macroSummary))"
+        }
+        return "- \(name) (\(macroSummary))"
+    }
 
     @MainActor
     public static func analyze(meal: Meal, store: NomNomAppStore) async throws -> Meal {
@@ -896,11 +1030,11 @@ public enum PendingMealAnalyzer {
         let trimmedNotes = meal.notes?.trimmingCharacters(in: .whitespacesAndNewlines)
         let meaningfulNotes = (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil
 
-        let hint: String
+        let baseHint: String
         if let saved = savedContext?.combinedPromptContext.trimmingCharacters(in: .whitespacesAndNewlines),
            !saved.isEmpty
         {
-            hint = saved
+            baseHint = saved
         } else {
             var contextParts: [String] = ["Meal category: \(meal.mealType.displayName)"]
             if let meaningfulTitle {
@@ -909,7 +1043,22 @@ public enum PendingMealAnalyzer {
             if let meaningfulNotes {
                 contextParts.append("Notes: \(meaningfulNotes)")
             }
-            hint = contextParts.joined(separator: "\n\n")
+            baseHint = contextParts.joined(separator: "\n\n")
+        }
+
+        let hint: String
+        if !baseHint.contains(recentStaplesMarker),
+           let staplesBlock = recentStaplesContext(
+               recentMeals: store.recentMealsList,
+               recipes: store.recipes,
+               excludingMealId: meal.id,
+               maxEntries: 8,
+               maxCharacters: 600
+           )
+        {
+            hint = baseHint.isEmpty ? staplesBlock : "\(baseHint)\n\n\(staplesBlock)"
+        } else {
+            hint = baseHint
         }
 
         let response: AnalyzeMealResponse

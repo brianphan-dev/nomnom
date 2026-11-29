@@ -10,6 +10,8 @@ public struct SettingsView: View {
     private let store: NomNomAppStore
     private let onClose: () -> Void
     private let onOpenImport: () -> Void
+    private let onOpenRecipes: () -> Void
+    private let onOpenImportShare: () -> Void
 
     @State private var isSyncing: Bool = false
     @State private var isSigningOut: Bool = false
@@ -25,11 +27,15 @@ public struct SettingsView: View {
     public init(
         store: NomNomAppStore,
         onClose: @escaping () -> Void,
-        onOpenImport: @escaping () -> Void
+        onOpenImport: @escaping () -> Void,
+        onOpenRecipes: @escaping () -> Void = {},
+        onOpenImportShare: @escaping () -> Void = {}
     ) {
         self.store = store
         self.onClose = onClose
         self.onOpenImport = onOpenImport
+        self.onOpenRecipes = onOpenRecipes
+        self.onOpenImportShare = onOpenImportShare
     }
 
     private var userDisplayName: String {
@@ -117,6 +123,7 @@ public struct SettingsView: View {
                     syncSection
                     dailyTargetsSection
                     preferencesSection
+                    recipesAndHouseholdSection
                     dataPortabilitySection
                     accountActionsSection
 
@@ -389,6 +396,38 @@ public struct SettingsView: View {
                     )
 
                     NNListRow(
+                        icon: .sparkle,
+                        title: "Accurate Mode (USDA grounding)",
+                        subtitle: "Cross-reference whole foods against verified USDA nutrition data",
+                        showSeparator: true,
+                        trailing: {
+                            NNSwitch(
+                                isOn: Binding(
+                                    get: { store.accurateModeEnabled },
+                                    set: { store.accurateModeEnabled = $0 }
+                                ),
+                                label: "Accurate Mode (USDA grounding)"
+                            )
+                        }
+                    )
+
+                    NNListRow(
+                        icon: .photoLibrary,
+                        title: "Save photos to Apple Photos",
+                        subtitle: "Keep a copy of captured meal photos in your photo library",
+                        showSeparator: true,
+                        trailing: {
+                            NNSwitch(
+                                isOn: Binding(
+                                    get: { store.autoSavePhotosToLibrary },
+                                    set: { store.autoSavePhotosToLibrary = $0 }
+                                ),
+                                label: "Save photos to Apple Photos"
+                            )
+                        }
+                    )
+
+                    NNListRow(
                         icon: .markdown,
                         title: "Obsidian daily notes",
                         subtitle: "Include daily Markdown frontmatter exports",
@@ -408,6 +447,37 @@ public struct SettingsView: View {
         }
     }
 
+    private var recipesAndHouseholdSection: some View {
+        VStack(alignment: .leading, spacing: NNSpacing.s2) {
+            Text("Recipes & Household")
+                .nnOverlineStyle()
+                .padding(.horizontal, 4)
+
+            NNCard(padding: .none) {
+                VStack(spacing: 0) {
+                    NNListRow(
+                        icon: .markdown,
+                        title: "Saved recipes",
+                        subtitle: store.recipes.isEmpty
+                            ? "Batch-cook meals and split servings"
+                            : "\(store.recipes.count) saved",
+                        chevron: true,
+                        action: onOpenRecipes
+                    )
+
+                    NNListRow(
+                        icon: .importHistory,
+                        title: "Import shared meal",
+                        subtitle: "Enter a 6-character household share code",
+                        chevron: true,
+                        showSeparator: true,
+                        action: onOpenImportShare
+                    )
+                }
+            }
+        }
+    }
+
     private var dataPortabilitySection: some View {
         VStack(alignment: .leading, spacing: NNSpacing.s2) {
             Text("Data & portability")
@@ -419,9 +489,22 @@ public struct SettingsView: View {
                     NNListRow(
                         icon: .importHistory,
                         title: "Import history",
-                        subtitle: "MyFitnessPal CSV or Apple Health",
+                        subtitle: "Nom Nom JSON, MyFitnessPal CSV, or Apple Health",
                         chevron: true,
                         action: onOpenImport
+                    )
+
+                    NNListRow(
+                        icon: .archiveBox,
+                        title: "Export full archive (.zip)",
+                        subtitle: "Photos, JSON, CSV, and Obsidian daily notes",
+                        value: ".zip",
+                        monospacedValue: true,
+                        chevron: true,
+                        showSeparator: true,
+                        action: {
+                            Task { await exportFullArchiveZIP() }
+                        }
                     )
 
                     NNListRow(
@@ -558,6 +641,44 @@ public struct SettingsView: View {
         } catch {
             store.healthKitEnabled = false
             statusBannerTitle = "Apple Health unavailable"
+            statusBannerMessage = error.localizedDescription
+        }
+    }
+
+    private func exportFullArchiveZIP() async {
+        guard !isExporting else { return }
+        isExporting = true
+        statusBannerTitle = nil
+        statusBannerMessage = nil
+        defer { isExporting = false }
+
+        do {
+            let meals = try await store.store.allMeals(includeDeleted: false)
+            var photosById: [UUID: Data] = [:]
+            for meal in meals {
+                let attachments = AppPhotoStorage.loadPhotos(for: meal)
+                for attachment in attachments where !attachment.jpegData.isEmpty {
+                    photosById[attachment.id] = attachment.jpegData
+                }
+                if let primary = attachments.first, !primary.jpegData.isEmpty {
+                    if meal.photoIds.isEmpty {
+                        photosById[meal.id] = primary.jpegData
+                    } else if !meal.photoIds.contains(where: { photosById[$0] != nil }),
+                              let firstPhotoId = meal.photoIds.first
+                    {
+                        photosById[firstPhotoId] = primary.jpegData
+                    }
+                }
+            }
+
+            let data = try await store.exportFullArchiveZIP(
+                photosById: photosById,
+                appVersion: "0.1.0"
+            )
+            let filename = "nomnom-archive-\(store.selectedLocalDate).zip"
+            try presentExportFile(data: data, filename: filename)
+        } catch {
+            statusBannerTitle = "Export failed"
             statusBannerMessage = error.localizedDescription
         }
     }

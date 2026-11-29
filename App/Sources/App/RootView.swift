@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 import NomNomCore
 import NomNomDesignSystem
 import NomNomShared
@@ -9,11 +12,13 @@ public struct RootView: View {
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var activeFullScreenRoute: FullScreenRoute?
     @State private var activeSheetRoute: SheetRoute?
     @State private var pendingFullScreenRoute: FullScreenRoute?
     @State private var pendingSheetRoute: SheetRoute?
+    @State private var pendingIncomingURL: URL?
 
     @State private var selectedMealId: UUID?
     @State private var hasAppliedLaunchCameraPreference = false
@@ -24,6 +29,8 @@ public struct RootView: View {
     @State private var analyzingMealIds: Set<UUID> = []
     @State private var isProcessingPendingMeals = false
     @State private var pendingProcessingTask: Task<Void, Never>?
+    @State private var isDrainingExternalHandoffs = false
+    @State private var needsAnotherHandoffDrain = false
 
     private var pendingAutoAnalyzeKey: String {
         let ids = store.todayMeals
@@ -31,6 +38,13 @@ public struct RootView: View {
             .map { $0.id.uuidString }
             .joined(separator: ",")
         return "\(store.isSignedIn)-\(store.isOffline)-\(ids)"
+    }
+
+    private var quickSummaryRefreshKey: String {
+        let mealTokens = store.todayMeals
+            .map { "\($0.id.uuidString)-\($0.updatedAt.timeIntervalSince1970)-\($0.aiStatus.rawValue)" }
+            .joined(separator: ",")
+        return "\(store.selectedLocalDate)|\(store.targets.caloriesKcal)-\(store.targets.proteinG)-\(store.targets.carbsG)-\(store.targets.fatG)|\(mealTokens)"
     }
 
     public init(store: NomNomAppStore) {
@@ -56,6 +70,8 @@ public struct RootView: View {
             .environment(\.nnLayoutClass, layoutClass)
             .onChange(of: store.isSignedIn, initial: true) { _, isSignedIn in
                 if isSignedIn {
+                    syncQuickSummaryCache()
+                    drainExternalHandoffs(layoutClass: layoutClass)
                     applyLaunchCameraPreferenceIfNeeded(layoutClass: layoutClass)
                 } else {
                     resetSessionPresentationState()
@@ -72,6 +88,17 @@ public struct RootView: View {
             .onChange(of: store.todayMeals.map(\.id)) { _, _ in
                 pruneSelectedMealIfMissing()
             }
+            .onChange(of: quickSummaryRefreshKey, initial: true) { _, _ in
+                syncQuickSummaryCache()
+            }
+            .task(id: quickSummaryRefreshKey) {
+                if store.selectedLocalDate == NomNomAppStore.localDateString(for: Date()) {
+                    syncQuickSummaryCache()
+                } else {
+                    await NomNomQuickSummaryCache.refreshToday(from: store)
+                    reloadWidgetTimelines()
+                }
+            }
             .onChange(of: store.isOffline) { wasOffline, isOffline in
                 if wasOffline && !isOffline {
                     attemptedPendingMealIds.removeAll()
@@ -80,6 +107,24 @@ public struct RootView: View {
             }
             .onChange(of: pendingAutoAnalyzeKey, initial: true) { _, _ in
                 schedulePendingMealProcessing()
+            }
+            .onOpenURL { url in
+                handleIncomingURL(url, layoutClass: layoutClass)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nomnomOpenLogMeal)) { _ in
+                _ = NomNomQuickSummaryCache.consumeOpenLogMealRequest()
+                presentComposerFromExternalTrigger(layoutClass: layoutClass)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .nomnomQuickLogQueued)) { _ in
+                drainExternalHandoffs(layoutClass: layoutClass)
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    drainExternalHandoffs(layoutClass: layoutClass)
+                }
+            }
+            .task {
+                drainExternalHandoffs(layoutClass: layoutClass)
             }
         }
     }
@@ -112,11 +157,22 @@ public struct RootView: View {
                             },
                             onDeleted: {
                                 handleDeletedMeal()
+                            },
+                            onLogAgain: { loggedMeal in
+                                handleLoggedAgainMeal(loggedMeal, layoutClass: layoutClass)
+                            },
+                            onSavedRecipe: { recipe in
+                                handleSavedRecipe(recipe)
                             }
                         )
                         .id(meal.id)
                     } else {
-                        WeekTrendPane(store: store)
+                        WeekTrendPane(
+                            store: store,
+                            onSelectMeal: { meal in
+                                selectMealFromWeek(meal, dismissWeekSheet: false, layoutClass: layoutClass)
+                            }
+                        )
                     }
                 }
             } else {
@@ -176,6 +232,9 @@ public struct RootView: View {
             },
             onOpenImport: {
                 activeSheetRoute = .importHistory
+            },
+            onOpenWeek: {
+                activeSheetRoute = .weekTrend
             }
         )
     }
@@ -236,7 +295,9 @@ public struct RootView: View {
             )
 
         case let .mealDetail(mealId):
-            if let meal = store.todayMeals.first(where: { $0.id == mealId }) {
+            if let meal = store.todayMeals.first(where: { $0.id == mealId })
+                ?? store.weekMeals.first(where: { $0.id == mealId })
+            {
                 MealDetailView(
                     store: store,
                     meal: meal,
@@ -254,6 +315,13 @@ public struct RootView: View {
                     onDeleted: {
                         activeSheetRoute = nil
                         handleDeletedMeal()
+                    },
+                    onLogAgain: { loggedMeal in
+                        activeSheetRoute = nil
+                        handleLoggedAgainMeal(loggedMeal, layoutClass: layoutClass)
+                    },
+                    onSavedRecipe: { recipe in
+                        handleSavedRecipe(recipe)
                     }
                 )
             } else {
@@ -273,6 +341,14 @@ public struct RootView: View {
                 onOpenImport: {
                     pendingSheetRoute = .importHistory
                     activeSheetRoute = nil
+                },
+                onOpenRecipes: {
+                    pendingSheetRoute = .recipes
+                    activeSheetRoute = nil
+                },
+                onOpenImportShare: {
+                    pendingSheetRoute = .importShare(code: nil, payload: nil)
+                    activeSheetRoute = nil
                 }
             )
 
@@ -285,6 +361,44 @@ public struct RootView: View {
                 onCompleted: { summary in
                     activeSheetRoute = nil
                     handleImportCompleted(summary)
+                }
+            )
+
+        case .weekTrend:
+            WeekTrendPane(
+                store: store,
+                onSelectMeal: { meal in
+                    selectMealFromWeek(meal, dismissWeekSheet: true, layoutClass: layoutClass)
+                },
+                onClose: {
+                    activeSheetRoute = nil
+                }
+            )
+
+        case .recipes:
+            RecipeBuilderSheet(
+                store: store,
+                initialRecipe: nil,
+                onLoggedMeal: { meal in
+                    activeSheetRoute = nil
+                    handleSavedMeal(meal, wasEdit: false, layoutClass: layoutClass)
+                },
+                onClose: {
+                    activeSheetRoute = nil
+                }
+            )
+
+        case let .importShare(code, payload):
+            SharedMealImportSheet(
+                store: store,
+                initialCode: code,
+                initialPayload: payload,
+                onImportedMeal: { meal in
+                    activeSheetRoute = nil
+                    handleSavedMeal(meal, wasEdit: false, layoutClass: layoutClass)
+                },
+                onClose: {
+                    activeSheetRoute = nil
                 }
             )
         }
@@ -481,6 +595,78 @@ public struct RootView: View {
         )
     }
 
+    private func handleLoggedAgainMeal(_ meal: Meal, layoutClass: NNLayoutClass) {
+        if meal.localDate != store.selectedLocalDate {
+            Task {
+                try? await store.selectDate(meal.eatenAt)
+                if layoutClass.isDualPane {
+                    selectedMealId = meal.id
+                }
+            }
+        } else if layoutClass.isDualPane {
+            selectedMealId = meal.id
+        }
+
+        let summary = NNFormatting.metadataLine(
+            meal.title,
+            NNFormatting.kcalWithUnit(meal.totalNutrition.caloriesKcal)
+        )
+        showToast(
+            title: "Logged again",
+            message: summary,
+            tone: .accent,
+            icon: .checkCircle
+        )
+
+        if store.isSignedIn, !store.isOffline {
+            Task {
+                _ = try? await store.syncNow()
+            }
+        }
+    }
+
+    private func handleSavedRecipe(_ recipe: Recipe) {
+        let trimmedName = recipe.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let message = trimmedName.isEmpty
+            ? "Available in Recipes for quick logging."
+            : "\(trimmedName) is available in Recipes."
+        showToast(
+            title: "Saved as recipe",
+            message: message,
+            tone: .accent,
+            icon: .checkCircle
+        )
+    }
+
+    private func selectMealFromWeek(
+        _ meal: Meal,
+        dismissWeekSheet: Bool,
+        layoutClass: NNLayoutClass
+    ) {
+        let openMealDetail: @MainActor () -> Void = {
+            withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
+                selectedMealId = meal.id
+            }
+            if dismissWeekSheet {
+                if !layoutClass.isDualPane {
+                    pendingSheetRoute = .mealDetail(meal.id)
+                }
+                activeSheetRoute = nil
+            } else if !layoutClass.isDualPane {
+                activeSheetRoute = .mealDetail(meal.id)
+            }
+        }
+
+        if meal.localDate != store.selectedLocalDate {
+            Task { @MainActor in
+                try? await store.selectDate(meal.eatenAt)
+                openMealDetail()
+            }
+        } else {
+            openMealDetail()
+        }
+    }
+
     private func handleImportCompleted(_ summary: ImportSummary) {
         let unit = summary.importedCount == 1 ? "meal" : "meals"
         let detail: String
@@ -507,9 +693,390 @@ public struct RootView: View {
     private func applyLaunchCameraPreferenceIfNeeded(layoutClass: NNLayoutClass) {
         guard !hasAppliedLaunchCameraPreference else { return }
         hasAppliedLaunchCameraPreference = true
+        guard activeFullScreenRoute == nil,
+              activeSheetRoute == nil,
+              pendingFullScreenRoute == nil,
+              pendingSheetRoute == nil
+        else {
+            return
+        }
         if store.openToCamera {
             presentCapture(mode: .photo, layoutClass: layoutClass)
         }
+    }
+
+    // MARK: - Quick Summary Cache, Deep Links & External Handoffs
+
+    private func syncQuickSummaryCache() {
+        NomNomQuickSummaryCache.update(from: store)
+        reloadWidgetTimelines()
+    }
+
+    private func reloadWidgetTimelines() {
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+    }
+
+    private var isCaptureCurrentlyPresented: Bool {
+        switch activeFullScreenRoute {
+        case .capture, .editMeal:
+            return true
+        default:
+            break
+        }
+        switch activeSheetRoute {
+        case .capture, .editMeal:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func presentSheetOrQueue(_ route: SheetRoute) {
+        if activeFullScreenRoute != nil {
+            pendingSheetRoute = route
+            activeFullScreenRoute = nil
+        } else if activeSheetRoute != nil {
+            pendingSheetRoute = route
+            activeSheetRoute = nil
+        } else {
+            activeSheetRoute = route
+        }
+    }
+
+    private func presentComposerFromExternalTrigger(layoutClass: NNLayoutClass) {
+        guard store.isSignedIn else {
+            NomNomQuickSummaryCache.markOpenLogMealRequested()
+            return
+        }
+        guard !isCaptureCurrentlyPresented else { return }
+
+        if activeFullScreenRoute != nil {
+            queueCaptureAfterDismiss(mode: .manual, layoutClass: layoutClass)
+            activeFullScreenRoute = nil
+        } else if activeSheetRoute != nil {
+            queueCaptureAfterDismiss(mode: .manual, layoutClass: layoutClass)
+            activeSheetRoute = nil
+        } else {
+            presentCapture(mode: .manual, layoutClass: layoutClass)
+        }
+    }
+
+    private func handleIncomingURL(_ url: URL, layoutClass: NNLayoutClass) {
+        guard store.isSignedIn else {
+            pendingIncomingURL = url
+            return
+        }
+
+        if url.isFileURL {
+            importSharedMealFile(at: url)
+            return
+        }
+
+        guard url.scheme?.lowercased() == "nomnom" else { return }
+        let host = url.host?.lowercased() ?? ""
+        let pathSegments = url.pathComponents.filter { $0 != "/" && !$0.isEmpty }
+
+        if host == "log-meal" || (host.isEmpty && pathSegments.first?.lowercased() == "log-meal") {
+            presentComposerFromExternalTrigger(layoutClass: layoutClass)
+            return
+        }
+
+        if host == "share" || (host.isEmpty && pathSegments.first?.lowercased() == "share") {
+            let pathCode: String? = if host == "share" {
+                pathSegments.first
+            } else {
+                pathSegments.dropFirst().first
+            }
+            let queryCode = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first(where: { $0.name.lowercased() == "code" })?
+                .value
+            let cleaned = (pathCode ?? queryCode)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .uppercased()
+            let resolvedCode = (cleaned?.isEmpty == false) ? cleaned : nil
+            presentSheetOrQueue(.importShare(code: resolvedCode, payload: nil))
+        }
+    }
+
+    private func importSharedMealFile(at url: URL) {
+        let didAccess = url.startAccessingSecurityScopedResource()
+        defer {
+            if didAccess {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        do {
+            let data = try Data(contentsOf: url)
+            let payload = try NomNomJSON.makeDecoder().decode(MealSharePayload.self, from: data)
+            presentSheetOrQueue(.importShare(code: nil, payload: payload))
+        } catch {
+            showToast(
+                title: "Could not open shared meal",
+                message: "This file does not contain a valid shared meal.",
+                tone: .check,
+                icon: .info
+            )
+        }
+    }
+
+    private func drainExternalHandoffs(layoutClass: NNLayoutClass) {
+        guard store.isSignedIn else { return }
+
+        if let queuedURL = pendingIncomingURL {
+            pendingIncomingURL = nil
+            handleIncomingURL(queuedURL, layoutClass: layoutClass)
+        }
+
+        if NomNomQuickSummaryCache.consumeOpenLogMealRequest() {
+            presentComposerFromExternalTrigger(layoutClass: layoutClass)
+        }
+
+        if isDrainingExternalHandoffs {
+            needsAnotherHandoffDrain = true
+            return
+        }
+
+        isDrainingExternalHandoffs = true
+        Task { @MainActor in
+            defer { isDrainingExternalHandoffs = false }
+
+            repeat {
+                needsAnotherHandoffDrain = false
+                await drainPendingQuickLogsAndShares()
+            } while needsAnotherHandoffDrain && store.isSignedIn && !Task.isCancelled
+        }
+    }
+
+    @MainActor
+    private func drainPendingQuickLogsAndShares() async {
+        let quickLoggedMeals = await drainPendingQuickLogs()
+        let sharedMeals = await drainShareExtensionHandoffs()
+        let ingestedMeals = quickLoggedMeals + sharedMeals
+
+        guard !ingestedMeals.isEmpty else { return }
+
+        if let latestMeal = ingestedMeals.last,
+           latestMeal.localDate != store.selectedLocalDate
+        {
+            try? await store.selectDate(latestMeal.eatenAt)
+        }
+
+        syncQuickSummaryCache()
+
+        if store.isOffline {
+            showToast(
+                title: "Saved offline",
+                message: "We'll analyze your logged meal as soon as you're back online.",
+                tone: .neutral,
+                icon: .pending
+            )
+        } else {
+            let detail = ingestedMeals.count == 1
+                ? "Estimating nutrition in the background\u{2026}"
+                : "Estimating \(ingestedMeals.count) meals in the background\u{2026}"
+            showToast(
+                title: "Logged",
+                message: detail,
+                tone: .accent,
+                icon: .sparkle
+            )
+        }
+
+        await processPendingMealsIfOnline()
+    }
+
+    @MainActor
+    private func drainPendingQuickLogs() async -> [Meal] {
+        let entries = NomNomQuickSummaryCache.consumePendingQuickLogs()
+        guard !entries.isEmpty else { return [] }
+
+        var loggedMeals: [Meal] = []
+        for entry in entries {
+            let trimmed = entry.description.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+
+            let eatenAt = MealTimeSchedule.exactDate(entry.loggedAt)
+            let localDate = NomNomAppStore.localDateString(for: eatenAt)
+            let meal = Meal(
+                id: entry.id,
+                localDate: localDate,
+                eatenAt: eatenAt,
+                timezoneId: TimeZone.current.identifier,
+                mealType: entry.mealType,
+                title: trimmed,
+                notes: nil,
+                captureMethod: .manualAI,
+                aiStatus: .pending,
+                items: [],
+                photoIds: [],
+                createdAt: entry.loggedAt,
+                updatedAt: Date()
+            )
+
+            let context = PendingAIContext(
+                mealId: meal.id,
+                description: trimmed,
+                notes: nil,
+                attachedBarcodes: [],
+                combinedPromptContext: "Meal category: \(entry.mealType.displayName)\n\nMeal description: \(trimmed)",
+                hasCustomTitle: false
+            )
+            PendingAIContextStorage.save(context)
+
+            do {
+                try await store.logMeal(meal)
+                attemptedPendingMealIds.remove(meal.id)
+                loggedMeals.append(meal)
+            } catch {
+                PendingAIContextStorage.delete(forMealId: meal.id)
+            }
+        }
+
+        return loggedMeals
+    }
+
+    @MainActor
+    private func drainShareExtensionHandoffs() async -> [Meal] {
+        guard let containerURL = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: NomNomQuickSummaryCache.appGroupSuiteName
+        ) else {
+            return []
+        }
+
+        let pendingDir = containerURL.appendingPathComponent("PendingShares", isDirectory: true)
+        guard let fileURLs = try? FileManager.default.contentsOfDirectory(
+            at: pendingDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+
+        let jsonURLs = fileURLs
+            .filter { $0.pathExtension.lowercased() == "json" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !jsonURLs.isEmpty else { return [] }
+
+        let nomnomDecoder = NomNomJSON.makeDecoder()
+        let fallbackDecoder = JSONDecoder()
+        var loggedMeals: [Meal] = []
+
+        for jsonURL in jsonURLs {
+            guard let data = try? Data(contentsOf: jsonURL), !data.isEmpty else {
+                try? FileManager.default.removeItem(at: jsonURL)
+                continue
+            }
+
+            let decodedItem: ShareExtensionHandoffItem? =
+                (try? nomnomDecoder.decode(ShareExtensionHandoffItem.self, from: data))
+                ?? (try? fallbackDecoder.decode(ShareExtensionHandoffItem.self, from: data))
+
+            guard let item = decodedItem else {
+                continue
+            }
+
+            var attachments: [MealPhotoAttachment] = []
+            var sourcePhotoURLs: [URL] = []
+
+            for rawFilename in item.photoFilenames {
+                let safeFilename = URL(fileURLWithPath: rawFilename).lastPathComponent
+                guard !safeFilename.isEmpty else { continue }
+
+                let primaryURL = pendingDir.appendingPathComponent(safeFilename)
+                let nestedURL = pendingDir
+                    .appendingPathComponent("Photos", isDirectory: true)
+                    .appendingPathComponent(safeFilename)
+
+                let resolvedURL: URL? = if FileManager.default.fileExists(atPath: primaryURL.path) {
+                    primaryURL
+                } else if FileManager.default.fileExists(atPath: nestedURL.path) {
+                    nestedURL
+                } else {
+                    nil
+                }
+
+                guard let photoURL = resolvedURL,
+                      let photoData = try? Data(contentsOf: photoURL),
+                      !photoData.isEmpty
+                else {
+                    continue
+                }
+
+                let stem = photoURL.deletingPathExtension().lastPathComponent
+                let photoId = UUID(uuidString: stem) ?? UUID()
+                attachments.append(MealPhotoAttachment(id: photoId, jpegData: photoData))
+                sourcePhotoURLs.append(photoURL)
+            }
+
+            let trimmedDescription = item.description?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasDescription = trimmedDescription?.isEmpty == false
+
+            guard !attachments.isEmpty || hasDescription else {
+                try? FileManager.default.removeItem(at: jsonURL)
+                continue
+            }
+
+            let resolvedMealType = item.mealType ?? MealType.defaultForCurrentTime(item.createdAt)
+            let eatenAt = MealTimeSchedule.exactDate(item.createdAt)
+            let localDate = NomNomAppStore.localDateString(for: eatenAt)
+            let mealTitle = hasDescription ? (trimmedDescription ?? "Meal photo") : "Meal photo"
+            let captureMethod: CaptureMethod = attachments.isEmpty ? .manualAI : .photoAI
+
+            let meal = Meal(
+                id: item.id,
+                localDate: localDate,
+                eatenAt: eatenAt,
+                timezoneId: TimeZone.current.identifier,
+                mealType: resolvedMealType,
+                title: mealTitle,
+                notes: nil,
+                captureMethod: captureMethod,
+                aiStatus: .pending,
+                items: [],
+                photoIds: attachments.map(\.id),
+                createdAt: item.createdAt,
+                updatedAt: Date()
+            )
+
+            if !attachments.isEmpty {
+                AppPhotoStorage.savePhotos(attachments, forMealId: meal.id)
+            }
+
+            var promptParts = ["Meal category: \(resolvedMealType.displayName)"]
+            if let trimmedDescription, !trimmedDescription.isEmpty {
+                promptParts.append("Meal description: \(trimmedDescription)")
+            }
+
+            let context = PendingAIContext(
+                mealId: meal.id,
+                description: hasDescription ? trimmedDescription : nil,
+                notes: nil,
+                attachedBarcodes: [],
+                combinedPromptContext: promptParts.joined(separator: "\n\n"),
+                hasCustomTitle: false
+            )
+            PendingAIContextStorage.save(context)
+
+            do {
+                try await store.logMeal(meal)
+                attemptedPendingMealIds.remove(meal.id)
+                loggedMeals.append(meal)
+
+                try? FileManager.default.removeItem(at: jsonURL)
+                for photoURL in sourcePhotoURLs {
+                    try? FileManager.default.removeItem(at: photoURL)
+                }
+            } catch {
+                PendingAIContextStorage.delete(forMealId: meal.id)
+                AppPhotoStorage.deletePhotos(for: meal)
+            }
+        }
+
+        return loggedMeals
     }
 
     private func resetSessionPresentationState() {
@@ -628,6 +1195,9 @@ private enum SheetRoute: Identifiable, Sendable {
     case mealDetail(UUID)
     case settings
     case importHistory
+    case weekTrend
+    case recipes
+    case importShare(code: String?, payload: MealSharePayload?)
 
     var id: String {
         switch self {
@@ -637,7 +1207,48 @@ private enum SheetRoute: Identifiable, Sendable {
         case let .mealDetail(mealId): "meal-\(mealId.uuidString)"
         case .settings: "settings"
         case .importHistory: "import-history"
+        case .weekTrend: "week-trend"
+        case .recipes: "recipes"
+        case let .importShare(code, payload):
+            "import-share-\(code ?? "")-\(payload?.shareCode ?? "")-\(payload?.title ?? "")-\(payload?.createdAt.timeIntervalSince1970 ?? 0)"
         }
+    }
+}
+
+private struct ShareExtensionHandoffItem: Codable, Sendable {
+    let id: UUID
+    let description: String?
+    let mealType: MealType?
+    let photoFilenames: [String]
+    let createdAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case description
+        case mealType
+        case photoFilenames
+        case createdAt
+    }
+
+    private enum SnakeCodingKeys: String, CodingKey {
+        case mealType = "meal_type"
+        case photoFilenames = "photo_filenames"
+        case createdAt = "created_at"
+    }
+
+    init(from decoder: any Decoder) throws {
+        let camel = try decoder.container(keyedBy: CodingKeys.self)
+        let snake = try decoder.container(keyedBy: SnakeCodingKeys.self)
+        self.id = try camel.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.description = try camel.decodeIfPresent(String.self, forKey: .description)
+        self.mealType = try camel.decodeIfPresent(MealType.self, forKey: .mealType)
+            ?? snake.decodeIfPresent(MealType.self, forKey: .mealType)
+        self.photoFilenames = try camel.decodeIfPresent([String].self, forKey: .photoFilenames)
+            ?? snake.decodeIfPresent([String].self, forKey: .photoFilenames)
+            ?? []
+        self.createdAt = try camel.decodeIfPresent(Date.self, forKey: .createdAt)
+            ?? snake.decodeIfPresent(Date.self, forKey: .createdAt)
+            ?? Date()
     }
 }
 

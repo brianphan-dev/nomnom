@@ -31,6 +31,8 @@ public struct DailyNutritionTargets: Codable, Sendable, Equatable {
     }
 }
 
+public typealias MacroTargets = DailyNutritionTargets
+
 /// Daily aggregated totals powering the iPhone Duo & iPad 7-day trend panel.
 public struct DayCaloriePoint: Sendable, Equatable, Identifiable {
     public var id: String { localDate }
@@ -61,7 +63,7 @@ public struct DayCaloriePoint: Sendable, Equatable, Identifiable {
     }
 }
 
-/// Summary receipt returned after completing a MyFitnessPal or Apple Health import.
+/// Summary receipt returned after completing a Nom Nom JSON, MyFitnessPal, or Apple Health import.
 public struct ImportSummary: Sendable, Equatable {
     public var source: String
     public var importedCount: Int
@@ -121,6 +123,10 @@ public final class NomNomAppStore {
     public var selectedDate: Date
     public private(set) var todayMeals: [Meal] = []
     public private(set) var weekCalories: [DayCaloriePoint] = []
+    public private(set) var weekMeals: [Meal] = []
+    public private(set) var recipes: [Recipe] = []
+    public private(set) var recentMealsList: [Meal] = []
+    public private(set) var adaptiveEnergyEstimate: AdaptiveEnergyEstimate?
     public var targets: DailyNutritionTargets {
         didSet { persistTargets() }
     }
@@ -143,6 +149,12 @@ public final class NomNomAppStore {
     }
     public var obsidianSyncEnabled: Bool {
         didSet { userDefaults?.set(obsidianSyncEnabled, forKey: DefaultsKey.obsidianSyncEnabled) }
+    }
+    public var accurateModeEnabled: Bool {
+        didSet { userDefaults?.set(accurateModeEnabled, forKey: DefaultsKey.accurateModeEnabled) }
+    }
+    public var autoSavePhotosToLibrary: Bool {
+        didSet { userDefaults?.set(autoSavePhotosToLibrary, forKey: DefaultsKey.autoSavePhotosToLibrary) }
     }
     public private(set) var isLoading: Bool = false
     public private(set) var lastErrorMessage: String?
@@ -206,6 +218,8 @@ public final class NomNomAppStore {
         self.openToCamera = userDefaults?.bool(forKey: DefaultsKey.openToCamera) ?? false
         self.healthKitEnabled = userDefaults?.bool(forKey: DefaultsKey.healthKitEnabled) ?? false
         self.obsidianSyncEnabled = userDefaults?.bool(forKey: DefaultsKey.obsidianSyncEnabled) ?? false
+        self.accurateModeEnabled = (userDefaults?.object(forKey: DefaultsKey.accurateModeEnabled) as? Bool) ?? true
+        self.autoSavePhotosToLibrary = userDefaults?.bool(forKey: DefaultsKey.autoSavePhotosToLibrary) ?? false
 
         if let data = userDefaults?.data(forKey: DefaultsKey.targets),
            let decoded = try? JSONDecoder().decode(DailyNutritionTargets.self, from: data)
@@ -216,20 +230,27 @@ public final class NomNomAppStore {
         }
     }
 
-    /// Production factory storing SQLite in Application Support, tokens in Keychain, and HealthKit when available.
+    /// Production factory storing SQLite in `storageDirectory` (when provided, e.g. an App Group container)
+    /// or Application Support by default, tokens in Keychain, and HealthKit when available.
     public static func makeLive(
         baseURL: URL = NomNomAPIClient.defaultBaseURL,
+        storageDirectory: URL? = nil,
         userDefaults: UserDefaults = .standard
     ) throws -> NomNomAppStore {
-        let appSupport = try FileManager.default.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let dbURL = appSupport
-            .appendingPathComponent("NomNom", isDirectory: true)
-            .appendingPathComponent("diary.sqlite")
+        let dbURL: URL
+        if let storageDirectory {
+            dbURL = storageDirectory.appendingPathComponent("diary.sqlite")
+        } else {
+            let appSupport = try FileManager.default.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            dbURL = appSupport
+                .appendingPathComponent("NomNom", isDirectory: true)
+                .appendingPathComponent("diary.sqlite")
+        }
 
         let localStore = try LocalDiaryStore(url: dbURL)
         let keychain = KeychainStore()
@@ -355,6 +376,7 @@ public final class NomNomAppStore {
             currentUser = nil
             quotaRemaining = nil
             lastSyncedAt = nil
+            adaptiveEnergyEstimate = nil
             syncStatus = .synced
             try await reloadDiaryState()
         } catch {
@@ -434,6 +456,84 @@ public final class NomNomAppStore {
         try await reloadDiaryState()
     }
 
+    /// Re-logs an existing meal at `eatenAt` with fresh UUIDs and optional portion scaling.
+    @discardableResult
+    public func logMealAgain(
+        _ source: Meal,
+        mealType: MealType,
+        eatenAt: Date = Date(),
+        portionMultiplier: Double = 1.0
+    ) async throws -> Meal {
+        lastErrorMessage = nil
+        let newMealId = UUID()
+        let now = Date()
+        let safeScale = portionMultiplier.isFinite ? max(0, portionMultiplier) : 0
+
+        let clonedItems: [MealEntryItem] = source.items.map { item in
+            let safePortion = item.portionMultiplier.isFinite ? max(0, item.portionMultiplier) : 1.0
+            let baseScale = safePortion * safeScale
+            let clonedIngredients = item.ingredients.map { ingredient in
+                let ingredientScale = ingredient.isOptionalEstimate ? safeScale : baseScale
+                return IngredientEstimate(
+                    id: UUID(),
+                    name: ingredient.name,
+                    category: ingredient.category,
+                    estimatedGrams: ingredient.estimatedGrams.map { $0 * ingredientScale },
+                    nutrition: ingredient.nutrition.scaled(by: ingredientScale),
+                    isOptionalEstimate: ingredient.isOptionalEstimate,
+                    isIncluded: ingredient.isIncluded
+                )
+            }
+            return MealEntryItem(
+                id: UUID(),
+                mealId: newMealId,
+                foodItemId: item.foodItemId,
+                displayName: item.displayName,
+                brand: item.brand,
+                servingLabel: item.servingLabel,
+                quantity: item.quantity * baseScale,
+                gramWeight: item.gramWeight.map { $0 * baseScale },
+                portionMultiplier: 1.0,
+                confidence: item.confidence,
+                nutrition: item.nutrition.scaled(by: baseScale),
+                ingredients: clonedIngredients
+            )
+        }
+
+        let clonedMeal = Meal(
+            id: newMealId,
+            localDate: Self.localDateString(for: eatenAt, timeZone: timeZone),
+            eatenAt: eatenAt,
+            timezoneId: timeZone.identifier,
+            mealType: mealType,
+            title: source.title,
+            notes: source.notes,
+            captureMethod: .manualDB,
+            aiStatus: .none,
+            items: clonedItems,
+            photoIds: [],
+            createdAt: now,
+            updatedAt: now
+        )
+
+        try await logMeal(clonedMeal)
+        return clonedMeal
+    }
+
+    // MARK: - Recipes
+
+    public func saveRecipe(_ recipe: Recipe) async throws {
+        lastErrorMessage = nil
+        try await store.saveRecipe(recipe)
+        recipes = try await store.allRecipes()
+    }
+
+    public func deleteRecipe(id: UUID) async throws {
+        lastErrorMessage = nil
+        try await store.deleteRecipe(id: id)
+        recipes = try await store.allRecipes()
+    }
+
     // MARK: - AI Capture, Barcode & Food Search
 
     /// Resizes and EXIF-strips one or more captured photos to <= 768px JPEG before submitting to Vision AI.
@@ -459,7 +559,8 @@ public final class NomNomAppStore {
             mimeType: processedPrimary.mimeType,
             contextHint: hint,
             mealTypeHint: mealTypeHint,
-            locale: Locale.current.identifier
+            locale: Locale.current.identifier,
+            accurateMode: accurateModeEnabled
         )
 
         do {
@@ -503,7 +604,8 @@ public final class NomNomAppStore {
         let request = EstimateMealTextRequest(
             text: text,
             mealTypeHint: mealTypeHint,
-            locale: Locale.current.identifier
+            locale: Locale.current.identifier,
+            accurateMode: accurateModeEnabled
         )
 
         do {
@@ -527,6 +629,127 @@ public final class NomNomAppStore {
             }
             lastErrorMessage = apiError.localizedDescription
             throw apiError
+        }
+    }
+
+    /// Strips EXIF GPS while keeping crisp resolution (<= 1200px JPEG) for Nutrition Facts label OCR
+    /// and caches the parsed `FoodItem` into local SQLite for instant future search & barcode hits.
+    public func parseNutritionLabel(
+        jpegData: Data,
+        barcode: String? = nil
+    ) async throws -> ParseNutritionLabelResponse {
+        lastErrorMessage = nil
+        let processed = try PhotoProcessor.prepareVisionAICopy(
+            from: jpegData,
+            maxLongEdgePx: PhotoProcessor.archivalMaxLongEdgePx,
+            compressionQuality: 0.85
+        )
+        let cleanedBarcode = barcode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let request = ParseNutritionLabelRequest(
+            imageBase64: processed.data.base64EncodedString(),
+            mimeType: processed.mimeType,
+            barcodeGTIN: cleanedBarcode?.isEmpty == false ? cleanedBarcode : nil
+        )
+
+        do {
+            let (response, remaining) = try await apiClient.parseNutritionLabel(request)
+            isOffline = false
+            isBackendHealthy = true
+            if let remaining {
+                quotaRemaining = remaining
+            }
+            try await store.saveFoodItem(response.foodItem, enqueueSync: false)
+            return response
+        } catch let apiError as NomNomAPIError {
+            if case let .quotaExceeded(remaining, _, _) = apiError {
+                quotaRemaining = remaining
+            } else if apiError.isConnectivityFailure {
+                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
+                    // Slow upstream AI timeout should not latch the entire app offline.
+                } else {
+                    isOffline = true
+                    syncStatus = .offline
+                }
+            }
+            lastErrorMessage = apiError.localizedDescription
+            throw apiError
+        }
+    }
+
+    // MARK: - Meal & Recipe Sharing
+
+    /// Creates a shareable `MealSharePayload`, publishing to VPS `POST /v1/shares` when signed in & online,
+    /// or returning a portable local `.nomnommeal` payload when signed out or offline.
+    public func createMealShare(
+        from meal: Meal,
+        servingsCount: Double = 1.0
+    ) async throws -> MealSharePayload {
+        lastErrorMessage = nil
+        let draft = MealSharePayload(
+            shareCode: nil,
+            creatorName: currentUser?.displayName,
+            title: meal.title,
+            mealType: meal.mealType,
+            notes: meal.notes,
+            servingsCount: max(servingsCount.isFinite ? servingsCount : 1.0, 0.25),
+            items: meal.items,
+            createdAt: Date(),
+            expiresAt: nil
+        )
+        return try await publishMealShare(draft)
+    }
+
+    /// Creates a shareable `MealSharePayload` from a multi-serving `Recipe`.
+    public func createRecipeShare(from recipe: Recipe) async throws -> MealSharePayload {
+        lastErrorMessage = nil
+        let draft = MealSharePayload(
+            shareCode: nil,
+            creatorName: currentUser?.displayName,
+            title: recipe.name,
+            mealType: recipe.defaultMealType,
+            notes: recipe.notes,
+            servingsCount: recipe.effectiveTotalServings,
+            items: recipe.items,
+            createdAt: Date(),
+            expiresAt: nil
+        )
+        return try await publishMealShare(draft)
+    }
+
+    public func fetchMealShare(code: String) async throws -> MealSharePayload {
+        lastErrorMessage = nil
+        do {
+            let payload = try await apiClient.fetchMealShare(code: code)
+            isOffline = false
+            isBackendHealthy = true
+            return payload
+        } catch let apiError as NomNomAPIError {
+            if apiError.isConnectivityFailure {
+                isOffline = true
+                syncStatus = .offline
+            }
+            lastErrorMessage = apiError.localizedDescription
+            throw apiError
+        }
+    }
+
+    private func publishMealShare(_ draft: MealSharePayload) async throws -> MealSharePayload {
+        guard isSignedIn else {
+            return draft
+        }
+
+        do {
+            let shared = try await apiClient.createMealShare(draft)
+            isOffline = false
+            isBackendHealthy = true
+            return shared
+        } catch let apiError as NomNomAPIError where apiError.isConnectivityFailure {
+            isOffline = true
+            syncStatus = .offline
+            return draft
+        } catch {
+            lastErrorMessage = error.localizedDescription
+            throw error
         }
     }
 
@@ -591,6 +814,58 @@ public final class NomNomAppStore {
     }
 
     // MARK: - External Importers
+
+    public func importDiaryJSON(
+        _ data: Data,
+        policy: DuplicatePolicy = .skip
+    ) async throws -> ImportSummary {
+        lastErrorMessage = nil
+        let parsed = try DiaryJSONImporter.parse(data: data)
+        let existingMeals = try await store.allMeals(includeDeleted: false)
+
+        let reconciled = DiaryJSONImporter.reconcile(
+            parsed: parsed,
+            existingMeals: existingMeals,
+            policy: policy
+        )
+
+        var mealsToInsert = reconciled.mealsToInsert
+        var skippedCount = reconciled.skippedCount
+
+        // Also guard against already-recorded import fingerprints when skipping duplicates.
+        if policy == .skip {
+            let recordedFingerprints = try await store.existingImportFingerprints()
+            var filtered: [Meal] = []
+            filtered.reserveCapacity(mealsToInsert.count)
+            for meal in mealsToInsert {
+                let computedFp = DiaryJSONImporter.fingerprint(for: meal)
+                let matchesStored = meal.dedupeFingerprint.map { recordedFingerprints.contains($0) } ?? false
+                if matchesStored || recordedFingerprints.contains(computedFp) {
+                    skippedCount += 1
+                } else {
+                    filtered.append(meal)
+                }
+            }
+            mealsToInsert = filtered
+        }
+
+        try await store.applyImport(
+            mealsToInsert: mealsToInsert,
+            mealIdsToDelete: reconciled.mealIdsToDelete,
+            foodItemsToUpsert: reconciled.foodItemsToUpsert,
+            source: "nomnom_json",
+            enqueueSync: true
+        )
+        try await reloadDiaryState()
+
+        return ImportSummary(
+            source: "Nom Nom JSON",
+            importedCount: mealsToInsert.count,
+            skippedCount: skippedCount,
+            replacedCount: reconciled.replacedCount,
+            warnings: parsed.warnings
+        )
+    }
 
     public func importMyFitnessPalCSV(
         _ csv: String,
@@ -722,6 +997,60 @@ public final class NomNomAppStore {
         return PortableExporter.mealsCSV(meals: meals)
     }
 
+    public func exportFullArchiveZIP(
+        photosById: [UUID: Data] = [:],
+        appVersion: String = "1.0.0"
+    ) async throws -> Data {
+        let meals = try await store.allMeals(includeDeleted: false)
+        let foodItems = try await store.allFoodItems(includeDeleted: false)
+        let savedRecipes = try await store.allRecipes()
+        return try PortableArchiveBuilder.buildFullArchiveZIP(
+            meals: meals,
+            foodItems: foodItems,
+            recipes: savedRecipes,
+            targets: targets,
+            photosById: photosById,
+            appVersion: appVersion
+        )
+    }
+
+    // MARK: - Adaptive Energy Guidance
+
+    /// Refreshes `adaptiveEnergyEstimate` from 7–28 days of logged diary totals paired with
+    /// Apple Health body-mass trend data (when available).
+    public func refreshAdaptiveEnergyEstimate() async {
+        guard let bodyMassTrend = try? await healthKitService.fetchBodyMassTrend(days: 28) else {
+            adaptiveEnergyEstimate = nil
+            return
+        }
+
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let anchorStart = calendar.startOfDay(for: selectedDate)
+        guard let startDate = calendar.date(byAdding: .day, value: -27, to: anchorStart) else {
+            adaptiveEnergyEstimate = nil
+            return
+        }
+
+        let startLocalDate = Self.localDateString(for: startDate, timeZone: timeZone)
+        let endLocalDate = Self.localDateString(for: anchorStart, timeZone: timeZone)
+        let rangeMeals = (try? await store.mealsInDateRange(from: startLocalDate, to: endLocalDate)) ?? []
+
+        let activeCompletedMeals = rangeMeals.filter { !$0.isDeleted && $0.aiStatus != .pending }
+        let grouped = Dictionary(grouping: activeCompletedMeals, by: \.localDate)
+        let dailyIntakes: [Double] = grouped.keys.sorted().compactMap { localDate in
+            let dayMeals = grouped[localDate] ?? []
+            let totalKcal = NutritionSnapshot.sum(dayMeals.map(\.totalNutrition)).caloriesKcal
+            return totalKcal > 0 ? totalKcal : nil
+        }
+
+        adaptiveEnergyEstimate = AdaptiveEnergyEstimate.estimate(
+            dailyIntakesKcal: dailyIntakes,
+            currentTargetKcal: targets.caloriesKcal,
+            bodyMassTrend: bodyMassTrend
+        )
+    }
+
     // MARK: - Cloud Sync
 
     @discardableResult
@@ -780,12 +1109,18 @@ public final class NomNomAppStore {
     private func reloadDiaryState() async throws {
         let targetLocalDate = selectedLocalDate
         todayMeals = try await store.meals(forLocalDate: targetLocalDate)
-        weekCalories = try await loadSevenDayTrend(endingAt: selectedDate)
+        let sevenDay = try await loadSevenDayTrend(endingAt: selectedDate)
+        weekCalories = sevenDay.points
+        weekMeals = sevenDay.meals
+        recipes = try await store.allRecipes()
+        recentMealsList = try await store.recentMeals(limit: 20)
         queuedCount = try await store.pendingOutboxCount()
         lastSyncedAt = try await store.lastSyncedAt()
     }
 
-    private func loadSevenDayTrend(endingAt anchorDate: Date) async throws -> [DayCaloriePoint] {
+    private func loadSevenDayTrend(
+        endingAt anchorDate: Date
+    ) async throws -> (points: [DayCaloriePoint], meals: [Meal]) {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
 
@@ -798,13 +1133,13 @@ public final class NomNomAppStore {
         }
 
         guard let firstDay = days.first?.localDate, let lastDay = days.last?.localDate else {
-            return []
+            return ([], [])
         }
 
         let rangeMeals = try await store.mealsInDateRange(from: firstDay, to: lastDay)
         let grouped = Dictionary(grouping: rangeMeals, by: \.localDate)
 
-        return days.map { entry in
+        let points = days.map { entry in
             let mealsForDay = grouped[entry.localDate] ?? []
             let total = NutritionSnapshot.sum(mealsForDay.map(\.totalNutrition))
             return DayCaloriePoint(
@@ -817,6 +1152,7 @@ public final class NomNomAppStore {
                 mealCount: mealsForDay.count
             )
         }
+        return (points, rangeMeals)
     }
 
     private func persistTargets() {
@@ -841,6 +1177,8 @@ public final class NomNomAppStore {
         static let openToCamera = "nomnom.openToCamera"
         static let healthKitEnabled = "nomnom.healthKitEnabled"
         static let obsidianSyncEnabled = "nomnom.obsidianSyncEnabled"
+        static let accurateModeEnabled = "nomnom.accurateModeEnabled"
+        static let autoSavePhotosToLibrary = "nomnom.autoSavePhotosToLibrary"
         static let targets = "nomnom.dailyNutritionTargets"
     }
 }

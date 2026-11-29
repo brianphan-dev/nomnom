@@ -60,7 +60,8 @@ public struct HealthKitDietarySample: Sendable, Equatable {
     }
 }
 
-/// Contract for reading historical dietary logs from Apple Health and writing idempotent meal correlations.
+/// Contract for reading historical dietary logs & body-mass trends from Apple Health
+/// and writing idempotent meal correlations.
 public protocol HealthKitSyncing: Sendable {
     var isHealthDataAvailable: Bool { get }
     func requestAuthorization() async throws
@@ -68,6 +69,84 @@ public protocol HealthKitSyncing: Sendable {
     @discardableResult
     func syncMeal(_ meal: Meal) async throws -> String?
     func deleteSyncedMeal(mealId: UUID) async throws
+    func fetchBodyMassTrend(days: Int) async throws -> BodyMassTrend?
+}
+
+public typealias HealthKitServicing = HealthKitSyncing
+
+public extension HealthKitSyncing {
+    func fetchBodyMassTrend(days: Int) async throws -> BodyMassTrend? {
+        nil
+    }
+}
+
+/// Platform-neutral body-mass sample used for deterministic rolling trend estimation & unit testing.
+public struct HealthKitBodyMassSample: Sendable, Equatable {
+    public var date: Date
+    public var kilograms: Double
+
+    public init(date: Date, kilograms: Double) {
+        self.date = date
+        self.kilograms = kilograms
+    }
+}
+
+/// Computes a smooth weekly body-mass rate of change using ordinary least-squares regression
+/// so normal day-to-day hydration shifts do not distort weekly trend guidance.
+public enum HealthKitBodyMassAnalyzer: Sendable {
+    public static func computeTrend(
+        samples: [HealthKitBodyMassSample],
+        windowDays: Int
+    ) -> BodyMassTrend? {
+        let valid = samples
+            .filter { $0.kilograms.isFinite && $0.kilograms > 0 }
+            .sorted { $0.date < $1.date }
+
+        guard valid.count >= 2,
+              let first = valid.first,
+              let latest = valid.last
+        else {
+            return nil
+        }
+
+        let spanDays = latest.date.timeIntervalSince(first.date) / 86_400.0
+        guard spanDays >= 1.0 else {
+            return nil
+        }
+
+        let points: [(t: Double, kg: Double)] = valid.map { sample in
+            (sample.date.timeIntervalSince(first.date) / 86_400.0, sample.kilograms)
+        }
+
+        let n = Double(points.count)
+        let meanT = points.reduce(0.0) { $0 + $1.t } / n
+        let meanKg = points.reduce(0.0) { $0 + $1.kg } / n
+
+        var numerator = 0.0
+        var denominator = 0.0
+        for point in points {
+            let dt = point.t - meanT
+            numerator += dt * (point.kg - meanKg)
+            denominator += dt * dt
+        }
+
+        guard denominator > 1e-9 else {
+            return nil
+        }
+
+        let slopeKgPerDay = numerator / denominator
+        let weeklyChangeKg = slopeKgPerDay * 7.0
+        guard weeklyChangeKg.isFinite else {
+            return nil
+        }
+
+        return BodyMassTrend(
+            sampleCount: valid.count,
+            latestKg: latest.kilograms,
+            weeklyChangeKg: weeklyChangeKg,
+            windowDays: max(1, windowDays)
+        )
+    }
 }
 
 // MARK: - Deterministic Sample-to-Meal Mapper
@@ -263,13 +342,54 @@ public final class LiveHealthKitService: HealthKitSyncing, @unchecked Sendable {
         ])
     }
 
+    /// All HealthKit quantity types requested for read authorization, including body mass for adaptive energy guidance.
+    public static var readQuantityTypes: Set<HKQuantityType> {
+        dietaryQuantityTypes.union([
+            HKQuantityType(HKQuantityTypeIdentifier.bodyMass),
+        ])
+    }
+
     public func requestAuthorization() async throws {
         guard isHealthDataAvailable else {
             throw HealthKitServiceError.healthDataUnavailable
         }
         let shareTypes: Set<HKSampleType> = Set(Self.dietaryQuantityTypes)
-        let readTypes: Set<HKObjectType> = Set(Self.dietaryQuantityTypes)
+        let readTypes: Set<HKObjectType> = Set(Self.readQuantityTypes)
         try await healthStore.requestAuthorization(toShare: shareTypes, read: readTypes)
+    }
+
+    public func fetchBodyMassTrend(days: Int = 28) async throws -> BodyMassTrend? {
+        guard isHealthDataAvailable else {
+            return nil
+        }
+
+        let safeDays = min(max(days, 7), 90)
+        let endDate = Date()
+        let startDate = Calendar(identifier: .gregorian).date(
+            byAdding: .day,
+            value: -safeDays,
+            to: endDate
+        ) ?? endDate.addingTimeInterval(-Double(safeDays) * 86_400)
+
+        let predicate = HKQuery.predicateForSamples(
+            withStart: startDate,
+            end: endDate,
+            options: [.strictStartDate]
+        )
+
+        let bodyMassType = HKQuantityType(HKQuantityTypeIdentifier.bodyMass)
+        let descriptor = HKSampleQueryDescriptor(
+            predicates: [.quantitySample(type: bodyMassType, predicate: predicate)],
+            sortDescriptors: [SortDescriptor(\.startDate, order: .forward)]
+        )
+        let hkSamples = try await descriptor.result(for: healthStore)
+        let mapped = hkSamples.map { sample in
+            HealthKitBodyMassSample(
+                date: sample.startDate,
+                kilograms: sample.quantity.doubleValue(for: .gramUnit(with: .kilo))
+            )
+        }
+        return HealthKitBodyMassAnalyzer.computeTrend(samples: mapped, windowDays: safeDays)
     }
 
     public func importMeals(from startDate: Date, to endDate: Date) async throws -> [Meal] {

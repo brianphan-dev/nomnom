@@ -419,4 +419,275 @@ struct AppStoreTests {
         #expect(appStore.queuedCount == 0)
         #expect(appStore.lastSyncedAt != nil)
     }
+
+    @Test("Recipes, Log Again, weekMeals, accurateMode, label OCR, sharing, ZIP archive, adaptive energy & custom storageDirectory")
+    @MainActor
+    func recipesLogAgainLabelOCRSharingZIPAndAdaptiveEnergy() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let suiteName = "nomnom.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let capturedAccurateFlags = OSAllocatedUnfairLock<[String: Bool]>(initialState: [:])
+        let ocrFoodId = UUID()
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            switch (request.httpMethod, url.path) {
+            case ("POST", "/v1/ai/analyze-meal-photo"), ("POST", "/v1/ai/estimate-meal-text"):
+                if let body,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let flag = json["accurate_mode"] as? Bool
+                {
+                    capturedAccurateFlags.withLock { $0[url.path] = flag }
+                }
+                let ai = ServerWireAdapter.ServerAIMealAnalysisResponse(
+                    provider: "gemini",
+                    model: "gemini-2.5-pro",
+                    mealTitle: "Accurate Bowl",
+                    items: [],
+                    totalCalories: 500,
+                    totalProteinG: 40,
+                    totalCarbsG: 50,
+                    totalFatG: 15,
+                    quotaRemaining: 16,
+                    quotaLimit: 20
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200, headers: ["X-AI-Quota-Remaining": "16"]),
+                    try TestFixtures.encodeJSON(ai)
+                )
+
+            case ("POST", "/v1/ai/parse-nutrition-label"):
+                let serverFood = ServerWireAdapter.ServerFoodItemDTO(
+                    id: ocrFoodId,
+                    barcodeGTIN: "0071234567890",
+                    name: "Matcha Protein Granola",
+                    brand: "NomNom Kitchen",
+                    source: "label_ocr",
+                    servingSizeG: 45,
+                    servingDescription: "1/2 cup (45g)",
+                    caloriesPer100g: 440,
+                    proteinGPer100g: 22.0,
+                    carbsGPer100g: 52.0,
+                    fatGPer100g: 16.0
+                )
+                let wire: [String: Any] = [
+                    "food": try JSONSerialization.jsonObject(with: try TestFixtures.encodeJSON(serverFood)),
+                    "confidence": 0.95,
+                    "provider": "gemini",
+                    "model": "gemini-3.8-flash",
+                    "quota_remaining": 15,
+                    "quota_limit": 20,
+                ]
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200, headers: ["X-AI-Quota-Remaining": "15"]),
+                    try JSONSerialization.data(withJSONObject: wire)
+                )
+
+            case ("POST", "/v1/shares"):
+                let incoming = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerCreateMealShareRequest.self,
+                    from: try #require(body)
+                )
+                let responseDict: [String: Any] = [
+                    "share_code": "SHARE99",
+                    "creator_name": "Brian Phan",
+                    "title": incoming.title,
+                    "meal_type": incoming.mealType.rawValue,
+                    "notes": incoming.notes as Any,
+                    "servings_count": incoming.servingsCount,
+                    "items": try JSONSerialization.jsonObject(with: try TestFixtures.encodeJSON(incoming.items)),
+                    "created_at": NomNomJSON.formatISO8601(TestFixtures.fixedDate("2026-11-27T12:00:00Z")),
+                ]
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 201),
+                    try JSONSerialization.data(withJSONObject: responseDict)
+                )
+
+            case ("GET", "/v1/shares/SHARE99"):
+                let payload = MealSharePayload(
+                    shareCode: "SHARE99",
+                    creatorName: "Brian Phan",
+                    title: "Shared Curry",
+                    mealType: .dinner,
+                    servingsCount: 4.0,
+                    items: [
+                        MealEntryItem(
+                            displayName: "Japanese Curry",
+                            servingLabel: "4 servings pot",
+                            nutrition: NutritionSnapshot(caloriesKcal: 2000, proteinG: 120, carbsG: 240, fatG: 60)
+                        ),
+                    ],
+                    createdAt: TestFixtures.fixedDate("2026-11-27T12:00:00Z")
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try TestFixtures.encodeJSON(payload)
+                )
+
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "valid-token",
+            .refreshToken: "valid-refresh",
+            .deviceId: "test-device",
+            .userId: UUID().uuidString,
+            .displayName: "Brian Phan",
+        ])
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let mockHK = MockHealthKitService(
+            isAvailable: true,
+            bodyMassTrend: BodyMassTrend(sampleCount: 12, latestKg: 72.0, weeklyChangeKg: -0.25, windowDays: 28)
+        )
+        let anchorDate = TestFixtures.fixedDate("2026-11-27T12:00:00Z")
+
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            healthKitService: mockHK,
+            apiBaseURL: baseURL,
+            selectedDate: anchorDate,
+            timeZone: utcTimeZone,
+            userDefaults: defaults
+        )
+        try await appStore.bootstrap()
+
+        // 1. Persisted preferences defaults & mutation
+        #expect(appStore.accurateModeEnabled == true)
+        #expect(appStore.autoSavePhotosToLibrary == false)
+        appStore.autoSavePhotosToLibrary = true
+        #expect(defaults.bool(forKey: "nomnom.autoSavePhotosToLibrary") == true)
+
+        // 2. accurateMode forwarded to photo & text endpoints
+        let sampleJPEG = SyntheticImageFactory.makeJPEG(width: 600, height: 400)
+        _ = try await appStore.analyzePhoto(jpegData: sampleJPEG, hint: "lunch")
+        appStore.accurateModeEnabled = false
+        _ = try await appStore.estimateTextMeal("chicken bowl", mealTypeHint: .lunch)
+        let flags = capturedAccurateFlags.withLock { $0 }
+        #expect(flags["/v1/ai/analyze-meal-photo"] == true)
+        #expect(flags["/v1/ai/estimate-meal-text"] == false)
+
+        // Confirm persisted false survives re-init
+        let reloadedStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            userDefaults: defaults
+        )
+        #expect(reloadedStore.accurateModeEnabled == false)
+        #expect(reloadedStore.autoSavePhotosToLibrary == true)
+
+        // 3. Parse nutrition label caches parsed food item & updates quotaRemaining
+        let ocrResult = try await appStore.parseNutritionLabel(jpegData: sampleJPEG, barcode: "0071234567890")
+        #expect(ocrResult.foodItem.id == ocrFoodId)
+        #expect(appStore.quotaRemaining == 15)
+        let cachedBarcode = try await appStore.lookupBarcode("0071234567890")
+        #expect(cachedBarcode.found == true)
+        #expect(cachedBarcode.cached == true)
+        #expect(cachedBarcode.foodItem?.name == "Matcha Protein Granola")
+
+        // 4. Recipes CRUD
+        let recipe = Recipe(
+            name: "Japanese Curry",
+            defaultMealType: .dinner,
+            totalServings: 4.0,
+            items: [
+                MealEntryItem(
+                    displayName: "Chicken Curry",
+                    servingLabel: "1 pot",
+                    nutrition: NutritionSnapshot(caloriesKcal: 2000, proteinG: 120, carbsG: 240, fatG: 60)
+                ),
+            ]
+        )
+        try await appStore.saveRecipe(recipe)
+        #expect(appStore.recipes.count == 1)
+        #expect(appStore.recipes.first?.name == "Japanese Curry")
+
+        // 5. Log meals across 8 days -> weekMeals, recentMealsList, logMealAgain, and adaptiveEnergyEstimate
+        let photoId = UUID()
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utcTimeZone
+        for dayOffset in (-7...0) {
+            let dayDate = calendar.date(byAdding: .day, value: dayOffset, to: anchorDate)!
+            let localDate = NomNomAppStore.localDateString(for: dayDate, timeZone: utcTimeZone)
+            var meal = TestFixtures.makeMeal(
+                localDate: localDate,
+                eatenAt: dayDate,
+                mealType: .lunch,
+                title: "Day \(localDate) Bowl",
+                calories: 2000,
+                protein: 140,
+                carbs: 220,
+                fat: 60
+            )
+            if dayOffset == 0 {
+                meal.photoIds = [photoId]
+            }
+            try await appStore.logMeal(meal)
+        }
+
+        // Past 7 days (Nov 21..Nov 27) should be in weekMeals with full photoIds & micronutrients
+        #expect(appStore.weekMeals.count == 7)
+        #expect(appStore.weekMeals.contains { $0.photoIds == [photoId] })
+        #expect(appStore.recentMealsList.count == 8)
+
+        // Log again with 0.5x portion multiplier -> fresh meal with 1000 kcal
+        let latestMeal = try #require(appStore.recentMealsList.first)
+        let loggedAgain = try await appStore.logMealAgain(
+            latestMeal,
+            mealType: .dinner,
+            eatenAt: anchorDate.addingTimeInterval(3600),
+            portionMultiplier: 0.5
+        )
+        #expect(loggedAgain.id != latestMeal.id)
+        #expect(loggedAgain.mealType == .dinner)
+        #expect(loggedAgain.photoIds.isEmpty)
+        #expect(abs(loggedAgain.totalNutrition.caloriesKcal - 1000.0) < 1e-6)
+
+        // 6. Adaptive energy estimate
+        await appStore.refreshAdaptiveEnergyEstimate()
+        #expect(appStore.adaptiveEnergyEstimate != nil)
+        #expect(appStore.adaptiveEnergyEstimate?.loggedDaysCount == 8)
+        #expect(appStore.adaptiveEnergyEstimate?.bodyMassTrend.weeklyChangeKg == -0.25)
+
+        // 7. Meal & Recipe shares (online VPS + fetch)
+        let sharedMeal = try await appStore.createMealShare(from: latestMeal, servingsCount: 1.0)
+        #expect(sharedMeal.shareCode == "SHARE99")
+        let sharedRecipe = try await appStore.createRecipeShare(from: recipe)
+        #expect(sharedRecipe.shareCode == "SHARE99")
+        #expect(sharedRecipe.servingsCount == 4.0)
+        let fetchedShare = try await appStore.fetchMealShare(code: "SHARE99")
+        #expect(fetchedShare.title == "Shared Curry")
+
+        // 8. Bundled ZIP export
+        let zipData = try await appStore.exportFullArchiveZIP(photosById: [photoId: sampleJPEG])
+        #expect(zipData.count > 100)
+        #expect(zipData[0] == 0x50 && zipData[1] == 0x4B && zipData[2] == 0x03 && zipData[3] == 0x04)
+
+        // Delete recipe cleans store.recipes
+        try await appStore.deleteRecipe(id: recipe.id)
+        #expect(appStore.recipes.isEmpty)
+
+        // 9. makeLive(baseURL:storageDirectory:) points SQLite at custom directory
+        let customDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-appgroup-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: customDir) }
+
+        let customStore = try NomNomAppStore.makeLive(
+            baseURL: baseURL,
+            storageDirectory: customDir,
+            userDefaults: defaults
+        )
+        try await customStore.bootstrap()
+        let expectedDBPath = customDir.appendingPathComponent("diary.sqlite").path
+        #expect(FileManager.default.fileExists(atPath: expectedDBPath))
+    }
 }

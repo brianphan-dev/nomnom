@@ -79,8 +79,44 @@ public protocol NomNomAPIClientProtocol: Sendable {
     func photoDownloadURL(photoId: UUID) async throws -> PhotoDownloadURLResponse
     func analyzeMealPhoto(_ request: AnalyzeMealPhotoRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?)
     func estimateMealText(_ request: EstimateMealTextRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?)
+    func parseNutritionLabel(_ request: ParseNutritionLabelRequest) async throws -> (ParseNutritionLabelResponse, quotaRemaining: Int?)
+    func createMealShare(_ payload: MealSharePayload) async throws -> MealSharePayload
+    func fetchMealShare(code: String) async throws -> MealSharePayload
     func lookupBarcode(_ gtin: String) async throws -> BarcodeLookupResponse
     func searchFoods(query: String) async throws -> FoodSearchResponse
+}
+
+public extension NomNomAPIClientProtocol {
+    func parseNutritionLabel(
+        _ request: ParseNutritionLabelRequest
+    ) async throws -> (ParseNutritionLabelResponse, quotaRemaining: Int?) {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Nutrition label parsing is not implemented on this client."
+            )
+        )
+    }
+
+    func createMealShare(_ payload: MealSharePayload) async throws -> MealSharePayload {
+        throw NomNomAPIError.clientError(
+            statusCode: 501,
+            envelope: APIErrorEnvelope(
+                code: "not_implemented",
+                message: "Meal sharing is not implemented on this client."
+            )
+        )
+    }
+
+    func fetchMealShare(code: String) async throws -> MealSharePayload {
+        throw NomNomAPIError.notFound(
+            APIErrorEnvelope(
+                code: "share_not_found",
+                message: "Meal share lookup is not implemented on this client."
+            )
+        )
+    }
 }
 
 // MARK: - Actor API Client
@@ -332,6 +368,60 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         let domainResponse = ServerWireAdapter.toDomainAnalyzeMealResponse(wireResponse)
         let quotaRemaining = parseQuotaRemaining(from: httpResponse) ?? wireResponse.quotaRemaining
         return (domainResponse, quotaRemaining)
+    }
+
+    public func parseNutritionLabel(
+        _ request: ParseNutritionLabelRequest
+    ) async throws -> (ParseNutritionLabelResponse, quotaRemaining: Int?) {
+        let wireBody = ServerWireAdapter.toServerParseNutritionLabelRequest(request)
+        let (wireResponse, httpResponse): (ServerWireAdapter.ServerParseNutritionLabelResponse, HTTPURLResponse) =
+            try await sendAuthenticated(
+                method: "POST",
+                path: "/v1/ai/parse-nutrition-label",
+                body: wireBody
+            )
+        let domainResponse = ServerWireAdapter.toDomainParseNutritionLabelResponse(wireResponse)
+        let quotaRemaining = parseQuotaRemaining(from: httpResponse) ?? wireResponse.quotaRemaining
+        return (domainResponse, quotaRemaining)
+    }
+
+    // MARK: - Meal & Recipe Shares
+
+    public func createMealShare(_ payload: MealSharePayload) async throws -> MealSharePayload {
+        let wireBody = ServerWireAdapter.toServerCreateMealShareRequest(payload)
+        let (wireResponse, _): (ServerWireAdapter.ServerMealShareResponse, HTTPURLResponse) =
+            try await sendAuthenticated(
+                method: "POST",
+                path: "/v1/shares",
+                body: wireBody
+            )
+        return ServerWireAdapter.toDomainMealSharePayload(wireResponse)
+    }
+
+    public func fetchMealShare(code: String) async throws -> MealSharePayload {
+        let cleaned = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let encoded = cleaned.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleaned
+        let path = "/v1/shares/\(encoded)"
+
+        let hasStoredSession = (credentialStore.accessToken?.isEmpty == false)
+            || (credentialStore.refreshToken?.isEmpty == false)
+        if hasStoredSession {
+            let (wireResponse, _): (ServerWireAdapter.ServerMealShareResponse, HTTPURLResponse) =
+                try await sendAuthenticated(
+                    method: "GET",
+                    path: path,
+                    body: EmptyBody?.none
+                )
+            return ServerWireAdapter.toDomainMealSharePayload(wireResponse)
+        } else {
+            let (wireResponse, _): (ServerWireAdapter.ServerMealShareResponse, HTTPURLResponse) =
+                try await sendUnauthenticated(
+                    method: "GET",
+                    path: path,
+                    body: EmptyBody?.none
+                )
+            return ServerWireAdapter.toDomainMealSharePayload(wireResponse)
+        }
     }
 
     // MARK: - Food & Barcode Lookup

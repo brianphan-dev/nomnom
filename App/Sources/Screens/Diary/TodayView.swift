@@ -13,6 +13,7 @@ public struct TodayView: View {
     public let onOpenCapture: (CaptureMode) -> Void
     public let onOpenSettings: () -> Void
     public let onOpenImport: () -> Void
+    public let onOpenWeek: () -> Void
 
     @Environment(\.nnLayoutClass) private var layoutClass
     @State private var showDatePicker = false
@@ -26,7 +27,8 @@ public struct TodayView: View {
         onSelectMeal: @escaping (Meal) -> Void,
         onOpenCapture: @escaping (CaptureMode) -> Void,
         onOpenSettings: @escaping () -> Void,
-        onOpenImport: @escaping () -> Void
+        onOpenImport: @escaping () -> Void,
+        onOpenWeek: @escaping () -> Void = {}
     ) {
         self.store = store
         self.selectedMealId = selectedMealId
@@ -35,6 +37,7 @@ public struct TodayView: View {
         self.onOpenCapture = onOpenCapture
         self.onOpenSettings = onOpenSettings
         self.onOpenImport = onOpenImport
+        self.onOpenWeek = onOpenWeek
     }
 
     nonisolated public static func chronologicalMeals(_ meals: [Meal]) -> [Meal] {
@@ -64,6 +67,19 @@ public struct TodayView: View {
                     }
                 },
                 trailing: {
+                    if !layoutClass.isDualPane {
+                        Button(action: onOpenWeek) {
+                            Text("Week")
+                                .font(NNFont.sans(size: 13, weight: .semibold, relativeTo: .footnote))
+                                .foregroundStyle(NNColor.textPrimary)
+                                .padding(.horizontal, 12)
+                                .frame(height: 36)
+                                .background(NNColor.fill1, in: Capsule())
+                        }
+                        .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
+                        .accessibilityLabel("Weekly trends")
+                    }
+
                     NNIconButton(
                         icon: .calendar,
                         label: "Pick a date",

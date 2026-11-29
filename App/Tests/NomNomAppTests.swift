@@ -586,4 +586,143 @@ struct NomNomAppTests {
         PendingAIContextStorage.delete(forMealId: minimalMealId, in: tempDir)
         #expect(PendingAIContextStorage.load(forMealId: minimalMealId, in: tempDir) == nil)
     }
+
+    @Test("PendingMealAnalyzer.recentStaplesContext deduplicates meals and recipes, excludes pending entries, and honors budget")
+    func recentStaplesContextFormatting() throws {
+        let now = Date(timeIntervalSince1970: 1_764_320_400)
+        let currentMealId = UUID()
+        let meal1 = Meal(
+            id: UUID(),
+            localDate: "2026-11-28",
+            eatenAt: now,
+            mealType: .breakfast,
+            title: "Oat milk matcha",
+            captureMethod: .photoAI,
+            aiStatus: .analyzed,
+            items: [
+                MealEntryItem(
+                    mealId: UUID(),
+                    displayName: "Oat milk matcha",
+                    servingLabel: "12 oz",
+                    nutrition: NutritionSnapshot(caloriesKcal: 120, proteinG: 4, carbsG: 14, fatG: 5)
+                ),
+            ]
+        )
+        let duplicateMeal = Meal(
+            id: UUID(),
+            localDate: "2026-11-27",
+            eatenAt: now.addingTimeInterval(-86_400),
+            mealType: .breakfast,
+            title: "oat milk matcha",
+            captureMethod: .photoAI,
+            aiStatus: .analyzed,
+            items: [
+                MealEntryItem(
+                    mealId: UUID(),
+                    displayName: "Oat milk matcha",
+                    servingLabel: "12 oz",
+                    nutrition: NutritionSnapshot(caloriesKcal: 120, proteinG: 4, carbsG: 14, fatG: 5)
+                ),
+            ]
+        )
+        let excludedCurrent = Meal(
+            id: currentMealId,
+            localDate: "2026-11-28",
+            eatenAt: now,
+            mealType: .lunch,
+            title: "Current editing meal",
+            captureMethod: .photoAI,
+            aiStatus: .analyzed,
+            items: [
+                MealEntryItem(
+                    mealId: currentMealId,
+                    displayName: "Soup",
+                    servingLabel: "1 bowl",
+                    nutrition: NutritionSnapshot(caloriesKcal: 250, proteinG: 12, carbsG: 20, fatG: 8)
+                ),
+            ]
+        )
+        let pendingMeal = Meal(
+            id: UUID(),
+            localDate: "2026-11-28",
+            eatenAt: now,
+            mealType: .dinner,
+            title: "Still pending meal",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            items: []
+        )
+        let recipe = Recipe(
+            name: "Chicken chili",
+            defaultMealType: .dinner,
+            totalServings: 4,
+            items: [
+                MealEntryItem(
+                    mealId: UUID(),
+                    displayName: "Chicken chili batch",
+                    servingLabel: "4 bowls",
+                    nutrition: NutritionSnapshot(caloriesKcal: 1600, proteinG: 140, carbsG: 120, fatG: 48)
+                ),
+            ]
+        )
+
+        let block = try #require(
+            PendingMealAnalyzer.recentStaplesContext(
+                recentMeals: [excludedCurrent, pendingMeal, meal1, duplicateMeal],
+                recipes: [recipe],
+                excludingMealId: currentMealId,
+                maxEntries: 6,
+                maxCharacters: 480
+            )
+        )
+
+        #expect(block.hasPrefix(PendingMealAnalyzer.recentStaplesMarker))
+        #expect(block.contains("Oat milk matcha"))
+        #expect(block.contains("Chicken chili"))
+        #expect(block.contains("400 kcal"))
+        #expect(!block.contains("Current editing meal"))
+        #expect(!block.contains("Still pending meal"))
+        #expect(block.count <= 480)
+    }
+
+    @Test("NomNomQuickSummaryCache round-trips summary snapshots, spoken text, and quick-log queue")
+    func quickSummaryCacheRoundTrip() throws {
+        let suite = "group.dev.brianphan.nomnom.test.\(UUID().uuidString)"
+        defer {
+            NomNomQuickSummaryCache.clear(suiteName: suite)
+            _ = NomNomQuickSummaryCache.consumeOpenLogMealRequest(suiteName: suite)
+            _ = NomNomQuickSummaryCache.consumePendingQuickLogs(suiteName: suite)
+            UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite)
+        }
+
+        let snapshot = NomNomQuickSummarySnapshot(
+            kcal: 1420,
+            targetKcal: 2100,
+            proteinG: 95,
+            carbsG: 140,
+            fatG: 48,
+            mealCount: 2,
+            localDate: "2026-11-28"
+        )
+        #expect(snapshot.spokenSummary.contains("1,420"))
+        #expect(snapshot.spokenSummary.contains("P95 C140 F48"))
+
+        NomNomQuickSummaryCache.save(snapshot, suiteName: suite)
+        let loaded = try #require(NomNomQuickSummaryCache.load(suiteName: suite))
+        #expect(loaded.kcal == 1420)
+        #expect(loaded.targetKcal == 2100)
+        #expect(loaded.mealCount == 2)
+
+        NomNomQuickSummaryCache.markOpenLogMealRequested(suiteName: suite)
+        #expect(NomNomQuickSummaryCache.consumeOpenLogMealRequest(suiteName: suite) == true)
+        #expect(NomNomQuickSummaryCache.consumeOpenLogMealRequest(suiteName: suite) == false)
+
+        let queued = PendingQuickLogMeal(description: "Turkey club sandwich", mealType: .lunch)
+        NomNomQuickSummaryCache.enqueueQuickLog(queued, suiteName: suite)
+        let drained = NomNomQuickSummaryCache.consumePendingQuickLogs(suiteName: suite)
+        #expect(drained.count == 1)
+        #expect(drained.first?.description == "Turkey club sandwich")
+        #expect(drained.first?.mealType == .lunch)
+        #expect(NomNomQuickSummaryCache.consumePendingQuickLogs(suiteName: suite).isEmpty)
+    }
 }

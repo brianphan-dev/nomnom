@@ -4,18 +4,33 @@ import NomNomShared
 import NomNomCore
 import NomNomDesignSystem
 
-/// Historical nutrition importer supporting MyFitnessPal CSV rollups and Apple Health dietary logs.
+/// Historical nutrition importer supporting lossless Nom Nom JSON archives,
+/// MyFitnessPal CSV rollups, and Apple Health dietary logs.
 public struct ImportView: View {
+    private enum FilePickerMode {
+        case json
+        case csv
+    }
+
     private let store: NomNomAppStore
     private let onClose: () -> Void
     private let onCompleted: (ImportSummary) -> Void
 
-    // MyFitnessPal CSV state
+    // Shared file importer state
     @State private var showFileImporter: Bool = false
+    @State private var filePickerMode: FilePickerMode = .json
+    @State private var duplicatePolicy: DuplicatePolicy = .skip
+
+    // Nom Nom JSON state
+    @State private var loadedJSONData: Data?
+    @State private var loadedJSONFileName: String?
+    @State private var parsedJSONResult: DiaryJSONParseResult?
+    @State private var isImportingJSON: Bool = false
+
+    // MyFitnessPal CSV state
     @State private var loadedCSVText: String?
     @State private var loadedFileName: String?
     @State private var parsedResult: MyFitnessPalParseResult?
-    @State private var duplicatePolicy: DuplicatePolicy = .skip
     @State private var isImportingMFP: Bool = false
 
     // Apple Health state
@@ -54,14 +69,18 @@ public struct ImportView: View {
         ]
     }
 
-    private var policyExplanation: String {
+    private func policyExplanation(forJSON: Bool) -> String {
         switch duplicatePolicy {
         case .skip:
-            "Keep meals already in nomnom when dates and totals match."
+            forJSON
+                ? "Keep meals already in nomnom when entries match."
+                : "Keep meals already in nomnom when dates and totals match."
         case .replaceDate:
             "Imported dates replace existing entries on those days."
         case .keepBoth:
-            "Import every row from the CSV, even if it repeats."
+            forJSON
+                ? "Import every meal from the archive, even if it repeats."
+                : "Import every row from the CSV, even if it repeats."
         }
     }
 
@@ -98,7 +117,7 @@ public struct ImportView: View {
         .background(NNColor.bgApp.ignoresSafeArea())
         .fileImporter(
             isPresented: $showFileImporter,
-            allowedContentTypes: [.commaSeparatedText, .plainText],
+            allowedContentTypes: [.json, .commaSeparatedText, .plainText],
             allowsMultipleSelection: false
         ) { result in
             handleFileImportResult(result)
@@ -119,6 +138,7 @@ public struct ImportView: View {
                     )
                 }
 
+                nomNomJSONSection
                 myFitnessPalSection
                 appleHealthSection
             }
@@ -128,7 +148,197 @@ public struct ImportView: View {
         }
     }
 
-    // MARK: - Source 1: MyFitnessPal CSV
+    // MARK: - Source 1: Nom Nom JSON Archive
+
+    private var nomNomJSONSection: some View {
+        VStack(alignment: .leading, spacing: NNSpacing.s3) {
+            Text("Nom Nom JSON")
+                .nnOverlineStyle()
+                .padding(.horizontal, 4)
+
+            NNCard(padding: .md) {
+                VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                    HStack(spacing: NNSpacing.s3) {
+                        NNIconView(.archiveBox, size: 18, weight: .regular, color: NNColor.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .background(NNColor.fill1, in: Circle())
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(loadedJSONFileName ?? "nomnom-diary.json")
+                                .nnTextStyle(.headline)
+                                .foregroundStyle(NNColor.textPrimary)
+                                .lineLimit(1)
+                            Text("Lossless archive with items, notes, and saved foods.")
+                                .nnTextStyle(.footnote)
+                                .foregroundStyle(NNColor.textSecondary)
+                        }
+                    }
+
+                    NNButton(
+                        "Choose Nom Nom JSON",
+                        variant: .primary,
+                        size: .md,
+                        icon: .archiveBox,
+                        fullWidth: true
+                    ) {
+                        filePickerMode = .json
+                        showFileImporter = true
+                    }
+                }
+            }
+
+            if let parsedJSONResult {
+                parsedJSONPreviewSection(parsedJSONResult)
+            }
+        }
+    }
+
+    private func parsedJSONPreviewSection(_ result: DiaryJSONParseResult) -> some View {
+        let previewMeals = Array(result.meals.prefix(4))
+        let sortedDates = result.meals.map(\.localDate).sorted()
+        let mealCountText = "\(NNFormatting.kcal(result.meals.count)) \(result.meals.count == 1 ? "meal" : "meals")"
+        let itemCountText = "\(NNFormatting.kcal(result.totalItemCount)) \(result.totalItemCount == 1 ? "food item" : "food items")"
+        let rangeText: String = if let first = sortedDates.first, let last = sortedDates.last, first != last {
+            "\(mealCountText) \u{00B7} \(itemCountText) between \(formatShortDate(first)) and \(formatShortDate(last))."
+        } else if let only = sortedDates.first {
+            "\(mealCountText) \u{00B7} \(itemCountText) on \(formatShortDate(only))."
+        } else {
+            "No active meals found."
+        }
+
+        return VStack(alignment: .leading, spacing: NNSpacing.s3) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    NNBadge("Schema v\(result.manifest.schemaVersion)", tone: .positive, icon: .check)
+                    NNBadge(mealCountText, tone: .positive, icon: .check)
+                    NNBadge(
+                        "\(NNFormatting.kcal(result.totalItemCount)) \(result.totalItemCount == 1 ? "item" : "items")",
+                        tone: .info,
+                        icon: .check
+                    )
+                    if !result.foodItems.isEmpty {
+                        NNBadge(
+                            "\(NNFormatting.kcal(result.foodItems.count)) \(result.foodItems.count == 1 ? "food" : "foods")",
+                            tone: .neutral
+                        )
+                    }
+                }
+            }
+
+            NNCard(padding: .md) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Preview")
+                        .nnOverlineStyle()
+                        .padding(.bottom, 8)
+
+                    ForEach(Array(previewMeals.enumerated()), id: \.offset) { index, meal in
+                        let totals = meal.totalNutrition
+                        if index > 0 {
+                            Rectangle()
+                                .fill(NNColor.borderHairline)
+                                .frame(height: 1)
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(NNFormatting.metadataLine(formatShortDate(meal.localDate), meal.mealType.displayName))
+                                    .nnTextStyle(.footnote)
+                                    .foregroundStyle(NNColor.textSecondary)
+                                    .lineLimit(1)
+
+                                Spacer(minLength: 4)
+
+                                Text(NNFormatting.kcalWithUnit(totals.caloriesKcal))
+                                    .nnTextStyle(.numSm)
+                                    .foregroundStyle(NNColor.textPrimary)
+                                    .lineLimit(1)
+                            }
+
+                            Text(meal.title)
+                                .font(NNFont.sans(size: 14, weight: .medium, relativeTo: .subheadline))
+                                .foregroundStyle(NNColor.textPrimary)
+                                .lineLimit(1)
+
+                            Text(
+                                NNFormatting.metadataLine(
+                                    "\(meal.items.count) \(meal.items.count == 1 ? "item" : "items")",
+                                    NNFormatting.macroCompact(
+                                        p: totals.proteinG,
+                                        c: totals.carbsG,
+                                        f: totals.fatG
+                                    )
+                                )
+                            )
+                            .nnTextStyle(.numSm)
+                            .foregroundStyle(NNColor.textSecondary)
+                            .lineLimit(1)
+
+                            if let note = meal.notes?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !note.isEmpty
+                            {
+                                HStack(alignment: .top, spacing: 6) {
+                                    NNIconView(.chatText, size: 12, weight: .regular, color: NNColor.textTertiary)
+                                        .padding(.top, 2)
+                                    Text(note)
+                                        .nnTextStyle(.footnote)
+                                        .foregroundStyle(NNColor.textSecondary)
+                                        .lineLimit(2)
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
+                }
+            }
+
+            Text(rangeText)
+                .nnTextStyle(.subhead)
+                .foregroundStyle(NNColor.textSecondary)
+                .padding(.horizontal, 4)
+
+            if !result.warnings.isEmpty {
+                NNBanner(
+                    tone: .info,
+                    icon: .info,
+                    title: "\(result.warnings.count) archive \(result.warnings.count == 1 ? "note" : "notes")",
+                    message: result.warnings.prefix(2).joined(separator: " ")
+                )
+            }
+
+            VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                Text("If a meal is already here")
+                    .nnOverlineStyle()
+                    .padding(.horizontal, 4)
+
+                NNSegmentedControl(
+                    options: policyOptions,
+                    selection: $duplicatePolicy,
+                    size: .sm
+                )
+
+                Text(policyExplanation(forJSON: true))
+                    .nnTextStyle(.footnote)
+                    .foregroundStyle(NNColor.textSecondary)
+                    .padding(.horizontal, 4)
+            }
+
+            NNButton(
+                "Import \(NNFormatting.kcal(result.meals.count)) \(result.meals.count == 1 ? "meal" : "meals")",
+                variant: .accent,
+                size: .lg,
+                fullWidth: true,
+                loading: isImportingJSON
+            ) {
+                Task {
+                    await runDiaryJSONImport()
+                }
+            }
+            .disabled(result.meals.isEmpty)
+        }
+    }
+
+    // MARK: - Source 2: MyFitnessPal CSV
 
     private var myFitnessPalSection: some View {
         VStack(alignment: .leading, spacing: NNSpacing.s3) {
@@ -162,6 +372,7 @@ public struct ImportView: View {
                             icon: .importHistory,
                             fullWidth: true
                         ) {
+                            filePickerMode = .csv
                             showFileImporter = true
                         }
                     }
@@ -290,7 +501,7 @@ public struct ImportView: View {
                     size: .sm
                 )
 
-                Text(policyExplanation)
+                Text(policyExplanation(forJSON: false))
                     .nnTextStyle(.footnote)
                     .foregroundStyle(NNColor.textSecondary)
                     .padding(.horizontal, 4)
@@ -311,7 +522,7 @@ public struct ImportView: View {
         }
     }
 
-    // MARK: - Source 2: Apple Health
+    // MARK: - Source 3: Apple Health
 
     private var appleHealthSection: some View {
         VStack(alignment: .leading, spacing: NNSpacing.s3) {
@@ -421,21 +632,74 @@ public struct ImportView: View {
 
             do {
                 let rawData = try Data(contentsOf: url)
-                let text = String(data: rawData, encoding: .utf8)
-                    ?? String(data: rawData, encoding: .isoLatin1)
-                guard let text else {
-                    errorTitle = "Couldn't read file"
-                    errorMessage = "The selected file could not be decoded as UTF-8 text."
-                    return
+                if isLikelyJSONArchive(url: url, data: rawData) {
+                    parseDiaryJSON(rawData, filename: url.lastPathComponent)
+                } else {
+                    let text = String(data: rawData, encoding: .utf8)
+                        ?? String(data: rawData, encoding: .isoLatin1)
+                    guard let text else {
+                        errorTitle = "Couldn't read file"
+                        errorMessage = "The selected file could not be decoded as UTF-8 text."
+                        return
+                    }
+                    try parseCSV(text, filename: url.lastPathComponent)
                 }
-                try parseCSV(text, filename: url.lastPathComponent)
             } catch {
-                errorTitle = "Couldn't open CSV"
+                errorTitle = "Couldn't open file"
                 errorMessage = error.localizedDescription
             }
 
         case let .failure(error):
             errorTitle = "Couldn't open file"
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func isLikelyJSONArchive(url: URL, data: Data) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        if ext == "json" {
+            return true
+        }
+        if ext == "csv" {
+            return false
+        }
+        if let prefix = String(data: data.prefix(64), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           prefix.hasPrefix("{")
+        {
+            return true
+        }
+        return filePickerMode == .json
+    }
+
+    private func parseDiaryJSON(_ data: Data, filename: String) {
+        do {
+            let parsed = try DiaryJSONImporter.parse(data: data)
+            loadedJSONData = data
+            loadedJSONFileName = filename
+            parsedJSONResult = parsed
+            // Clear any previous CSV preview so one clear import action is shown.
+            loadedCSVText = nil
+            loadedFileName = nil
+            parsedResult = nil
+        } catch let importError as DiaryJSONImportError {
+            loadedJSONData = nil
+            parsedJSONResult = nil
+            switch importError {
+            case .invalidJSON:
+                errorTitle = "Invalid Nom Nom JSON"
+                errorMessage = "This file is not a valid nomnom JSON archive."
+            case let .unsupportedSchemaVersion(version):
+                errorTitle = "Unsupported archive version"
+                errorMessage = "Schema version \(version) is not supported. Expected \(ExportManifest.currentSchemaVersion)."
+            case .emptyArchive:
+                errorTitle = "Archive is empty"
+                errorMessage = "This nomnom JSON archive has no active meals to import."
+            }
+        } catch {
+            loadedJSONData = nil
+            parsedJSONResult = nil
+            errorTitle = "Couldn't open JSON"
             errorMessage = error.localizedDescription
         }
     }
@@ -458,6 +722,10 @@ public struct ImportView: View {
             loadedCSVText = csv
             loadedFileName = filename
             parsedResult = parsed
+            // Clear any previous JSON preview so one clear import action is shown.
+            loadedJSONData = nil
+            loadedJSONFileName = nil
+            parsedJSONResult = nil
         } catch let importError as MyFitnessPalImportError {
             loadedCSVText = nil
             parsedResult = nil
@@ -470,6 +738,27 @@ public struct ImportView: View {
             case .csvSyntaxError:
                 errorMessage = "The CSV file has malformed quotes or commas."
             }
+        }
+    }
+
+    private func runDiaryJSONImport() async {
+        guard let data = loadedJSONData, !isImportingJSON else { return }
+        isImportingJSON = true
+        errorTitle = nil
+        errorMessage = nil
+        defer { isImportingJSON = false }
+
+        do {
+            let summary = try await store.importDiaryJSON(data, policy: duplicatePolicy)
+            Task {
+                if store.isSignedIn && !store.isOffline {
+                    _ = try? await store.syncNow()
+                }
+            }
+            completedSummary = summary
+        } catch {
+            errorTitle = "Import failed"
+            errorMessage = error.localizedDescription
         }
     }
 

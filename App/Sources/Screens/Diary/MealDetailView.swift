@@ -14,13 +14,21 @@ public struct MealDetailView: View {
     public let onClose: () -> Void
     public let onEdit: (Meal) -> Void
     public let onDeleted: () -> Void
+    public let onLogAgain: (Meal) -> Void
+    public let onSavedRecipe: (Recipe) -> Void
 
     @State private var photos: [MealPhotoAttachment] = []
     @State private var showDeleteConfirmation = false
+    @State private var showSaveRecipeConfirmation = false
     @State private var isDeleting = false
     @State private var deleteErrorMessage: String?
     @State private var isAnalyzing = false
     @State private var analyzeErrorMessage: String?
+    @State private var isLoggingAgain = false
+    @State private var isSavingRecipe = false
+    @State private var isCreatingShare = false
+    @State private var actionBanner: MealDetailActionBanner?
+    @State private var activeSharePresentation: MealDetailSharePresentation?
 
     public init(
         store: NomNomAppStore,
@@ -30,7 +38,9 @@ public struct MealDetailView: View {
         isAnalyzingExternally: Bool = false,
         onClose: @escaping () -> Void,
         onEdit: @escaping (Meal) -> Void = { _ in },
-        onDeleted: @escaping () -> Void
+        onDeleted: @escaping () -> Void,
+        onLogAgain: @escaping (Meal) -> Void = { _ in },
+        onSavedRecipe: @escaping (Recipe) -> Void = { _ in }
     ) {
         self.store = store
         self.meal = meal
@@ -40,10 +50,14 @@ public struct MealDetailView: View {
         self.onClose = onClose
         self.onEdit = onEdit
         self.onDeleted = onDeleted
+        self.onLogAgain = onLogAgain
+        self.onSavedRecipe = onSavedRecipe
     }
 
     private var currentMeal: Meal {
-        store.todayMeals.first(where: { $0.id == meal.id }) ?? meal
+        store.todayMeals.first(where: { $0.id == meal.id })
+            ?? store.weekMeals.first(where: { $0.id == meal.id })
+            ?? meal
     }
 
     private var isPending: Bool {
@@ -221,6 +235,19 @@ public struct MealDetailView: View {
                         )
                     }
 
+                    if let actionBanner {
+                        NNBanner(
+                            tone: actionBanner.tone,
+                            icon: actionBanner.icon,
+                            title: actionBanner.title,
+                            message: actionBanner.message
+                        )
+                    }
+
+                    if !isPending && !currentMeal.items.isEmpty {
+                        quickActionRow
+                    }
+
                     VStack(spacing: NNSpacing.s2) {
                         NNButton(
                             "Edit meal",
@@ -256,6 +283,30 @@ public struct MealDetailView: View {
         .task(id: "\(currentMeal.id.uuidString)-\(currentMeal.updatedAt.timeIntervalSince1970)-\(currentMeal.photoIds.count)") {
             loadMealPhotos()
         }
+        .sheet(item: $activeSharePresentation) { presentation in
+            MealDetailShareSheet(
+                presentation: presentation,
+                onClose: { activeSharePresentation = nil }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.hidden)
+        }
+        .nnDialog(
+            isPresented: $showSaveRecipeConfirmation,
+            title: "Save as a recipe?",
+            message: "Creates a reusable 1-serving recipe from \"\(currentMeal.title)\" so you can log it anytime.",
+            actions: [
+                NNDialogAction(label: "Save recipe", variant: .primary) {
+                    showSaveRecipeConfirmation = false
+                    Task {
+                        await performSaveRecipe()
+                    }
+                },
+                NNDialogAction(label: "Cancel", variant: .secondary) {
+                    showSaveRecipeConfirmation = false
+                },
+            ]
+        )
         .nnDialog(
             isPresented: $showDeleteConfirmation,
             title: "Delete this meal?",
@@ -540,6 +591,80 @@ public struct MealDetailView: View {
         }
     }
 
+    private var quickActionRow: some View {
+        let disabled = isDeleting || activelyAnalyzing
+
+        return HStack(spacing: NNSpacing.s2) {
+            compactActionTile(
+                title: "Log again",
+                icon: .plus,
+                loading: isLoggingAgain
+            ) {
+                Task {
+                    await performLogAgain()
+                }
+            }
+            .disabled(disabled || isLoggingAgain)
+
+            compactActionTile(
+                title: "Save recipe",
+                icon: .markdown,
+                loading: isSavingRecipe
+            ) {
+                showSaveRecipeConfirmation = true
+            }
+            .disabled(disabled || isSavingRecipe)
+
+            compactActionTile(
+                title: "Share",
+                icon: .exportArchive,
+                loading: isCreatingShare
+            ) {
+                Task {
+                    await performCreateShare()
+                }
+            }
+            .disabled(disabled || isCreatingShare)
+        }
+    }
+
+    private func compactActionTile(
+        title: String,
+        icon: NNIcon,
+        loading: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                if loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(NNColor.textPrimary)
+                        .frame(height: 18)
+                } else {
+                    NNIconView(icon, size: 18, weight: .regular, color: NNColor.textPrimary)
+                        .frame(height: 18)
+                }
+
+                Text(title)
+                    .font(NNFont.sans(size: 13, weight: .medium, relativeTo: .footnote))
+                    .foregroundStyle(NNColor.textPrimary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .padding(.vertical, 10)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity)
+            .background(
+                NNColor.fill1,
+                in: RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: NNRadius.r20, style: .continuous))
+        }
+        .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
+        .opacity(loading ? 0.6 : 1.0)
+    }
+
     // MARK: - Formatting & Actions
 
     private func itemSubtitle(for item: MealEntryItem) -> String {
@@ -594,6 +719,155 @@ public struct MealDetailView: View {
         }
     }
 
+    private func performLogAgain() async {
+        guard !isLoggingAgain else { return }
+        isLoggingAgain = true
+        actionBanner = nil
+        defer { isLoggingAgain = false }
+
+        do {
+            let now = Date()
+            let mealType = MealType.defaultForCurrentTime(now)
+            let eatenAt = MealTimeSchedule.assumedDate(
+                on: now,
+                mealType: mealType,
+                snackPeriod: SnackPeriod.defaultForCurrentTime(now)
+            )
+
+            var newMeal = try await store.logMealAgain(
+                currentMeal,
+                mealType: mealType,
+                eatenAt: eatenAt
+            )
+
+            let sourcePhotos = AppPhotoStorage.loadPhotos(for: currentMeal)
+            if !sourcePhotos.isEmpty {
+                let copiedPhotos = sourcePhotos.map { attachment in
+                    MealPhotoAttachment(id: UUID(), jpegData: attachment.jpegData)
+                }
+                AppPhotoStorage.savePhotos(copiedPhotos, forMealId: newMeal.id)
+                newMeal.photoIds = copiedPhotos.map(\.id)
+                try await store.updateMeal(newMeal)
+            }
+
+            if store.isSignedIn, !store.isOffline {
+                Task {
+                    _ = try? await store.syncNow()
+                }
+            }
+
+            actionBanner = MealDetailActionBanner(
+                tone: .accent,
+                icon: .checkCircle,
+                title: "Logged again",
+                message: "\(newMeal.title) added for \(mealType.displayName.lowercased())."
+            )
+            onLogAgain(newMeal)
+        } catch {
+            actionBanner = MealDetailActionBanner(
+                tone: .check,
+                icon: .info,
+                title: "Could not log meal again",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private func performSaveRecipe() async {
+        guard !isSavingRecipe else { return }
+        isSavingRecipe = true
+        actionBanner = nil
+        defer { isSavingRecipe = false }
+
+        do {
+            let target = currentMeal
+            let recipe = Recipe(
+                name: target.title,
+                defaultMealType: target.mealType,
+                totalServings: 1.0,
+                notes: target.notes,
+                photoAssetId: target.photoIds.first,
+                items: target.items
+            )
+            try await store.saveRecipe(recipe)
+            actionBanner = MealDetailActionBanner(
+                tone: .accent,
+                icon: .checkCircle,
+                title: "Saved to recipes",
+                message: "\(recipe.name) is ready to reuse from Recipes."
+            )
+            onSavedRecipe(recipe)
+        } catch {
+            actionBanner = MealDetailActionBanner(
+                tone: .check,
+                icon: .info,
+                title: "Could not save recipe",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private func performCreateShare() async {
+        guard !isCreatingShare else { return }
+        isCreatingShare = true
+        actionBanner = nil
+        defer { isCreatingShare = false }
+
+        let target = currentMeal
+        let payload: MealSharePayload
+        do {
+            payload = try await store.createMealShare(from: target)
+        } catch {
+            // Fall back cleanly to a local .nomnommeal payload when offline or unreachable.
+            payload = MealSharePayload(
+                shareCode: nil,
+                creatorName: store.currentUser?.displayName,
+                title: target.title,
+                mealType: target.mealType,
+                notes: target.notes,
+                servingsCount: 1.0,
+                items: target.items,
+                createdAt: Date(),
+                expiresAt: nil
+            )
+        }
+
+        do {
+            let fileURL = try Self.writeMealShareFile(payload: payload)
+            activeSharePresentation = MealDetailSharePresentation(
+                payload: payload,
+                fileURL: fileURL
+            )
+        } catch {
+            actionBanner = MealDetailActionBanner(
+                tone: .check,
+                icon: .info,
+                title: "Could not prepare share file",
+                message: error.localizedDescription
+            )
+        }
+    }
+
+    private static func writeMealShareFile(payload: MealSharePayload) throws -> URL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-shares", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        let slug = payload.title
+            .lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .prefix(5)
+            .joined(separator: "-")
+        let baseName = slug.isEmpty ? "shared-meal" : slug
+        let filename = "\(baseName).nomnommeal"
+        let url = directory.appendingPathComponent(filename)
+
+        let data = try NomNomJSON.makeEncoder(prettyPrinted: true).encode(payload)
+        try data.write(to: url, options: .atomic)
+        return url
+    }
+
     private func confirmDelete() {
         guard !isDeleting else { return }
         showDeleteConfirmation = false
@@ -617,5 +891,144 @@ public struct MealDetailView: View {
                 deleteErrorMessage = error.localizedDescription
             }
         }
+    }
+}
+
+// MARK: - Supporting Types & Inline Share Sheet
+
+private struct MealDetailActionBanner: Equatable, Sendable {
+    let tone: NNBannerTone
+    let icon: NNIcon
+    let title: String
+    let message: String
+}
+
+private struct MealDetailSharePresentation: Identifiable, Sendable {
+    let id = UUID()
+    let payload: MealSharePayload
+    let fileURL: URL
+}
+
+private struct MealDetailShareSheet: View {
+    let presentation: MealDetailSharePresentation
+    let onClose: () -> Void
+
+    @State private var copiedCode = false
+
+    private var shareMessage: String {
+        if let code = presentation.payload.shareCode, !code.isEmpty {
+            return "Import \"\(presentation.payload.title)\" in nomnom with code \(code) or open the attached file."
+        }
+        return "Open this file in nomnom to import \"\(presentation.payload.title)\"."
+    }
+
+    var body: some View {
+        let totals = presentation.payload.totalNutrition
+
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: NNSpacing.s4) {
+                NNSheetHeader(title: "Share meal", showGrabber: true) {
+                    NNIconButton(
+                        icon: .close,
+                        label: "Close",
+                        variant: .filled,
+                        size: 36,
+                        iconSize: 16,
+                        weight: .bold,
+                        action: onClose
+                    )
+                }
+
+                NNCard(padding: .md) {
+                    VStack(alignment: .leading, spacing: NNSpacing.s2) {
+                        Text(presentation.payload.title)
+                            .nnTextStyle(.headline)
+                            .foregroundStyle(NNColor.textPrimary)
+
+                        HStack(alignment: .firstTextBaseline, spacing: NNSpacing.s3) {
+                            Text(NNFormatting.kcalWithUnit(totals.caloriesKcal))
+                                .nnTextStyle(.numMd)
+                                .foregroundStyle(NNColor.textPrimary)
+
+                            Spacer(minLength: 8)
+
+                            NNMacroLine(
+                                protein: totals.proteinG,
+                                carbs: totals.carbsG,
+                                fat: totals.fatG,
+                                size: .sm
+                            )
+                        }
+                    }
+                }
+
+                if let code = presentation.payload.shareCode, !code.isEmpty {
+                    NNCard(tone: .sunken, padding: .lg) {
+                        VStack(alignment: .center, spacing: NNSpacing.s3) {
+                            Text("Household code")
+                                .nnOverlineStyle()
+
+                            Text(code)
+                                .font(NNFont.mono(size: 34, weight: .semibold, relativeTo: .largeTitle))
+                                .tracking(6)
+                                .foregroundStyle(NNColor.textPrimary)
+                                .textSelection(.enabled)
+
+                            Text("Anyone in your household can enter this code in nomnom and pick their own portion.")
+                                .nnTextStyle(.footnote)
+                                .foregroundStyle(NNColor.textSecondary)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            NNButton(
+                                copiedCode ? "Code copied" : "Copy code",
+                                variant: .secondary,
+                                size: .md,
+                                icon: copiedCode ? .check : .markdown,
+                                fullWidth: true
+                            ) {
+                                UIPasteboard.general.string = code
+                                copiedCode = true
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                } else {
+                    NNBanner(
+                        tone: .neutral,
+                        icon: .cloudOffline,
+                        title: "Offline share ready",
+                        message: "Share the .nomnommeal file directly via AirDrop or Messages. Household codes require an online connection."
+                    )
+                }
+
+                ShareLink(
+                    item: presentation.fileURL,
+                    subject: Text(presentation.payload.title),
+                    message: Text(shareMessage)
+                ) {
+                    HStack(spacing: 8) {
+                        NNIconView(.exportArchive, size: 18, weight: .bold, color: NNColor.onInk)
+                        Text("Share .nomnommeal file")
+                            .font(NNFont.sans(size: 16, weight: .semibold, relativeTo: .callout))
+                            .tracking(-0.01 * 16)
+                            .foregroundStyle(NNColor.onInk)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: NNSpacing.controlLg)
+                    .background(NNColor.ink, in: Capsule())
+                }
+                .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
+
+                Text("Send directly over AirDrop or Messages to another iPhone with nomnom.")
+                    .nnTextStyle(.caption)
+                    .foregroundStyle(NNColor.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            }
+            .padding(.top, NNSpacing.s3)
+            .padding(.horizontal, NNSpacing.screenMargin)
+            .padding(.bottom, NNSpacing.s6)
+        }
+        .background(NNColor.bgApp.ignoresSafeArea())
     }
 }
