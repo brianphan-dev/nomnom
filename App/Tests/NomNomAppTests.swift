@@ -1275,4 +1275,117 @@ struct NomNomAppTests {
             ) == true
         )
     }
+
+    @Test("WeekTrendPane computes Monday-first leading empty calendar slots accurately across all weekdays")
+    func monthCalendarMondayFirstLeadingEmptyDays() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+
+        // Monday 1st -> 0 leading empty slots (June 2026, September 2025)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2026, month: 6, calendar: calendar) == 0)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2025, month: 9, calendar: calendar) == 0)
+
+        // Tuesday 1st -> 1 leading empty slot (July 2025)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2025, month: 7, calendar: calendar) == 1)
+
+        // Wednesday 1st -> 2 leading empty slots (January 2025, April 2026)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2025, month: 1, calendar: calendar) == 2)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2026, month: 4, calendar: calendar) == 2)
+
+        // Thursday 1st -> 3 leading empty slots (February 2024 leap year)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2024, month: 2, calendar: calendar) == 3)
+
+        // Friday 1st -> 4 leading empty slots (May 2026)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2026, month: 5, calendar: calendar) == 4)
+
+        // Saturday 1st -> 5 leading empty slots (February 2025)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2025, month: 2, calendar: calendar) == 5)
+
+        // Sunday 1st -> 6 leading empty slots (November 2026, December 2024)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2026, month: 11, calendar: calendar) == 6)
+        #expect(WeekTrendPane.mondayFirstLeadingEmptyDays(year: 2024, month: 12, calendar: calendar) == 6)
+    }
+
+    @Test("WeekTrendPane.stepMonth steps cleanly across year boundaries and multi-month spans")
+    func monthSteppingAcrossYearBoundaries() {
+        let backAcrossYear = WeekTrendPane.stepMonth(year: 2025, month: 1, by: -1)
+        #expect(backAcrossYear.year == 2024)
+        #expect(backAcrossYear.month == 12)
+
+        let forwardAcrossYear = WeekTrendPane.stepMonth(year: 2024, month: 12, by: 1)
+        #expect(forwardAcrossYear.year == 2025)
+        #expect(forwardAcrossYear.month == 1)
+
+        let sameYearBack = WeekTrendPane.stepMonth(year: 2026, month: 11, by: -1)
+        #expect(sameYearBack.year == 2026)
+        #expect(sameYearBack.month == 10)
+
+        let sameYearForward = WeekTrendPane.stepMonth(year: 2026, month: 6, by: 2)
+        #expect(sameYearForward.year == 2026)
+        #expect(sameYearForward.month == 8)
+
+        let multiYearBack = WeekTrendPane.stepMonth(year: 2026, month: 3, by: -15)
+        #expect(multiYearBack.year == 2024)
+        #expect(multiYearBack.month == 12)
+
+        let multiYearForward = WeekTrendPane.stepMonth(year: 2024, month: 11, by: 14)
+        #expect(multiYearForward.year == 2026)
+        #expect(multiYearForward.month == 1)
+
+        let noChange = WeekTrendPane.stepMonth(year: 2026, month: 11, by: 0)
+        #expect(noChange.year == 2026)
+        #expect(noChange.month == 11)
+    }
+
+    @Test("WeekTrendPane month/year header titles, formattedMonthTitle, and date-bound parsing work deterministically")
+    func monthAndYearHeaderAndTitleFormatting() throws {
+        let utc = try #require(TimeZone(secondsFromGMT: 0))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = utc
+        let locale = Locale(identifier: "en_US")
+
+        func makeDate(_ year: Int, _ month: Int, _ day: Int) throws -> Date {
+            try #require(
+                calendar.date(
+                    from: DateComponents(timeZone: utc, year: year, month: month, day: day, hour: 12)
+                )
+            )
+        }
+
+        let novRef = try makeDate(2026, 11, 28)
+        let janRef = try makeDate(2026, 1, 10)
+
+        #expect(TrendPeriodScope.allCases == [.week, .month, .year])
+
+        // Month header titles
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2026, month: 11, referenceDate: novRef, calendar: calendar) == "This month")
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2026, month: 10, referenceDate: novRef, calendar: calendar) == "Last month")
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2026, month: 9, referenceDate: novRef, calendar: calendar) == "Month")
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2024, month: 10, referenceDate: novRef, calendar: calendar) == "Month")
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2026, month: 12, referenceDate: novRef, calendar: calendar) == "Month")
+        // Cross-year "Last month" check (Jan 2026 -> Dec 2025)
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2025, month: 12, referenceDate: janRef, calendar: calendar) == "Last month")
+        #expect(WeekTrendPane.monthHeaderTitle(year: 2025, month: 11, referenceDate: janRef, calendar: calendar) == "Month")
+
+        // Year header titles
+        #expect(WeekTrendPane.yearHeaderTitle(year: 2026, referenceDate: novRef, calendar: calendar) == "This year")
+        #expect(WeekTrendPane.yearHeaderTitle(year: 2025, referenceDate: novRef, calendar: calendar) == "Last year")
+        #expect(WeekTrendPane.yearHeaderTitle(year: 2024, referenceDate: novRef, calendar: calendar) == "Year")
+        #expect(WeekTrendPane.yearHeaderTitle(year: 2014, referenceDate: novRef, calendar: calendar) == "Year")
+        #expect(WeekTrendPane.yearHeaderTitle(year: 2027, referenceDate: novRef, calendar: calendar) == "Year")
+
+        // Formatted month titles
+        #expect(WeekTrendPane.formattedMonthTitle(year: 2026, month: 11, calendar: calendar, locale: locale) == "November 2026")
+        #expect(WeekTrendPane.formattedMonthTitle(year: 2024, month: 10, calendar: calendar, locale: locale) == "October 2024")
+        #expect(WeekTrendPane.formattedMonthTitle(year: 2014, month: 1, calendar: calendar, locale: locale) == "January 2014")
+        #expect(WeekTrendPane.formattedMonthTitle(year: 2024, month: 2, calendar: calendar, locale: locale) == "February 2024")
+
+        // Earliest logged date parsing
+        let parsed = try #require(WeekTrendPane.parseYearMonth(from: "2014-03-19"))
+        #expect(parsed.year == 2014)
+        #expect(parsed.month == 3)
+        #expect(WeekTrendPane.parseYearMonth(from: "invalid") == nil)
+        #expect(WeekTrendPane.parseYearMonth(from: "2026-13-01") == nil)
+    }
 }

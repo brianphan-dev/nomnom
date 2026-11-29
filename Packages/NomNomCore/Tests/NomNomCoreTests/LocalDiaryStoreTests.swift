@@ -927,4 +927,535 @@ struct LocalDiaryStoreTests {
         #expect(merged?.dedupeFingerprint == "mfp-legacy-fp")
         #expect(merged?.syncSeq == 77)
     }
+
+    @Test("loggedDateBounds returns (nil, nil) on empty DB and exact active bounds across multi-year history")
+    func loggedDateBoundsEmptyAndMultiYearHistory() async throws {
+        let store = try LocalDiaryStore.inMemory()
+
+        let emptyBounds = try await store.loggedDateBounds()
+        #expect(emptyBounds.earliest == nil)
+        #expect(emptyBounds.latest == nil)
+
+        let deletedTooEarly = TestFixtures.makeMeal(
+            localDate: "2011-01-01",
+            title: "Deleted Too Early",
+            calories: 400,
+            deletedAt: TestFixtures.fixedDate("2026-11-28T00:00:00Z")
+        )
+        let softDeletedEarly = TestFixtures.makeMeal(
+            localDate: "2013-03-03",
+            title: "Soft Deleted Early",
+            calories: 450
+        )
+        let earliestActive = TestFixtures.makeMeal(
+            localDate: "2014-05-01",
+            title: "MFP 2014 Breakfast",
+            calories: 500,
+            captureMethod: .importedMFP
+        )
+        let midHistory = TestFixtures.makeMeal(
+            localDate: "2019-08-14",
+            title: "2019 Lunch",
+            calories: 650,
+            captureMethod: .importedMFP
+        )
+        let leapDayHistory = TestFixtures.makeMeal(
+            localDate: "2024-02-29",
+            title: "Leap Day Dinner",
+            calories: 720
+        )
+        let latestActive = TestFixtures.makeMeal(
+            localDate: "2026-11-28",
+            title: "Today Dinner",
+            calories: 800
+        )
+        let deletedTooLate = TestFixtures.makeMeal(
+            localDate: "2028-12-31",
+            title: "Deleted Future Meal",
+            calories: 600,
+            deletedAt: TestFixtures.fixedDate("2026-11-28T00:00:00Z")
+        )
+
+        for meal in [deletedTooEarly, softDeletedEarly, earliestActive, midHistory, leapDayHistory, latestActive, deletedTooLate] {
+            try await store.saveMeal(meal, enqueueSync: false)
+        }
+        try await store.softDeleteMeal(
+            id: softDeletedEarly.id,
+            at: TestFixtures.fixedDate("2026-11-28T01:00:00Z"),
+            enqueueSync: false
+        )
+
+        let bounds = try await store.loggedDateBounds()
+        #expect(bounds.earliest == "2014-05-01")
+        #expect(bounds.latest == "2026-11-28")
+
+        // Deleting both boundary meals narrows bounds cleanly to remaining active entries.
+        try await store.softDeleteMeal(id: earliestActive.id, enqueueSync: false)
+        try await store.softDeleteMeal(id: latestActive.id, enqueueSync: false)
+        let narrowed = try await store.loggedDateBounds()
+        #expect(narrowed.earliest == "2019-08-14")
+        #expect(narrowed.latest == "2024-02-29")
+
+        // Deleting all remaining meals returns (nil, nil) again.
+        try await store.softDeleteMeal(id: midHistory.id, enqueueSync: false)
+        try await store.softDeleteMeal(id: leapDayHistory.id, enqueueSync: false)
+        let afterAllDeleted = try await store.loggedDateBounds()
+        #expect(afterAllDeleted.earliest == nil)
+        #expect(afterAllDeleted.latest == nil)
+    }
+
+    @Test("aggregatedMonthTrend handles leap/non-leap February, full macro/micro averages, excludes deleted & pending, and sorts photoMeals")
+    func aggregatedMonthTrendLeapYearMicrosFilteringAndPhotoSorting() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        func makeDetailedMeal(
+            localDate: String,
+            eatenAt: Date,
+            createdAt: Date? = nil,
+            mealType: MealType = .lunch,
+            title: String,
+            nutrition: NutritionSnapshot,
+            aiStatus: AIStatus = .analyzed,
+            photoIds: [UUID] = [],
+            deletedAt: Date? = nil
+        ) -> Meal {
+            let mealId = UUID()
+            let created = createdAt ?? eatenAt
+            return Meal(
+                id: mealId,
+                localDate: localDate,
+                eatenAt: eatenAt,
+                timezoneId: "UTC",
+                mealType: mealType,
+                title: title,
+                captureMethod: .photoAI,
+                aiStatus: aiStatus,
+                items: [
+                    MealEntryItem(
+                        mealId: mealId,
+                        displayName: title,
+                        servingLabel: "1 serving",
+                        nutrition: nutrition
+                    ),
+                ],
+                photoIds: photoIds,
+                createdAt: created,
+                updatedAt: created,
+                deletedAt: deletedAt
+            )
+        }
+
+        let photo1 = UUID()
+        let photo2 = UUID()
+        let photo3 = UUID()
+        let photoPending = UUID()
+        let photoDeleted = UUID()
+
+        // Feb 1, 2024: 2 meals totaling 1800 kcal, P 120, C 200, F 60 + full micros.
+        let feb01Breakfast = makeDetailedMeal(
+            localDate: "2024-02-01",
+            eatenAt: TestFixtures.fixedDate("2024-02-01T08:00:00Z"),
+            mealType: .breakfast,
+            title: "Feb 1 Breakfast",
+            nutrition: NutritionSnapshot(
+                caloriesKcal: 600,
+                proteinG: 40,
+                carbsG: 60,
+                fatG: 20,
+                fiberG: 8,
+                sugarG: 12,
+                saturatedFatG: 5,
+                sodiumMg: 500,
+                potassiumMg: 900,
+                calciumMg: 300,
+                ironMg: 4,
+                vitaminCMg: 30,
+                vitaminDMcg: 5,
+                extraNutrients: ["cholesterol_mg": 120]
+            ),
+            photoIds: [photo1]
+        )
+        let feb01Dinner = makeDetailedMeal(
+            localDate: "2024-02-01",
+            eatenAt: TestFixtures.fixedDate("2024-02-01T19:00:00Z"),
+            mealType: .dinner,
+            title: "Feb 1 Dinner",
+            nutrition: NutritionSnapshot(
+                caloriesKcal: 1200,
+                proteinG: 80,
+                carbsG: 140,
+                fatG: 40,
+                fiberG: 16,
+                sugarG: 18,
+                saturatedFatG: 11,
+                sodiumMg: 1300,
+                potassiumMg: 1900,
+                calciumMg: 500,
+                ironMg: 8,
+                vitaminCMg: 50,
+                vitaminDMcg: 7,
+                extraNutrients: ["cholesterol_mg": 180]
+            )
+        )
+
+        // Feb 29, 2024 (leap day): 2 meals with identical eatenAt but distinct createdAt to verify tie-breaker sort.
+        let leapTime = TestFixtures.fixedDate("2024-02-29T12:30:00Z")
+        let feb29Lunch = makeDetailedMeal(
+            localDate: "2024-02-29",
+            eatenAt: leapTime,
+            createdAt: TestFixtures.fixedDate("2024-02-29T12:31:00Z"),
+            mealType: .lunch,
+            title: "Feb 29 Lunch",
+            nutrition: NutritionSnapshot(
+                caloriesKcal: 2200,
+                proteinG: 160,
+                carbsG: 240,
+                fatG: 70,
+                fiberG: 36,
+                sugarG: 40,
+                saturatedFatG: 24,
+                sodiumMg: 2400,
+                potassiumMg: 3600,
+                calciumMg: 1000,
+                ironMg: 18,
+                vitaminCMg: 120,
+                vitaminDMcg: 8,
+                extraNutrients: ["cholesterol_mg": 200]
+            ),
+            photoIds: [photo2]
+        )
+        let feb29Snack = makeDetailedMeal(
+            localDate: "2024-02-29",
+            eatenAt: leapTime,
+            createdAt: TestFixtures.fixedDate("2024-02-29T12:35:00Z"),
+            mealType: .snack,
+            title: "Feb 29 Snack",
+            nutrition: NutritionSnapshot(
+                caloriesKcal: 200,
+                proteinG: 20,
+                carbsG: 20,
+                fatG: 10,
+                fiberG: 0
+            ),
+            photoIds: [photo3]
+        )
+
+        // Ignored from completed nutrition: soft-deleted meal, pending meal without photo, pending meal with photo, and adjacent months.
+        let feb14Deleted = makeDetailedMeal(
+            localDate: "2024-02-14",
+            eatenAt: TestFixtures.fixedDate("2024-02-14T18:00:00Z"),
+            title: "Deleted Valentine Dinner",
+            nutrition: NutritionSnapshot(caloriesKcal: 900, proteinG: 50, carbsG: 80, fatG: 35, fiberG: 10, sodiumMg: 1100),
+            photoIds: [photoDeleted],
+            deletedAt: TestFixtures.fixedDate("2024-02-14T18:30:00Z")
+        )
+        let feb15PendingNoPhoto = makeDetailedMeal(
+            localDate: "2024-02-15",
+            eatenAt: TestFixtures.fixedDate("2024-02-15T12:00:00Z"),
+            title: "Pending Without Photo",
+            nutrition: NutritionSnapshot(caloriesKcal: 750, proteinG: 45, carbsG: 75, fatG: 25),
+            aiStatus: .pending
+        )
+        let feb20PendingWithPhoto = makeDetailedMeal(
+            localDate: "2024-02-20",
+            eatenAt: TestFixtures.fixedDate("2024-02-20T12:00:00Z"),
+            title: "Pending Photo Stub",
+            nutrition: NutritionSnapshot(caloriesKcal: 500, proteinG: 30, carbsG: 50, fatG: 15),
+            aiStatus: .pending,
+            photoIds: [photoPending]
+        )
+        let jan31Adjacent = TestFixtures.makeMeal(localDate: "2024-01-31", title: "Jan 31 Meal", calories: 1500)
+        let mar01Adjacent = TestFixtures.makeMeal(localDate: "2024-03-01", title: "Mar 1 Meal", calories: 1600)
+
+        for meal in [
+            feb01Breakfast,
+            feb01Dinner,
+            feb29Lunch,
+            feb29Snack,
+            feb14Deleted,
+            feb15PendingNoPhoto,
+            feb20PendingWithPhoto,
+            jan31Adjacent,
+            mar01Adjacent,
+        ] {
+            try await store.saveMeal(meal, enqueueSync: false)
+        }
+
+        // 1. Leap-year February 2024 -> 29 calendar days.
+        let feb2024 = try await store.aggregatedMonthTrend(year: 2024, month: 2, timeZone: utc)
+        #expect(feb2024.year == 2024)
+        #expect(feb2024.month == 2)
+        #expect(feb2024.days.count == 29)
+        #expect(feb2024.days.first?.localDate == "2024-02-01")
+        #expect(feb2024.days.last?.localDate == "2024-02-29")
+        #expect(feb2024.days.first?.date == TestFixtures.fixedDate("2024-02-01T00:00:00Z"))
+        #expect(feb2024.days.last?.date == TestFixtures.fixedDate("2024-02-29T00:00:00Z"))
+
+        #expect(feb2024.loggedDayCount == 2)
+        #expect(feb2024.totalMealCount == 4)
+
+        #expect(feb2024.days[0].caloriesKcal == 1800)
+        #expect(feb2024.days[0].proteinG == 120)
+        #expect(feb2024.days[0].carbsG == 200)
+        #expect(feb2024.days[0].fatG == 60)
+        #expect(feb2024.days[0].mealCount == 2)
+
+        // Deleted and pending days have 0 kcal & 0 meals.
+        #expect(feb2024.days[13].caloriesKcal == 0 && feb2024.days[13].mealCount == 0) // Feb 14 deleted
+        #expect(feb2024.days[14].caloriesKcal == 0 && feb2024.days[14].mealCount == 0) // Feb 15 pending
+        #expect(feb2024.days[19].caloriesKcal == 0 && feb2024.days[19].mealCount == 0) // Feb 20 pending
+
+        #expect(feb2024.days[28].caloriesKcal == 2400)
+        #expect(feb2024.days[28].proteinG == 180)
+        #expect(feb2024.days[28].carbsG == 260)
+        #expect(feb2024.days[28].fatG == 80)
+        #expect(feb2024.days[28].mealCount == 2)
+
+        // Daily average across the 2 logged days covers every macro, micro, and extra nutrient.
+        let avg = feb2024.averageDailyNutrition
+        #expect(abs(avg.caloriesKcal - 2100) < 1e-9)
+        #expect(abs(avg.proteinG - 150) < 1e-9)
+        #expect(abs(avg.carbsG - 230) < 1e-9)
+        #expect(abs(avg.fatG - 70) < 1e-9)
+        #expect(abs((avg.fiberG ?? -1) - 30) < 1e-9)
+        #expect(abs((avg.sugarG ?? -1) - 35) < 1e-9)
+        #expect(abs((avg.saturatedFatG ?? -1) - 20) < 1e-9)
+        #expect(abs((avg.sodiumMg ?? -1) - 2100) < 1e-9)
+        #expect(abs((avg.potassiumMg ?? -1) - 3200) < 1e-9)
+        #expect(abs((avg.calciumMg ?? -1) - 900) < 1e-9)
+        #expect(abs((avg.ironMg ?? -1) - 15) < 1e-9)
+        #expect(abs((avg.vitaminCMg ?? -1) - 100) < 1e-9)
+        #expect(abs((avg.vitaminDMcg ?? -1) - 10) < 1e-9)
+        #expect(abs((avg.extraNutrients?["cholesterol_mg"] ?? -1) - 250) < 1e-9)
+
+        // photoMeals includes non-deleted photo meals sorted newest eatenAt first, then createdAt desc.
+        #expect(feb2024.photoMeals.map(\.id) == [
+            feb29Snack.id,
+            feb29Lunch.id,
+            feb20PendingWithPhoto.id,
+            feb01Breakfast.id,
+        ])
+
+        // 2. Non-leap empty February 2025 -> 28 calendar days and .zero averages.
+        let feb2025 = try await store.aggregatedMonthTrend(year: 2025, month: 2, timeZone: utc)
+        #expect(feb2025.year == 2025)
+        #expect(feb2025.month == 2)
+        #expect(feb2025.days.count == 28)
+        #expect(feb2025.days.first?.localDate == "2025-02-01")
+        #expect(feb2025.days.last?.localDate == "2025-02-28")
+        #expect(feb2025.loggedDayCount == 0)
+        #expect(feb2025.totalMealCount == 0)
+        #expect(feb2025.averageDailyNutrition == .zero)
+        #expect(feb2025.photoMeals.isEmpty)
+
+        // 3. DST spring-forward month (March 2026 in America/Los_Angeles) keeps exact start-of-day dates.
+        let pacific = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let mar2026 = try await store.aggregatedMonthTrend(year: 2026, month: 3, timeZone: pacific)
+        #expect(mar2026.days.count == 31)
+        for point in mar2026.days {
+            #expect(NomNomAppStore.localDateString(for: point.date, timeZone: pacific) == point.localDate)
+        }
+
+        // 4. Invalid month throws LocalDiaryStoreError.invalidData.
+        await #expect(throws: LocalDiaryStoreError.self) {
+            _ = try await store.aggregatedMonthTrend(year: 2024, month: 13, timeZone: utc)
+        }
+    }
+
+    @Test("aggregatedYearTrend computes true day-weighted yearly averages across uneven months and zeros empty months")
+    func aggregatedYearTrendDayWeightedAveragesAndEmptyMonths() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let utc = TimeZone(secondsFromGMT: 0)!
+
+        func makeYearMeal(
+            localDate: String,
+            mealType: MealType,
+            calories: Double,
+            protein: Double,
+            carbs: Double,
+            fat: Double,
+            fiber: Double,
+            sodium: Double,
+            aiStatus: AIStatus = .analyzed,
+            deletedAt: Date? = nil
+        ) -> Meal {
+            let mealId = UUID()
+            let eatenAt = TestFixtures.fixedDate("\(localDate)T12:00:00Z")
+            return Meal(
+                id: mealId,
+                localDate: localDate,
+                eatenAt: eatenAt,
+                timezoneId: "UTC",
+                mealType: mealType,
+                title: "Meal \(localDate)",
+                captureMethod: .importedMFP,
+                aiStatus: aiStatus,
+                items: [
+                    MealEntryItem(
+                        mealId: mealId,
+                        displayName: "Meal \(localDate)",
+                        servingLabel: "1 serving",
+                        nutrition: NutritionSnapshot(
+                            caloriesKcal: calories,
+                            proteinG: protein,
+                            carbsG: carbs,
+                            fatG: fat,
+                            fiberG: fiber,
+                            sodiumMg: sodium
+                        )
+                    ),
+                ],
+                createdAt: eatenAt,
+                updatedAt: eatenAt,
+                deletedAt: deletedAt
+            )
+        }
+
+        // Empty non-leap year 2025 -> 12 zeroed months with Feb = 28 days.
+        let empty2025 = try await store.aggregatedYearTrend(year: 2025, timeZone: utc)
+        #expect(empty2025.year == 2025)
+        #expect(empty2025.months.count == 12)
+        #expect(empty2025.months.map(\.id) == (1...12).map { String(format: "2025-%02d", $0) })
+        #expect(empty2025.months[1].daysInMonth == 28)
+        #expect(empty2025.loggedDayCount == 0)
+        #expect(empty2025.totalMealCount == 0)
+        #expect(empty2025.averageDailyNutrition == .zero)
+        for point in empty2025.months {
+            #expect(point.averageCaloriesKcal == 0)
+            #expect(point.averageProteinG == 0)
+            #expect(point.averageCarbsG == 0)
+            #expect(point.averageFatG == 0)
+            #expect(point.loggedDayCount == 0)
+            #expect(point.mealCount == 0)
+        }
+
+        // Seed leap-year 2024 with uneven logged day counts:
+        // - Jan: 10 logged days, 2 meals/day = 2000 kcal, 140 P, 220 C, 60 F, 25 fiber, 2000 sodium per day
+        for day in 1...10 {
+            let localDate = String(format: "2024-01-%02d", day)
+            try await store.saveMeal(
+                makeYearMeal(localDate: localDate, mealType: .breakfast, calories: 800, protein: 55, carbs: 90, fat: 25, fiber: 10, sodium: 800),
+                enqueueSync: false
+            )
+            try await store.saveMeal(
+                makeYearMeal(localDate: localDate, mealType: .dinner, calories: 1200, protein: 85, carbs: 130, fat: 35, fiber: 15, sodium: 1200),
+                enqueueSync: false
+            )
+        }
+
+        // - Feb: 2 logged days, 1 meal/day = 3200 kcal, 200 P, 340 C, 120 F, 40 fiber, 3200 sodium per day
+        for localDate in ["2024-02-10", "2024-02-29"] {
+            try await store.saveMeal(
+                makeYearMeal(localDate: localDate, mealType: .dinner, calories: 3200, protein: 200, carbs: 340, fat: 120, fiber: 40, sodium: 3200),
+                enqueueSync: false
+            )
+        }
+
+        // - Nov: 3 logged days, 1 meal/day = 1800 kcal, 120 P, 200 C, 50 F, 20 fiber, 1700 sodium per day
+        for localDate in ["2024-11-01", "2024-11-15", "2024-11-30"] {
+            try await store.saveMeal(
+                makeYearMeal(localDate: localDate, mealType: .lunch, calories: 1800, protein: 120, carbs: 200, fat: 50, fiber: 20, sodium: 1700),
+                enqueueSync: false
+            )
+        }
+
+        // Ignored entries: soft-deleted in March, pending in April, and adjacent-year meals.
+        try await store.saveMeal(
+            makeYearMeal(
+                localDate: "2024-03-10",
+                mealType: .dinner,
+                calories: 5000,
+                protein: 250,
+                carbs: 500,
+                fat: 200,
+                fiber: 50,
+                sodium: 5000,
+                deletedAt: TestFixtures.fixedDate("2024-03-11T00:00:00Z")
+            ),
+            enqueueSync: false
+        )
+        try await store.saveMeal(
+            makeYearMeal(
+                localDate: "2024-04-10",
+                mealType: .lunch,
+                calories: 4000,
+                protein: 200,
+                carbs: 400,
+                fat: 150,
+                fiber: 40,
+                sodium: 4000,
+                aiStatus: .pending
+            ),
+            enqueueSync: false
+        )
+        try await store.saveMeal(
+            makeYearMeal(localDate: "2023-12-31", mealType: .dinner, calories: 9999, protein: 100, carbs: 100, fat: 100, fiber: 10, sodium: 1000),
+            enqueueSync: false
+        )
+        try await store.saveMeal(
+            makeYearMeal(localDate: "2025-01-01", mealType: .breakfast, calories: 9999, protein: 100, carbs: 100, fat: 100, fiber: 10, sodium: 1000),
+            enqueueSync: false
+        )
+
+        let year2024 = try await store.aggregatedYearTrend(year: 2024, timeZone: utc)
+        #expect(year2024.year == 2024)
+        #expect(year2024.months.count == 12)
+        #expect(year2024.loggedDayCount == 15)
+        #expect(year2024.totalMealCount == 25)
+
+        // Verify per-month points.
+        let jan = year2024.months[0]
+        #expect(jan.id == "2024-01")
+        #expect(jan.date == TestFixtures.fixedDate("2024-01-01T00:00:00Z"))
+        #expect(jan.daysInMonth == 31)
+        #expect(jan.loggedDayCount == 10)
+        #expect(jan.mealCount == 20)
+        #expect(abs(jan.averageCaloriesKcal - 2000) < 1e-9)
+        #expect(abs(jan.averageProteinG - 140) < 1e-9)
+        #expect(abs(jan.averageCarbsG - 220) < 1e-9)
+        #expect(abs(jan.averageFatG - 60) < 1e-9)
+
+        let feb = year2024.months[1]
+        #expect(feb.id == "2024-02")
+        #expect(feb.date == TestFixtures.fixedDate("2024-02-01T00:00:00Z"))
+        #expect(feb.daysInMonth == 29)
+        #expect(feb.loggedDayCount == 2)
+        #expect(feb.mealCount == 2)
+        #expect(abs(feb.averageCaloriesKcal - 3200) < 1e-9)
+        #expect(abs(feb.averageProteinG - 200) < 1e-9)
+        #expect(abs(feb.averageCarbsG - 340) < 1e-9)
+        #expect(abs(feb.averageFatG - 120) < 1e-9)
+
+        let nov = year2024.months[10]
+        #expect(nov.id == "2024-11")
+        #expect(nov.daysInMonth == 30)
+        #expect(nov.loggedDayCount == 3)
+        #expect(nov.mealCount == 3)
+        #expect(abs(nov.averageCaloriesKcal - 1800) < 1e-9)
+        #expect(abs(nov.averageProteinG - 120) < 1e-9)
+        #expect(abs(nov.averageCarbsG - 200) < 1e-9)
+        #expect(abs(nov.averageFatG - 50) < 1e-9)
+
+        // All other months (including March deleted-only and April pending-only) must be zeroed.
+        for emptyIdx in [2, 3, 4, 5, 6, 7, 8, 9, 11] {
+            let emptyMonth = year2024.months[emptyIdx]
+            #expect(emptyMonth.loggedDayCount == 0)
+            #expect(emptyMonth.mealCount == 0)
+            #expect(emptyMonth.averageCaloriesKcal == 0)
+            #expect(emptyMonth.averageProteinG == 0)
+            #expect(emptyMonth.averageCarbsG == 0)
+            #expect(emptyMonth.averageFatG == 0)
+        }
+
+        // True day-weighted yearly daily average across all 15 logged days:
+        // calories = (10*2000 + 2*3200 + 3*1800) / 15 = 31800 / 15 = 2120 (NOT unweighted (2000+3200+1800)/3 = 2333.33).
+        let yearAvg = year2024.averageDailyNutrition
+        #expect(abs(yearAvg.caloriesKcal - 2120) < 1e-9)
+        #expect(abs(yearAvg.proteinG - 144) < 1e-9)
+        #expect(abs(yearAvg.carbsG - 232) < 1e-9)
+        #expect(abs(yearAvg.fatG - 66) < 1e-9)
+        #expect(abs((yearAvg.fiberG ?? -1) - 26) < 1e-9)
+        #expect(abs((yearAvg.sodiumMg ?? -1) - 2100) < 1e-9)
+    }
 }

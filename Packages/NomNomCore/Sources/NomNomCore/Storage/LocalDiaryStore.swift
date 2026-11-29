@@ -605,6 +605,241 @@ public actor LocalDiaryStore {
         return results
     }
 
+    // MARK: - Historical Trend Aggregation
+
+    /// Returns the earliest and latest active (non-deleted) meal `local_date` (`YYYY-MM-DD`) in SQLite.
+    public func loggedDateBounds() throws -> (earliest: String?, latest: String?) {
+        let sql = "SELECT MIN(local_date), MAX(local_date) FROM meals WHERE deleted_at IS NULL;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        let step = sqlite3_step(stmt)
+        if step == SQLITE_ROW {
+            let earliest = readText(stmt, column: 0)
+            let latest = readText(stmt, column: 1)
+            return (earliest: earliest, latest: latest)
+        }
+        if step == SQLITE_DONE {
+            return (earliest: nil, latest: nil)
+        }
+        throw lastSQLiteError()
+    }
+
+    /// Aggregates a full calendar month (`1...daysInMonth`) completely off the main actor.
+    public func aggregatedMonthTrend(
+        year: Int,
+        month: Int,
+        timeZone: TimeZone = .current
+    ) throws -> MonthTrendSnapshot {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+
+        guard (1...9999).contains(year),
+              (1...12).contains(month),
+              let firstRaw = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+              let dayRange = calendar.range(of: .day, in: .month, for: firstRaw)
+        else {
+            throw LocalDiaryStoreError.invalidData("Invalid calendar month \(year)-\(month).")
+        }
+
+        let firstOfMonth = calendar.startOfDay(for: firstRaw)
+        let daysInMonth = dayRange.count
+        let firstLocalDate = String(format: "%04d-%02d-01", year, month)
+        let lastLocalDate = String(format: "%04d-%02d-%02d", year, month, daysInMonth)
+
+        let monthMeals = try mealsInDateRange(from: firstLocalDate, to: lastLocalDate)
+        let activeMeals = monthMeals.filter { !$0.isDeleted }
+
+        var completedByDate: [String: (mealCount: Int, nutrition: NutritionSnapshot)] = [:]
+        for meal in activeMeals where meal.aiStatus != .pending {
+            let nutrition = meal.totalNutrition
+            if var existing = completedByDate[meal.localDate] {
+                existing.mealCount += 1
+                existing.nutrition = existing.nutrition.adding(nutrition)
+                completedByDate[meal.localDate] = existing
+            } else {
+                completedByDate[meal.localDate] = (mealCount: 1, nutrition: nutrition)
+            }
+        }
+
+        var days: [DayCaloriePoint] = []
+        days.reserveCapacity(daysInMonth)
+
+        var loggedDayCount = 0
+        var totalMealCount = 0
+        var monthTotalNutrition: NutritionSnapshot = .zero
+
+        for day in 1...daysInMonth {
+            let dayDate: Date
+            if day == 1 {
+                dayDate = firstOfMonth
+            } else if let shifted = calendar.date(byAdding: .day, value: day - 1, to: firstOfMonth) {
+                dayDate = calendar.startOfDay(for: shifted)
+            } else {
+                throw LocalDiaryStoreError.invalidData("Failed to resolve calendar day \(year)-\(month)-\(day).")
+            }
+
+            let localDate = String(format: "%04d-%02d-%02d", year, month, day)
+            if let bucket = completedByDate[localDate] {
+                loggedDayCount += 1
+                totalMealCount += bucket.mealCount
+                monthTotalNutrition = monthTotalNutrition.adding(bucket.nutrition)
+                days.append(
+                    DayCaloriePoint(
+                        localDate: localDate,
+                        date: dayDate,
+                        caloriesKcal: bucket.nutrition.caloriesKcal,
+                        proteinG: bucket.nutrition.proteinG,
+                        carbsG: bucket.nutrition.carbsG,
+                        fatG: bucket.nutrition.fatG,
+                        mealCount: bucket.mealCount
+                    )
+                )
+            } else {
+                days.append(
+                    DayCaloriePoint(
+                        localDate: localDate,
+                        date: dayDate,
+                        caloriesKcal: 0,
+                        proteinG: 0,
+                        carbsG: 0,
+                        fatG: 0,
+                        mealCount: 0
+                    )
+                )
+            }
+        }
+
+        let averageDailyNutrition = loggedDayCount > 0
+            ? monthTotalNutrition.divided(by: Double(loggedDayCount))
+            : .zero
+
+        let photoMeals = activeMeals
+            .filter { !$0.photoIds.isEmpty }
+            .sorted { lhs, rhs in
+                if lhs.eatenAt != rhs.eatenAt {
+                    return lhs.eatenAt > rhs.eatenAt
+                }
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt > rhs.createdAt
+                }
+                return lhs.id.uuidString > rhs.id.uuidString
+            }
+
+        return MonthTrendSnapshot(
+            year: year,
+            month: month,
+            days: days,
+            loggedDayCount: loggedDayCount,
+            totalMealCount: totalMealCount,
+            averageDailyNutrition: averageDailyNutrition,
+            photoMeals: photoMeals
+        )
+    }
+
+    /// Aggregates a full calendar year (`1...12`) in a single SQLite range scan completely off the main actor.
+    public func aggregatedYearTrend(
+        year: Int,
+        timeZone: TimeZone = .current
+    ) throws -> YearTrendSnapshot {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+
+        guard (1...9999).contains(year) else {
+            throw LocalDiaryStoreError.invalidData("Invalid calendar year \(year).")
+        }
+
+        var monthStarts: [Date] = []
+        var monthDayCounts: [Int] = []
+        monthStarts.reserveCapacity(12)
+        monthDayCounts.reserveCapacity(12)
+
+        for month in 1...12 {
+            guard let firstRaw = calendar.date(from: DateComponents(year: year, month: month, day: 1)),
+                  let dayRange = calendar.range(of: .day, in: .month, for: firstRaw)
+            else {
+                throw LocalDiaryStoreError.invalidData("Invalid calendar year \(year).")
+            }
+            monthStarts.append(calendar.startOfDay(for: firstRaw))
+            monthDayCounts.append(dayRange.count)
+        }
+
+        let startLocalDate = String(format: "%04d-01-01", year)
+        let endLocalDate = String(format: "%04d-12-31", year)
+        let yearMeals = try mealsInDateRange(from: startLocalDate, to: endLocalDate)
+
+        struct MonthAccumulator {
+            var loggedDates: Set<String> = []
+            var mealCount: Int = 0
+            var caloriesKcal: Double = 0
+            var proteinG: Double = 0
+            var carbsG: Double = 0
+            var fatG: Double = 0
+        }
+
+        var accumulators = Array(repeating: MonthAccumulator(), count: 12)
+        var yearMealCount = 0
+        var yearTotalNutrition: NutritionSnapshot = .zero
+
+        for meal in yearMeals {
+            guard !meal.isDeleted, meal.aiStatus != .pending else { continue }
+            guard let (month, day) = Self.parseMonthAndDay(from: meal.localDate, expectedYear: year),
+                  day <= monthDayCounts[month - 1]
+            else {
+                continue
+            }
+
+            let nutrition = meal.totalNutrition
+            let index = month - 1
+            accumulators[index].loggedDates.insert(meal.localDate)
+            accumulators[index].mealCount += 1
+            accumulators[index].caloriesKcal += nutrition.caloriesKcal
+            accumulators[index].proteinG += nutrition.proteinG
+            accumulators[index].carbsG += nutrition.carbsG
+            accumulators[index].fatG += nutrition.fatG
+
+            yearMealCount += 1
+            yearTotalNutrition = yearTotalNutrition.adding(nutrition)
+        }
+
+        var months: [MonthCaloriePoint] = []
+        months.reserveCapacity(12)
+        var yearLoggedDayCount = 0
+
+        for index in 0..<12 {
+            let acc = accumulators[index]
+            let loggedDays = acc.loggedDates.count
+            yearLoggedDayCount += loggedDays
+
+            let divisor = Double(loggedDays)
+            months.append(
+                MonthCaloriePoint(
+                    year: year,
+                    month: index + 1,
+                    date: monthStarts[index],
+                    averageCaloriesKcal: loggedDays > 0 ? acc.caloriesKcal / divisor : 0,
+                    averageProteinG: loggedDays > 0 ? acc.proteinG / divisor : 0,
+                    averageCarbsG: loggedDays > 0 ? acc.carbsG / divisor : 0,
+                    averageFatG: loggedDays > 0 ? acc.fatG / divisor : 0,
+                    loggedDayCount: loggedDays,
+                    daysInMonth: monthDayCounts[index],
+                    mealCount: acc.mealCount
+                )
+            )
+        }
+
+        let averageDailyNutrition = yearLoggedDayCount > 0
+            ? yearTotalNutrition.divided(by: Double(yearLoggedDayCount))
+            : .zero
+
+        return YearTrendSnapshot(
+            year: year,
+            months: months,
+            loggedDayCount: yearLoggedDayCount,
+            totalMealCount: yearMealCount,
+            averageDailyNutrition: averageDailyNutrition
+        )
+    }
+
     // MARK: - Recipes
 
     /// Atomically persists a `Recipe` and enqueues its `sync_outbox` mutation when `enqueueSync` is true.
@@ -1493,5 +1728,32 @@ public actor LocalDiaryStore {
             .filter { !$0.isEmpty }
         guard !tokens.isEmpty else { return "" }
         return tokens.map { "\"\($0)\"*" }.joined(separator: " ")
+    }
+
+    private static func parseMonthAndDay(from localDate: String, expectedYear: Int) -> (month: Int, day: Int)? {
+        let utf8 = localDate.utf8
+        guard utf8.count == 10 else { return nil }
+        var iterator = utf8.makeIterator()
+        func nextDigit() -> Int? {
+            guard let byte = iterator.next(), byte >= 48, byte <= 57 else { return nil }
+            return Int(byte - 48)
+        }
+
+        guard let y0 = nextDigit(), let y1 = nextDigit(), let y2 = nextDigit(), let y3 = nextDigit(),
+              iterator.next() == 45,
+              let m0 = nextDigit(), let m1 = nextDigit(),
+              iterator.next() == 45,
+              let d0 = nextDigit(), let d1 = nextDigit()
+        else {
+            return nil
+        }
+
+        let parsedYear = y0 * 1000 + y1 * 100 + y2 * 10 + y3
+        let parsedMonth = m0 * 10 + m1
+        let parsedDay = d0 * 10 + d1
+        guard parsedYear == expectedYear, (1...12).contains(parsedMonth), (1...31).contains(parsedDay) else {
+            return nil
+        }
+        return (parsedMonth, parsedDay)
     }
 }

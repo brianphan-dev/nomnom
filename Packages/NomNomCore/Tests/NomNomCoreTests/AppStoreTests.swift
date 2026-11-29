@@ -1273,4 +1273,106 @@ struct AppStoreTests {
         #expect(calendar.startOfDay(for: appStore.weekAnchorDate) == calendar.startOfDay(for: futureSelected))
         #expect(appStore.selectedDate == futureSelected)
     }
+
+    @Test("NomNomAppStore exposes off-main-actor loggedDateBounds, loadMonthTrend, and loadYearTrend using store timeZone")
+    @MainActor
+    func historicalMonthYearTrendsAndDateBoundsViaAppStore() async throws {
+        let pacific = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        let apiClient = NomNomAPIClient(baseURL: baseURL, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T20:00:00Z"),
+            timeZone: pacific
+        )
+
+        let emptyBounds = try await appStore.loggedDateBounds()
+        #expect(emptyBounds.earliest == nil)
+        #expect(emptyBounds.latest == nil)
+
+        let photoId = UUID()
+        let meal2014 = TestFixtures.makeMeal(
+            localDate: "2014-05-01",
+            eatenAt: TestFixtures.fixedDate("2014-05-01T19:00:00Z"),
+            title: "2014 MFP Oats",
+            calories: 450,
+            protein: 30,
+            carbs: 55,
+            fat: 12,
+            captureMethod: .importedMFP
+        )
+        var mealFeb2024 = TestFixtures.makeMeal(
+            localDate: "2024-02-29",
+            eatenAt: TestFixtures.fixedDate("2024-02-29T20:00:00Z"),
+            title: "Leap Day Salmon",
+            calories: 1800,
+            protein: 140,
+            carbs: 180,
+            fat: 55
+        )
+        mealFeb2024.photoIds = [photoId]
+
+        let mealJun2024 = TestFixtures.makeMeal(
+            localDate: "2024-06-15",
+            eatenAt: TestFixtures.fixedDate("2024-06-15T19:00:00Z"),
+            title: "Summer Poke Bowl",
+            calories: 2400,
+            protein: 160,
+            carbs: 260,
+            fat: 75
+        )
+        let meal2026 = TestFixtures.makeMeal(
+            localDate: "2026-11-28",
+            eatenAt: TestFixtures.fixedDate("2026-11-28T20:00:00Z"),
+            title: "Current Dinner",
+            calories: 900,
+            protein: 65,
+            carbs: 95,
+            fat: 28
+        )
+
+        for meal in [meal2014, mealFeb2024, mealJun2024, meal2026] {
+            try await appStore.logMeal(meal)
+        }
+
+        let bounds = try await appStore.loggedDateBounds()
+        #expect(bounds.earliest == "2014-05-01")
+        #expect(bounds.latest == "2026-11-28")
+
+        let monthTrend = try await appStore.loadMonthTrend(year: 2024, month: 2)
+        #expect(monthTrend.year == 2024)
+        #expect(monthTrend.month == 2)
+        #expect(monthTrend.days.count == 29)
+        #expect(monthTrend.loggedDayCount == 1)
+        #expect(monthTrend.totalMealCount == 1)
+        #expect(abs(monthTrend.averageDailyNutrition.caloriesKcal - 1800) < 1e-9)
+        #expect(monthTrend.photoMeals.map(\.id) == [mealFeb2024.id])
+
+        // Verify store's Pacific timeZone was propagated to start-of-day dates.
+        var pacificCal = Calendar(identifier: .gregorian)
+        pacificCal.timeZone = pacific
+        let expectedFeb1Pacific = try #require(
+            pacificCal.date(from: DateComponents(year: 2024, month: 2, day: 1))
+        )
+        #expect(monthTrend.days.first?.date == pacificCal.startOfDay(for: expectedFeb1Pacific))
+
+        let yearTrend = try await appStore.loadYearTrend(year: 2024)
+        #expect(yearTrend.year == 2024)
+        #expect(yearTrend.months.count == 12)
+        #expect(yearTrend.loggedDayCount == 2)
+        #expect(yearTrend.totalMealCount == 2)
+        #expect(yearTrend.months[1].daysInMonth == 29)
+        #expect(abs(yearTrend.months[1].averageCaloriesKcal - 1800) < 1e-9)
+        #expect(abs(yearTrend.months[5].averageCaloriesKcal - 2400) < 1e-9)
+        #expect(abs(yearTrend.averageDailyNutrition.caloriesKcal - 2100) < 1e-9)
+        #expect(abs(yearTrend.averageDailyNutrition.proteinG - 150) < 1e-9)
+
+        let expectedJan1Pacific = try #require(
+            pacificCal.date(from: DateComponents(year: 2024, month: 1, day: 1))
+        )
+        #expect(yearTrend.months.first?.date == pacificCal.startOfDay(for: expectedJan1Pacific))
+    }
 }

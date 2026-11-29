@@ -691,4 +691,526 @@ struct NomNomDesignSystemTests {
         #expect(staleSelectionTrend.barOpacity(for: fri) == 1.0)
         _ = staleSelectionTrend.body
     }
+
+    // MARK: - NNMonthDayCell & NNMonthCalendarTrend
+
+    @Test("NNMonthDayCell preserves memberwise defaults and Equatable/Hashable identity")
+    func monthDayCellFieldsAndDefaults() {
+        let minimal = NNMonthDayCell(
+            id: "2026-11-01",
+            dayNumber: 1,
+            fullDateLabel: "Sun, Nov 1",
+            kcal: 0
+        )
+        #expect(minimal.id == "2026-11-01")
+        #expect(minimal.dayNumber == 1)
+        #expect(minimal.fullDateLabel == "Sun, Nov 1")
+        #expect(minimal.kcal == 0)
+        #expect(minimal.proteinG == nil)
+        #expect(minimal.carbsG == nil)
+        #expect(minimal.fatG == nil)
+        #expect(minimal.mealCount == 0)
+        #expect(minimal.isToday == false)
+        #expect(minimal.isFuture == false)
+
+        let detailed = NNMonthDayCell(
+            id: "2026-11-25",
+            dayNumber: 25,
+            fullDateLabel: "Wed, Nov 25",
+            kcal: 2180,
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3,
+            isToday: true,
+            isFuture: false
+        )
+        let copy = NNMonthDayCell(
+            id: "2026-11-25",
+            dayNumber: 25,
+            fullDateLabel: "Wed, Nov 25",
+            kcal: 2180,
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3,
+            isToday: true,
+            isFuture: false
+        )
+        #expect(detailed == copy)
+        #expect(detailed.hashValue == copy.hashValue)
+        #expect(detailed != minimal)
+    }
+
+    @Test("NNMonthCalendarTrend.compactCellKcal formats compact cell readouts cleanly across ranges")
+    func monthCalendarCompactCellKcal() {
+        #expect(NNMonthCalendarTrend.compactCellKcal(0) == "0")
+        #expect(NNMonthCalendarTrend.compactCellKcal(-120) == "0")
+        #expect(NNMonthCalendarTrend.compactCellKcal(.nan) == "0")
+        #expect(NNMonthCalendarTrend.compactCellKcal(.infinity) == "0")
+
+        #expect(NNMonthCalendarTrend.compactCellKcal(85) == "85")
+        #expect(NNMonthCalendarTrend.compactCellKcal(840) == "840")
+        #expect(NNMonthCalendarTrend.compactCellKcal(840.4) == "840")
+        #expect(NNMonthCalendarTrend.compactCellKcal(840.6) == "841")
+        #expect(NNMonthCalendarTrend.compactCellKcal(999) == "999")
+
+        #expect(NNMonthCalendarTrend.compactCellKcal(999.6) == "1.0k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(1000) == "1.0k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(1049) == "1.0k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(1050) == "1.1k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(1840) == "1.8k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(2000) == "2.0k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(2100) == "2.1k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(2140) == "2.1k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(2150) == "2.2k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(9949) == "9.9k")
+
+        #expect(NNMonthCalendarTrend.compactCellKcal(9950) == "10k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(10200) == "10k")
+        #expect(NNMonthCalendarTrend.compactCellKcal(12400) == "12k")
+
+        // All compact strings up to 99k fit inside 4 characters for 42–48pt Duo folded tiles
+        for sample in [85.0, 840.0, 999.0, 1000.0, 2140.0, 3450.0, 9950.0, 12400.0] {
+            #expect(NNMonthCalendarTrend.compactCellKcal(sample).count <= 4)
+        }
+    }
+
+    @Test("NNMonthCalendarTrend.intensityTier maps target-relative ratios and edge cases accurately")
+    func monthCalendarIntensityTiers() {
+        // Unlogged days always map to .none regardless of kcal
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 0, targetKcal: 2000, mealCount: 0) == .none)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2100, targetKcal: 2000, mealCount: 0) == .none)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1500, targetKcal: 2000, mealCount: -1) == .none)
+
+        // Logged light: ratio < 0.65
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 0, targetKcal: 2000, mealCount: 1) == .light)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 840, targetKcal: 2000, mealCount: 1) == .light)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1299, targetKcal: 2000, mealCount: 2) == .light)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1364, targetKcal: 2100, mealCount: 2) == .light)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: .nan, targetKcal: 2100, mealCount: 1) == .light)
+
+        // Logged on-target: 0.65...1.15 inclusive
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1300, targetKcal: 2000, mealCount: 2) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1365, targetKcal: 2100, mealCount: 2) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2000, targetKcal: 2000, mealCount: 3) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2300, targetKcal: 2000, mealCount: 3) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2415, targetKcal: 2100, mealCount: 3) == .onTarget)
+
+        // Logged high: ratio > 1.15
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2301, targetKcal: 2000, mealCount: 4) == .high)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 2416, targetKcal: 2100, mealCount: 4) == .high)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 3400, targetKcal: 2100, mealCount: 5) == .high)
+
+        // Degenerate targetKcal safely avoids division by zero / NaN
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1800, targetKcal: 0, mealCount: 2) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 0, targetKcal: 0, mealCount: 1) == .light)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1800, targetKcal: .nan, mealCount: 2) == .onTarget)
+        #expect(NNMonthCalendarTrend.intensityTier(kcal: 1800, targetKcal: -500, mealCount: 2) == .onTarget)
+
+        // Monday-first headers and leading empty clamping
+        #expect(NNMonthCalendarTrend.weekdayHeaders == ["M", "T", "W", "T", "F", "S", "S"])
+        #expect(NNMonthCalendarTrend.clampedLeadingEmptyDays(-2) == 0)
+        #expect(NNMonthCalendarTrend.clampedLeadingEmptyDays(0) == 0)
+        #expect(NNMonthCalendarTrend.clampedLeadingEmptyDays(4) == 4)
+        #expect(NNMonthCalendarTrend.clampedLeadingEmptyDays(6) == 6)
+        #expect(NNMonthCalendarTrend.clampedLeadingEmptyDays(9) == 6)
+    }
+
+    @Test("NNMonthCalendarTrend supports selection, inspection strip, callbacks, and VoiceOver labels")
+    @MainActor
+    func monthCalendarTrendInteractiveStatesAndAccessibility() {
+        let wed = NNMonthDayCell(
+            id: "2026-11-25",
+            dayNumber: 25,
+            fullDateLabel: "Wed, Nov 25",
+            kcal: 2180,
+            proteinG: 142,
+            carbsG: 215,
+            fatG: 68,
+            mealCount: 3
+        )
+        let thu = NNMonthDayCell(
+            id: "2026-11-26",
+            dayNumber: 26,
+            fullDateLabel: "Thu, Nov 26",
+            kcal: 0,
+            mealCount: 0
+        )
+        let fri = NNMonthDayCell(
+            id: "2026-11-27",
+            dayNumber: 27,
+            fullDateLabel: "Fri, Nov 27",
+            kcal: 1125,
+            proteinG: 74,
+            carbsG: 118,
+            fatG: 39,
+            mealCount: 1,
+            isToday: true
+        )
+        let satFuture = NNMonthDayCell(
+            id: "2026-11-28",
+            dayNumber: 28,
+            fullDateLabel: "Sat, Nov 28",
+            kcal: 0,
+            mealCount: 0,
+            isFuture: true
+        )
+        let pendingZero = NNMonthDayCell(
+            id: "2026-11-24",
+            dayNumber: 24,
+            fullDateLabel: "Tue, Nov 24",
+            kcal: 0,
+            mealCount: 1
+        )
+        let days = [pendingZero, wed, thu, fri, satFuture]
+        let avgP = NNMacroProgress(value: 116, target: 130)
+        let avgC = NNMacroProgress(value: 205, target: 240)
+        let avgF = NNMacroProgress(value: 64, target: 70)
+
+        // Non-interactive default state
+        let passiveMonth = NNMonthCalendarTrend(
+            days: days,
+            leadingEmptyDays: 6,
+            targetKcal: 2100,
+            averageDailyKcal: 2040,
+            loggedDayCount: 24,
+            daysInMonth: 30,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(passiveMonth.selectedDay == nil)
+        #expect(passiveMonth.resolvedOpenDayLabel == "Open day")
+        #expect(passiveMonth.shouldShowCellKcal(for: wed) == true)
+        #expect(passiveMonth.shouldShowCellKcal(for: thu) == false)
+        #expect(passiveMonth.shouldShowCellKcal(for: pendingZero) == false)
+        _ = passiveMonth.body
+
+        // Interactive state with selection, callbacks, custom CTA label, and helper note
+        var selectedCell: NNMonthDayCell?
+        var openedCell: NNMonthDayCell?
+        let interactiveMonth = NNMonthCalendarTrend(
+            days: days,
+            leadingEmptyDays: 6,
+            targetKcal: 2100,
+            averageDailyKcal: 2040,
+            loggedDayCount: 24,
+            daysInMonth: 30,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedDayId: wed.id,
+            openDayLabel: "View day",
+            helperNote: "Tap a day to inspect meals and macros.",
+            onSelectDay: { selectedCell = $0 },
+            onOpenDay: { openedCell = $0 }
+        )
+
+        #expect(interactiveMonth.selectedDay == wed)
+        #expect(interactiveMonth.resolvedOpenDayLabel == "View day")
+        #expect(interactiveMonth.mealCountLabel(for: 0) == "No meals logged")
+        #expect(interactiveMonth.mealCountLabel(for: 1) == "1 meal")
+        #expect(interactiveMonth.mealCountLabel(for: 3) == "3 meals")
+        #expect(interactiveMonth.dayAccessibilityLabel(for: wed) == "Wed, Nov 25, 2,180 kcal, 3 meals")
+        #expect(interactiveMonth.dayAccessibilityLabel(for: fri) == "Fri, Nov 27, 1,125 kcal, 1 meal, today")
+        #expect(interactiveMonth.dayAccessibilityLabel(for: thu) == "Thu, Nov 26, no meals logged")
+        #expect(
+            interactiveMonth.displayDateLabel(
+                for: NNMonthDayCell(id: "blank", dayNumber: 9, fullDateLabel: "   ", kcal: 0)
+            ) == "Day 9"
+        )
+
+        interactiveMonth.onSelectDay?(fri)
+        interactiveMonth.onOpenDay?(wed)
+        #expect(selectedCell == fri)
+        #expect(openedCell == wed)
+        _ = interactiveMonth.body
+
+        // Selected unlogged day without onOpenDay and blank openDayLabel
+        let unloggedSelected = NNMonthCalendarTrend(
+            days: days,
+            leadingEmptyDays: 0,
+            averageDailyKcal: .nan,
+            loggedDayCount: 0,
+            daysInMonth: 30,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedDayId: thu.id,
+            openDayLabel: "   ",
+            onSelectDay: { _ in }
+        )
+        #expect(unloggedSelected.selectedDay == thu)
+        #expect(unloggedSelected.resolvedOpenDayLabel == "Open day")
+        _ = unloggedSelected.body
+
+        // Stale selectedDayId safely clears selection
+        let staleSelected = NNMonthCalendarTrend(
+            days: days,
+            leadingEmptyDays: 10,
+            averageDailyKcal: 2040,
+            loggedDayCount: 24,
+            daysInMonth: 30,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedDayId: "2026-10-01",
+            onSelectDay: { _ in }
+        )
+        #expect(staleSelected.selectedDay == nil)
+        _ = staleSelected.body
+
+        // Verify calm copy (no exclamation marks or emoji)
+        let copySamples = [
+            interactiveMonth.resolvedOpenDayLabel,
+            interactiveMonth.mealCountLabel(for: 0),
+            interactiveMonth.mealCountLabel(for: 1),
+            interactiveMonth.mealCountLabel(for: 3),
+            interactiveMonth.dayAccessibilityLabel(for: wed),
+            interactiveMonth.dayAccessibilityLabel(for: fri),
+            interactiveMonth.dayAccessibilityLabel(for: thu),
+        ]
+        for text in copySamples {
+            #expect(!text.contains("!"), "Copy must never include exclamation marks: \(text)")
+            for scalar in text.unicodeScalars {
+                #expect(!scalar.properties.isEmojiPresentation, "Copy must never include emoji: \(text)")
+            }
+        }
+    }
+
+    // MARK: - NNYearMonthPoint & NNYearTrend
+
+    @Test("NNYearMonthPoint preserves defaults and Equatable/Hashable identity")
+    func yearMonthPointFieldsAndDefaults() {
+        let minimal = NNYearMonthPoint(
+            id: "2024-01",
+            month: 1,
+            shortLabel: "J",
+            fullMonthLabel: "January 2024",
+            averageKcal: 0
+        )
+        #expect(minimal.id == "2024-01")
+        #expect(minimal.month == 1)
+        #expect(minimal.shortLabel == "J")
+        #expect(minimal.fullMonthLabel == "January 2024")
+        #expect(minimal.averageKcal == 0)
+        #expect(minimal.averageProteinG == 0)
+        #expect(minimal.averageCarbsG == 0)
+        #expect(minimal.averageFatG == 0)
+        #expect(minimal.loggedDayCount == 0)
+        #expect(minimal.daysInMonth == 30)
+        #expect(minimal.mealCount == 0)
+        #expect(minimal.isCurrentMonth == false)
+
+        let october = NNYearMonthPoint(
+            id: "2024-10",
+            month: 10,
+            shortLabel: "O",
+            fullMonthLabel: "October 2024",
+            averageKcal: 2140,
+            averageProteinG: 132,
+            averageCarbsG: 218,
+            averageFatG: 66,
+            loggedDayCount: 29,
+            daysInMonth: 31,
+            mealCount: 87,
+            isCurrentMonth: false
+        )
+        let octoberCopy = NNYearMonthPoint(
+            id: "2024-10",
+            month: 10,
+            shortLabel: "O",
+            fullMonthLabel: "October 2024",
+            averageKcal: 2140,
+            averageProteinG: 132,
+            averageCarbsG: 218,
+            averageFatG: 66,
+            loggedDayCount: 29,
+            daysInMonth: 31,
+            mealCount: 87,
+            isCurrentMonth: false
+        )
+        #expect(october == octoberCopy)
+        #expect(october.hashValue == octoberCopy.hashValue)
+        #expect(october != minimal)
+    }
+
+    @Test("NNYearTrend supports 12-month bars, selection dimming, inspection strip, callbacks, and VoiceOver")
+    @MainActor
+    func yearTrendInteractiveStatesAndAccessibility() {
+        let oct = NNYearMonthPoint(
+            id: "2024-10",
+            month: 10,
+            shortLabel: "O",
+            fullMonthLabel: "October 2024",
+            averageKcal: 2140,
+            averageProteinG: 132,
+            averageCarbsG: 218,
+            averageFatG: 66,
+            loggedDayCount: 29,
+            daysInMonth: 31,
+            mealCount: 87,
+            isCurrentMonth: false
+        )
+        let nov = NNYearMonthPoint(
+            id: "2024-11",
+            month: 11,
+            shortLabel: "N",
+            fullMonthLabel: "November 2024",
+            averageKcal: 2010,
+            averageProteinG: 124,
+            averageCarbsG: 205,
+            averageFatG: 62,
+            loggedDayCount: 26,
+            daysInMonth: 30,
+            mealCount: 74,
+            isCurrentMonth: true
+        )
+        let dec = NNYearMonthPoint(
+            id: "2024-12",
+            month: 12,
+            shortLabel: "D",
+            fullMonthLabel: "December 2024",
+            averageKcal: 0,
+            loggedDayCount: 0,
+            daysInMonth: 31,
+            mealCount: 0,
+            isCurrentMonth: false
+        )
+        let months = [oct, nov, dec]
+        let avgP = NNMacroProgress(value: 126, target: 130)
+        let avgC = NNMacroProgress(value: 212, target: 240)
+        let avgF = NNMacroProgress(value: 64, target: 70)
+
+        // Static formatting helpers
+        #expect(NNYearTrend.loggedDaysSummary(loggedDayCount: 0) == "0 days logged")
+        #expect(NNYearTrend.loggedDaysSummary(loggedDayCount: 1) == "1 day logged")
+        #expect(NNYearTrend.loggedDaysSummary(loggedDayCount: 286) == "286 days logged")
+        #expect(NNYearTrend.loggedDaysSummary(loggedDayCount: -5) == "0 days logged")
+
+        #expect(NNYearTrend.monthLoggedDaysLabel(loggedDayCount: 0, daysInMonth: 31) == "No meals logged")
+        #expect(NNYearTrend.monthLoggedDaysLabel(loggedDayCount: 29, daysInMonth: 31) == "29/31 days")
+        #expect(NNYearTrend.monthLoggedDaysLabel(loggedDayCount: 1, daysInMonth: 28) == "1/28 days")
+
+        // Passive non-interactive state
+        let passiveYear = NNYearTrend(
+            months: months,
+            targetKcal: 2100,
+            averageDailyKcal: 2075,
+            loggedDayCount: 55,
+            totalMealCount: 161,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF
+        )
+        #expect(passiveYear.selectedMonth == nil)
+        #expect(passiveYear.resolvedOpenMonthLabel == "Open month")
+        #expect(passiveYear.barOpacity(for: oct) == 1.0)
+        #expect(passiveYear.barOpacity(for: nov) == 1.0)
+        #expect(passiveYear.chartMaxKcal == 2140 * 1.08)
+        _ = passiveYear.body
+
+        // Interactive state with October selected while November is current month
+        var selectedMonthCallback: NNYearMonthPoint?
+        var openedMonthCallback: NNYearMonthPoint?
+        let interactiveYear = NNYearTrend(
+            months: months,
+            targetKcal: 2100,
+            averageDailyKcal: 2075,
+            loggedDayCount: 55,
+            totalMealCount: 161,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedMonthId: oct.id,
+            openMonthLabel: "Inspect month",
+            helperNote: "Tap a month to see its daily averages.",
+            onSelectMonth: { selectedMonthCallback = $0 },
+            onOpenMonth: { openedMonthCallback = $0 }
+        )
+
+        #expect(interactiveYear.selectedMonth == oct)
+        #expect(interactiveYear.resolvedOpenMonthLabel == "Inspect month")
+        #expect(interactiveYear.barOpacity(for: oct) == 1.0)
+        #expect(interactiveYear.barOpacity(for: nov) == 0.72)
+        #expect(interactiveYear.barOpacity(for: dec) == 0.72)
+
+        #expect(
+            interactiveYear.monthAccessibilityLabel(for: oct)
+                == "October 2024, 2,140 avg kcal a day, 29 of 31 days logged"
+        )
+        #expect(
+            interactiveYear.monthAccessibilityLabel(for: nov)
+                == "November 2024, 2,010 avg kcal a day, 26 of 30 days logged, current month"
+        )
+        #expect(
+            interactiveYear.monthAccessibilityLabel(for: dec)
+                == "December 2024, no meals logged"
+        )
+        #expect(
+            interactiveYear.displayMonthLabel(
+                for: NNYearMonthPoint(id: "blank", month: 5, shortLabel: "M", fullMonthLabel: "   ", averageKcal: 0)
+            ) == "M"
+        )
+
+        interactiveYear.onSelectMonth?(nov)
+        interactiveYear.onOpenMonth?(oct)
+        #expect(selectedMonthCallback == nov)
+        #expect(openedMonthCallback == oct)
+        _ = interactiveYear.body
+
+        // Selected unlogged month without onOpenMonth and whitespace openMonthLabel
+        let unloggedYear = NNYearTrend(
+            months: months,
+            targetKcal: 2100,
+            averageDailyKcal: 0,
+            loggedDayCount: 0,
+            totalMealCount: 0,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedMonthId: dec.id,
+            openMonthLabel: "  ",
+            onSelectMonth: { _ in }
+        )
+        #expect(unloggedYear.selectedMonth == dec)
+        #expect(unloggedYear.resolvedOpenMonthLabel == "Open month")
+        _ = unloggedYear.body
+
+        // Empty / stale / non-finite resilience
+        let emptyYear = NNYearTrend(
+            months: [],
+            targetKcal: .nan,
+            averageDailyKcal: .infinity,
+            loggedDayCount: 0,
+            totalMealCount: 0,
+            averageProtein: avgP,
+            averageCarbs: avgC,
+            averageFat: avgF,
+            selectedMonthId: "2024-05",
+            onSelectMonth: { _ in }
+        )
+        #expect(emptyYear.selectedMonth == nil)
+        #expect(emptyYear.chartMaxKcal == 1.08)
+        _ = emptyYear.body
+
+        // Verify calm copy (no exclamation marks or emoji)
+        let copySamples = [
+            NNYearTrend.loggedDaysSummary(loggedDayCount: 1),
+            NNYearTrend.loggedDaysSummary(loggedDayCount: 286),
+            NNYearTrend.monthLoggedDaysLabel(loggedDayCount: 0, daysInMonth: 31),
+            NNYearTrend.monthLoggedDaysLabel(loggedDayCount: 29, daysInMonth: 31),
+            interactiveYear.resolvedOpenMonthLabel,
+            interactiveYear.monthAccessibilityLabel(for: oct),
+            interactiveYear.monthAccessibilityLabel(for: nov),
+            interactiveYear.monthAccessibilityLabel(for: dec),
+        ]
+        for text in copySamples {
+            #expect(!text.contains("!"), "Copy must never include exclamation marks: \(text)")
+            for scalar in text.unicodeScalars {
+                #expect(!scalar.properties.isEmojiPresentation, "Copy must never include emoji: \(text)")
+            }
+        }
+    }
 }

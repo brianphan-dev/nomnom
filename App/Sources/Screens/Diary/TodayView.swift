@@ -70,7 +70,7 @@ public struct TodayView: View {
                 trailing: {
                     if !layoutClass.isDualPane {
                         Button(action: onOpenWeek) {
-                            Text("Week")
+                            Text("Trends")
                                 .font(NNFont.sans(size: 13, weight: .semibold, relativeTo: .footnote))
                                 .foregroundStyle(NNColor.textPrimary)
                                 .padding(.horizontal, 12)
@@ -78,7 +78,7 @@ public struct TodayView: View {
                                 .background(NNColor.fill1, in: Capsule())
                         }
                         .buttonStyle(NNPressScaleButtonStyle(scale: NNMotion.pressScale))
-                        .accessibilityLabel("Weekly trends")
+                        .accessibilityLabel("Trends")
                     }
 
                     NNIconButton(

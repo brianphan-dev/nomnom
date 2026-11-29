@@ -374,6 +374,21 @@ public final class NomNomAppStore {
         try await setWeekAnchorDate(target)
     }
 
+    /// Returns the earliest and latest active (non-deleted) meal `localDate` (`YYYY-MM-DD`) in local SQLite.
+    public func loggedDateBounds() async throws -> (earliest: String?, latest: String?) {
+        try await store.loggedDateBounds()
+    }
+
+    /// Loads an off-main-actor aggregated calendar-month nutrition trend snapshot using the store's time zone.
+    public func loadMonthTrend(year: Int, month: Int) async throws -> MonthTrendSnapshot {
+        try await store.aggregatedMonthTrend(year: year, month: month, timeZone: timeZone)
+    }
+
+    /// Loads an off-main-actor aggregated calendar-year nutrition trend snapshot using the store's time zone.
+    public func loadYearTrend(year: Int) async throws -> YearTrendSnapshot {
+        try await store.aggregatedYearTrend(year: year, timeZone: timeZone)
+    }
+
     /// Updates daily calorie and macro targets locally and syncs them to the cloud when signed in.
     public func updateTargets(_ newTargets: DailyNutritionTargets) async {
         applyHydratedTargets(newTargets)
