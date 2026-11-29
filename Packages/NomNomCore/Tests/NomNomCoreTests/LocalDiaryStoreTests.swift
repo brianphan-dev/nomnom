@@ -410,4 +410,307 @@ struct LocalDiaryStoreTests {
         let recentTop2 = try await store.recentMeals(limit: 2)
         #expect(recentTop2.map(\.id) == [newest.id, middle.id])
     }
+
+    @Test("applyRemoteChanges and upsertRemoteMeal with empty photoIds preserve local single and multi-photo IDs and local metadata")
+    func remoteSyncEmptyPhotoIdsPreservesLocalPhotosAndMetadata() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let singlePhoto = UUID()
+        let multiPhoto1 = UUID()
+        let multiPhoto2 = UUID()
+
+        var singlePhotoMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .breakfast,
+            title: "Avocado Toast",
+            calories: 420,
+            dedupeFingerprint: "local-fp-single"
+        )
+        singlePhotoMeal.photoIds = [singlePhoto]
+        singlePhotoMeal.healthKitCorrelationId = "hk-corr-single"
+        try await store.saveMeal(singlePhotoMeal, enqueueSync: false)
+
+        var multiPhotoMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Bento Box",
+            calories: 690,
+            dedupeFingerprint: "local-fp-multi"
+        )
+        multiPhotoMeal.photoIds = [multiPhoto1, multiPhoto2]
+        multiPhotoMeal.healthKitCorrelationId = "hk-corr-multi"
+        try await store.saveMeal(multiPhotoMeal, enqueueSync: false)
+
+        // Remote upsert with photoIds: [] and nil local-only metadata.
+        var remoteSingle = singlePhotoMeal
+        remoteSingle.title = "Avocado Toast (Synced)"
+        remoteSingle.photoIds = []
+        remoteSingle.healthKitCorrelationId = nil
+        remoteSingle.dedupeFingerprint = nil
+        remoteSingle.syncSeq = 11
+        try await store.upsertRemoteMeal(remoteSingle)
+
+        let storedSingle = try await store.meal(id: singlePhotoMeal.id)
+        #expect(storedSingle?.title == "Avocado Toast (Synced)")
+        #expect(storedSingle?.syncSeq == 11)
+        #expect(storedSingle?.photoIds == [singlePhoto])
+        #expect(storedSingle?.healthKitCorrelationId == "hk-corr-single")
+        #expect(storedSingle?.dedupeFingerprint == "local-fp-single")
+
+        // Remote sync pull batch with photoIds: [] for both single and multi-photo meals.
+        var remoteSinglePull = remoteSingle
+        remoteSinglePull.title = "Avocado Toast (Pulled)"
+        remoteSinglePull.syncSeq = 12
+
+        var remoteMultiPull = multiPhotoMeal
+        remoteMultiPull.title = "Bento Box (Pulled)"
+        remoteMultiPull.photoIds = []
+        remoteMultiPull.healthKitCorrelationId = nil
+        remoteMultiPull.dedupeFingerprint = nil
+        remoteMultiPull.syncSeq = 13
+
+        let serverTime = TestFixtures.fixedDate("2026-11-27T14:00:00Z")
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 13,
+                hasMore: false,
+                meals: [remoteSinglePull, remoteMultiPull],
+                foodItems: [],
+                photoAssets: [],
+                serverTime: serverTime
+            )
+        )
+
+        let afterPullSingle = try await store.meal(id: singlePhotoMeal.id)
+        #expect(afterPullSingle?.title == "Avocado Toast (Pulled)")
+        #expect(afterPullSingle?.photoIds == [singlePhoto])
+        #expect(afterPullSingle?.healthKitCorrelationId == "hk-corr-single")
+        #expect(afterPullSingle?.dedupeFingerprint == "local-fp-single")
+
+        let afterPullMulti = try await store.meal(id: multiPhotoMeal.id)
+        #expect(afterPullMulti?.title == "Bento Box (Pulled)")
+        #expect(afterPullMulti?.syncSeq == 13)
+        #expect(afterPullMulti?.photoIds == [multiPhoto1, multiPhoto2])
+        #expect(afterPullMulti?.healthKitCorrelationId == "hk-corr-multi")
+        #expect(afterPullMulti?.dedupeFingerprint == "local-fp-multi")
+    }
+
+    @Test("applyRemoteChanges with a single remote photoId preserves additional local multi-photo IDs without duplicates")
+    func remoteSinglePhotoPreservesLocalMultiPhotosWithoutDuplicates() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let photo1 = UUID()
+        let photo2 = UUID()
+        let photo3 = UUID()
+
+        var localMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .dinner,
+            title: "Hot Pot Feast",
+            calories: 850
+        )
+        localMeal.photoIds = [photo1, photo2, photo3]
+        try await store.saveMeal(localMeal, enqueueSync: false)
+
+        // Server wire contract carries only one photo_asset_id (photo1).
+        var remoteMeal = localMeal
+        remoteMeal.photoIds = [photo1]
+        remoteMeal.syncSeq = 25
+
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 25,
+                hasMore: false,
+                meals: [remoteMeal],
+                foodItems: [],
+                photoAssets: [],
+                serverTime: TestFixtures.fixedDate("2026-11-27T20:00:00Z")
+            )
+        )
+
+        let merged = try await store.meal(id: localMeal.id)
+        #expect(merged?.photoIds == [photo1, photo2, photo3])
+        #expect(merged?.syncSeq == 25)
+    }
+
+    @Test("Explicit local photo removal via saveMeal stays empty after subsequent applyRemoteChanges pull")
+    func explicitLocalPhotoRemovalStaysEmptyAfterRemotePull() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let photo1 = UUID()
+        let photo2 = UUID()
+
+        var meal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Poke Bowl",
+            calories: 610
+        )
+        meal.photoIds = [photo1, photo2]
+        try await store.saveMeal(meal, enqueueSync: false)
+        #expect(try await store.meal(id: meal.id)?.photoIds == [photo1, photo2])
+
+        // User explicitly removes all photos locally and pushes the edit.
+        meal.photoIds = []
+        meal.updatedAt = TestFixtures.fixedDate("2026-11-27T13:10:00Z")
+        try await store.saveMeal(meal, enqueueSync: true)
+
+        let outboxIds = try await store.pendingOutboxMutations().map(\.id)
+        #expect(outboxIds.count == 1)
+        try await store.markOutboxCompleted(ids: outboxIds)
+
+        // Server echoes the updated meal back with photoIds: [].
+        var remoteEcho = meal
+        remoteEcho.syncSeq = 31
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 31,
+                hasMore: false,
+                meals: [remoteEcho],
+                foodItems: [],
+                photoAssets: [],
+                serverTime: TestFixtures.fixedDate("2026-11-27T13:11:00Z")
+            )
+        )
+
+        let persisted = try await store.meal(id: meal.id)
+        #expect(persisted?.photoIds.isEmpty == true)
+        #expect(persisted?.syncSeq == 31)
+    }
+
+    @Test("applyRemoteChanges skips meals with pending outbox mutations while advancing lastSyncSeq")
+    func applyRemoteChangesDoesNotClobberPendingOutboxMeal() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let photoId = UUID()
+
+        // Background AI analysis completed locally and enqueued an outbox upsert.
+        var locallyAnalyzed = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Spicy Tuna Roll & Miso Soup",
+            calories: 540,
+            protein: 32,
+            carbs: 62,
+            fat: 16
+        )
+        locallyAnalyzed.aiStatus = .analyzed
+        locallyAnalyzed.photoIds = [photoId]
+        locallyAnalyzed.updatedAt = TestFixtures.fixedDate("2026-11-27T12:35:00Z")
+        try await store.saveMeal(locallyAnalyzed, enqueueSync: true)
+        #expect(try await store.pendingOutboxCount() == 1)
+
+        // An earlier in-flight pull returns a stale .pending copy from the server alongside another meal.
+        var staleRemoteCopy = TestFixtures.makeMeal(
+            id: locallyAnalyzed.id,
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Analyzing Photo...",
+            calories: 0,
+            protein: 0,
+            carbs: 0,
+            fat: 0,
+            syncSeq: 50
+        )
+        staleRemoteCopy.aiStatus = .pending
+        staleRemoteCopy.photoIds = []
+
+        let otherRemoteMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .snack,
+            title: "Almonds",
+            calories: 170,
+            syncSeq: 51
+        )
+
+        let serverTime = TestFixtures.fixedDate("2026-11-27T12:36:00Z")
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 51,
+                hasMore: false,
+                meals: [staleRemoteCopy, otherRemoteMeal],
+                foodItems: [],
+                photoAssets: [],
+                serverTime: serverTime
+            )
+        )
+
+        // Pending local meal must NOT be regressed by the stale pull.
+        let persistedLocal = try await store.meal(id: locallyAnalyzed.id)
+        #expect(persistedLocal?.aiStatus == .analyzed)
+        #expect(persistedLocal?.title == "Spicy Tuna Roll & Miso Soup")
+        #expect(persistedLocal?.totalNutrition.caloriesKcal == 540)
+        #expect(persistedLocal?.photoIds == [photoId])
+
+        // Non-pending meal in the same batch is applied, cursor advances, and outbox remains intact.
+        #expect(try await store.meal(id: otherRemoteMeal.id)?.title == "Almonds")
+        #expect(try await store.lastSyncSeq() == 51)
+        #expect(try await store.lastSyncedAt() == serverTime)
+        #expect(try await store.pendingOutboxCount() == 1)
+    }
+
+    @Test("Remote tombstone still soft-deletes a non-pending local meal with photos cleanly")
+    func remoteTombstoneSoftDeletesNonPendingMealWithPhotos() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let photo1 = UUID()
+        let photo2 = UUID()
+
+        var mealForBatch = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .dinner,
+            title: "Taco Plate",
+            calories: 720,
+            dedupeFingerprint: "fp-tacos"
+        )
+        mealForBatch.photoIds = [photo1, photo2]
+        mealForBatch.healthKitCorrelationId = "hk-tacos"
+        try await store.saveMeal(mealForBatch, enqueueSync: false)
+
+        var mealForDirectUpsert = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .snack,
+            title: "Matcha Latte",
+            calories: 180
+        )
+        mealForDirectUpsert.photoIds = [photo1]
+        try await store.saveMeal(mealForDirectUpsert, enqueueSync: false)
+
+        let deletedAt = TestFixtures.fixedDate("2026-11-27T21:00:00Z")
+
+        var batchTombstone = mealForBatch
+        batchTombstone.photoIds = []
+        batchTombstone.deletedAt = deletedAt
+        batchTombstone.updatedAt = deletedAt
+        batchTombstone.syncSeq = 60
+
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 0,
+                nextSeq: 60,
+                hasMore: false,
+                meals: [batchTombstone],
+                foodItems: [],
+                photoAssets: [],
+                serverTime: deletedAt
+            )
+        )
+
+        var directTombstone = mealForDirectUpsert
+        directTombstone.photoIds = []
+        directTombstone.deletedAt = deletedAt
+        directTombstone.updatedAt = deletedAt
+        directTombstone.syncSeq = 61
+        try await store.upsertRemoteMeal(directTombstone)
+
+        #expect(try await store.meals(forLocalDate: "2026-11-27").isEmpty)
+        let persistedBatch = try await store.meal(id: mealForBatch.id)
+        #expect(persistedBatch?.isDeleted == true)
+        #expect(persistedBatch?.deletedAt == deletedAt)
+        #expect(persistedBatch?.photoIds.isEmpty == true)
+
+        let persistedDirect = try await store.meal(id: mealForDirectUpsert.id)
+        #expect(persistedDirect?.isDeleted == true)
+        #expect(persistedDirect?.deletedAt == deletedAt)
+        #expect(persistedDirect?.photoIds.isEmpty == true)
+    }
 }

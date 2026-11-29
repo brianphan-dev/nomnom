@@ -725,4 +725,137 @@ struct NomNomAppTests {
         #expect(drained.first?.mealType == .lunch)
         #expect(NomNomQuickSummaryCache.consumePendingQuickLogs(suiteName: suite).isEmpty)
     }
+
+    @Test("AppPhotoStorage persists multi-photo attachments and recovers them via meal index when meal.photoIds is empty")
+    func appPhotoStoragePersistsAndRecoversViaIndex() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-photo-storage-tests-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let mealId = UUID()
+        let eatenAt = Date(timeIntervalSince1970: 1_764_320_400)
+        let photo1 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x01, 0xAA]))
+        let photo2 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x02, 0xBB]))
+
+        AppPhotoStorage.savePhotos([photo1, photo2], forMealId: mealId, in: tempDir)
+
+        let indexURL = tempDir.appendingPathComponent("\(mealId.uuidString).photo_ids.json")
+        #expect(FileManager.default.fileExists(atPath: indexURL.path))
+        #expect(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photo1.id.uuidString).jpg").path))
+        #expect(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photo2.id.uuidString).jpg").path))
+
+        let mealWithIds = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .lunch,
+            title: "Salmon rice bowl",
+            captureMethod: .photoAI,
+            aiStatus: .analyzed,
+            photoIds: [photo1.id, photo2.id]
+        )
+        let loadedWithIds = AppPhotoStorage.loadPhotos(for: mealWithIds, in: tempDir)
+        #expect(loadedWithIds == [photo1, photo2])
+
+        // Simulate a meal whose photoIds were cleared: index should recover both photos in original order.
+        let mealWithoutIds = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .lunch,
+            title: "Salmon rice bowl",
+            captureMethod: .photoAI,
+            aiStatus: .analyzed,
+            photoIds: []
+        )
+        let recovered = AppPhotoStorage.loadPhotos(for: mealWithoutIds, in: tempDir)
+        #expect(recovered == [photo1, photo2])
+        #expect(AppPhotoStorage.loadPrimaryPhotoData(for: mealWithoutIds, in: tempDir) == photo1.jpegData)
+
+        // Updating to keep only photo2 cleans up photo1 via the stored index even without previousPhotoIds.
+        AppPhotoStorage.savePhotos([photo2], forMealId: mealId, in: tempDir)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photo1.id.uuidString).jpg").path))
+        #expect(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photo2.id.uuidString).jpg").path))
+        #expect(AppPhotoStorage.loadPhotos(for: mealWithoutIds, in: tempDir) == [photo2])
+    }
+
+    @Test("AppPhotoStorage removes image files and photo index on empty save and deletePhotos")
+    func appPhotoStorageClearsFilesAndIndexOnRemovalAndDelete() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nomnom-photo-delete-tests-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let eatenAt = Date(timeIntervalSince1970: 1_764_320_400)
+
+        // Verify savePhotos([]) removes all image files and the index file so removed photos do not return.
+        let mealAId = UUID()
+        let photoA1 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x11]))
+        let photoA2 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x12]))
+        AppPhotoStorage.savePhotos([photoA1, photoA2], forMealId: mealAId, in: tempDir)
+
+        let mealAWithIds = Meal(
+            id: mealAId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .dinner,
+            title: "Pasta",
+            captureMethod: .photoAI,
+            photoIds: [photoA1.id, photoA2.id]
+        )
+        let mealAEmptyIds = Meal(
+            id: mealAId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .dinner,
+            title: "Pasta",
+            captureMethod: .photoAI,
+            photoIds: []
+        )
+        #expect(AppPhotoStorage.loadPhotos(for: mealAEmptyIds, in: tempDir).count == 2)
+
+        AppPhotoStorage.savePhotos([], forMealId: mealAId, in: tempDir)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photoA1.id.uuidString).jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photoA2.id.uuidString).jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(mealAId.uuidString).photo_ids.json").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(mealAId.uuidString).jpg").path))
+        #expect(AppPhotoStorage.loadPhotos(for: mealAWithIds, in: tempDir).isEmpty)
+        #expect(AppPhotoStorage.loadPhotos(for: mealAEmptyIds, in: tempDir).isEmpty)
+
+        // Verify deletePhotos(for:) removes indexed image files and index file even when meal.photoIds is empty.
+        let mealBId = UUID()
+        let photoB1 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x21]))
+        let photoB2 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0xFF, 0x22]))
+        AppPhotoStorage.savePhotos([photoB1, photoB2], forMealId: mealBId, in: tempDir)
+
+        let mealBEmptyIds = Meal(
+            id: mealBId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .breakfast,
+            title: "Avocado toast",
+            captureMethod: .photoAI,
+            photoIds: []
+        )
+        let mealBWithIds = Meal(
+            id: mealBId,
+            localDate: "2026-11-28",
+            eatenAt: eatenAt,
+            mealType: .breakfast,
+            title: "Avocado toast",
+            captureMethod: .photoAI,
+            photoIds: [photoB1.id, photoB2.id]
+        )
+
+        AppPhotoStorage.deletePhotos(for: mealBEmptyIds, in: tempDir)
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photoB1.id.uuidString).jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(photoB2.id.uuidString).jpg").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(mealBId.uuidString).photo_ids.json").path))
+        #expect(!FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("\(mealBId.uuidString).jpg").path))
+        #expect(AppPhotoStorage.loadPhotos(for: mealBWithIds, in: tempDir).isEmpty)
+        #expect(AppPhotoStorage.loadPhotos(for: mealBEmptyIds, in: tempDir).isEmpty)
+    }
 }

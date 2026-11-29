@@ -653,7 +653,7 @@ public func mapSyncStatus(from store: NomNomAppStore) -> NNSyncStatus {
 
 // MARK: - Local Meal Photo Storage (Single & Multi-Photo)
 
-public enum AppPhotoStorage {
+public enum AppPhotoStorage: Sendable {
     private static var photosDirectory: URL? {
         guard let appSupport = try? FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -670,27 +670,62 @@ public enum AppPhotoStorage {
         return dir
     }
 
+    private static func resolvedDirectory(_ directory: URL?, createIfNeeded: Bool) -> URL? {
+        if let directory {
+            if createIfNeeded {
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            return directory
+        }
+        return photosDirectory
+    }
+
+    private static func photoIndexURL(forMealId mealId: UUID, in dir: URL) -> URL {
+        dir.appendingPathComponent("\(mealId.uuidString).photo_ids.json")
+    }
+
+    private static func loadIndexedPhotoIds(forMealId mealId: UUID, in dir: URL) -> [UUID] {
+        let url = photoIndexURL(forMealId: mealId, in: dir)
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return [] }
+        let decoder = NomNomJSON.makeDecoder()
+        return (try? decoder.decode([UUID].self, from: data)) ?? []
+    }
+
+    private static func saveIndexedPhotoIds(_ ids: [UUID], forMealId mealId: UUID, in dir: URL) {
+        let url = photoIndexURL(forMealId: mealId, in: dir)
+        let encoder = NomNomJSON.makeEncoder()
+        guard let data = try? encoder.encode(ids) else { return }
+        try? data.write(to: url, options: .atomic)
+    }
+
     /// Saves a single legacy meal photo keyed by mealId.
-    public static func savePhoto(_ jpegData: Data, forMealId mealId: UUID) {
-        guard let url = photosDirectory?.appendingPathComponent("\(mealId.uuidString).jpg") else { return }
+    public static func savePhoto(_ jpegData: Data, forMealId mealId: UUID, in directory: URL? = nil) {
+        guard let url = resolvedDirectory(directory, createIfNeeded: true)?
+            .appendingPathComponent("\(mealId.uuidString).jpg")
+        else { return }
         try? jpegData.write(to: url, options: .atomic)
     }
 
     /// Persists all photo attachments for a meal keyed by each attachment's UUID,
-    /// and cleans up any removed photo files (including legacy `<mealId>.jpg` when superseded).
+    /// writes a meal-scoped `<mealId>.photo_ids.json` recovery index, and cleans up
+    /// any removed photo files (including legacy `<mealId>.jpg` when superseded).
     public static func savePhotos(
         _ attachments: [MealPhotoAttachment],
         forMealId mealId: UUID,
-        previousPhotoIds: [UUID] = []
+        previousPhotoIds: [UUID] = [],
+        in directory: URL? = nil
     ) {
-        guard let dir = photosDirectory else { return }
+        guard let dir = resolvedDirectory(directory, createIfNeeded: !attachments.isEmpty) else { return }
         let keptIds = Set(attachments.map(\.id))
+        var idsToCleanup = Set(previousPhotoIds)
+        idsToCleanup.formUnion(loadIndexedPhotoIds(forMealId: mealId, in: dir))
 
-        for oldId in previousPhotoIds where !keptIds.contains(oldId) {
+        for oldId in idsToCleanup where !keptIds.contains(oldId) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(oldId.uuidString).jpg"))
         }
 
         if attachments.isEmpty {
+            try? FileManager.default.removeItem(at: photoIndexURL(forMealId: mealId, in: dir))
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(mealId.uuidString).jpg"))
             return
         }
@@ -700,21 +735,33 @@ public enum AppPhotoStorage {
             try? attachment.jpegData.write(to: url, options: .atomic)
         }
 
+        saveIndexedPhotoIds(attachments.map(\.id), forMealId: mealId, in: dir)
+
         // Keep legacy mealId file removed when multi-photo IDs are stored cleanly (unless an attachment uses mealId).
         if !keptIds.contains(mealId) {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(mealId.uuidString).jpg"))
         }
     }
 
-    /// Loads all persisted photos for a meal, supporting both multi-photo `meal.photoIds` and legacy single `<meal.id>.jpg`.
-    public static func loadPhotos(for meal: Meal) -> [MealPhotoAttachment] {
-        guard let dir = photosDirectory else { return [] }
+    /// Loads all persisted photos for a meal, checking `meal.photoIds`,
+    /// the meal-scoped `<meal.id>.photo_ids.json` index, and legacy single `<meal.id>.jpg`.
+    public static func loadPhotos(for meal: Meal, in directory: URL? = nil) -> [MealPhotoAttachment] {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return [] }
         var results: [MealPhotoAttachment] = []
 
         for photoId in meal.photoIds {
             let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
             if let data = try? Data(contentsOf: url), !data.isEmpty {
                 results.append(MealPhotoAttachment(id: photoId, jpegData: data))
+            }
+        }
+
+        if results.isEmpty {
+            for photoId in loadIndexedPhotoIds(forMealId: meal.id, in: dir) {
+                let url = dir.appendingPathComponent("\(photoId.uuidString).jpg")
+                if let data = try? Data(contentsOf: url), !data.isEmpty {
+                    results.append(MealPhotoAttachment(id: photoId, jpegData: data))
+                }
             }
         }
 
@@ -730,16 +777,16 @@ public enum AppPhotoStorage {
     }
 
     /// Returns the first available photo bytes for compact meal row thumbnails.
-    public static func loadPrimaryPhotoData(for meal: Meal) -> Data? {
-        loadPhotos(for: meal).first?.jpegData
+    public static func loadPrimaryPhotoData(for meal: Meal, in directory: URL? = nil) -> Data? {
+        loadPhotos(for: meal, in: directory).first?.jpegData
     }
 
-    /// Loads all persisted photos across `meals` keyed by photo UUID, supporting both
-    /// multi-photo `meal.photoIds` and legacy single `<meal.id>.jpg` fallback.
-    public static func loadAllPhotosById(for meals: [Meal]) -> [UUID: Data] {
+    /// Loads all persisted photos across `meals` keyed by photo UUID, supporting
+    /// `meal.photoIds`, `<meal.id>.photo_ids.json` index recovery, and legacy single `<meal.id>.jpg` fallback.
+    public static func loadAllPhotosById(for meals: [Meal], in directory: URL? = nil) -> [UUID: Data] {
         var photosById: [UUID: Data] = [:]
         for meal in meals {
-            for attachment in loadPhotos(for: meal) where !attachment.jpegData.isEmpty {
+            for attachment in loadPhotos(for: meal, in: directory) where !attachment.jpegData.isEmpty {
                 if photosById[attachment.id] == nil {
                     photosById[attachment.id] = attachment.jpegData
                 }
@@ -748,8 +795,9 @@ public enum AppPhotoStorage {
         return photosById
     }
 
-    public static func loadUIImage(forMealId mealId: UUID) -> UIImage? {
-        guard let url = photosDirectory?.appendingPathComponent("\(mealId.uuidString).jpg"),
+    public static func loadUIImage(forMealId mealId: UUID, in directory: URL? = nil) -> UIImage? {
+        guard let url = resolvedDirectory(directory, createIfNeeded: false)?
+            .appendingPathComponent("\(mealId.uuidString).jpg"),
               let data = try? Data(contentsOf: url)
         else {
             return nil
@@ -757,16 +805,21 @@ public enum AppPhotoStorage {
         return UIImage(data: data)
     }
 
-    public static func deletePhoto(forMealId mealId: UUID) {
-        guard let url = photosDirectory?.appendingPathComponent("\(mealId.uuidString).jpg") else { return }
+    public static func deletePhoto(forMealId mealId: UUID, in directory: URL? = nil) {
+        guard let url = resolvedDirectory(directory, createIfNeeded: false)?
+            .appendingPathComponent("\(mealId.uuidString).jpg")
+        else { return }
         try? FileManager.default.removeItem(at: url)
     }
 
-    public static func deletePhotos(for meal: Meal) {
-        guard let dir = photosDirectory else { return }
-        for photoId in meal.photoIds {
+    public static func deletePhotos(for meal: Meal, in directory: URL? = nil) {
+        guard let dir = resolvedDirectory(directory, createIfNeeded: false) else { return }
+        var idsToDelete = Set(meal.photoIds)
+        idsToDelete.formUnion(loadIndexedPhotoIds(forMealId: meal.id, in: dir))
+        for photoId in idsToDelete {
             try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(photoId.uuidString).jpg"))
         }
+        try? FileManager.default.removeItem(at: photoIndexURL(forMealId: meal.id, in: dir))
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(meal.id.uuidString).jpg"))
     }
 
@@ -1103,6 +1156,13 @@ public enum PendingMealAnalyzer {
         updated.captureMethod = method
         updated.aiStatus = .analyzed
         updated.items = converted.items
+        if !photos.isEmpty {
+            let loadedPhotoIds = photos.map(\.id)
+            updated.photoIds = loadedPhotoIds
+            if meal.photoIds != loadedPhotoIds {
+                AppPhotoStorage.savePhotos(photos, forMealId: updated.id)
+            }
+        }
         updated.updatedAt = Date()
 
         try await store.updateMeal(updated)

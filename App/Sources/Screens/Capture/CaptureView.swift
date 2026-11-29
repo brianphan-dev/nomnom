@@ -99,7 +99,7 @@ public struct CaptureView: View {
             let draft = ReviewDraft.from(meal: editingMeal, photos: loadedPhotos)
             let editingHasExactTime = !MealTimeSchedule.isAssumedInterval(editingMeal.eatenAt, timeZone: tz)
             let editingSnackPeriod = MealTimeSchedule.snackPeriod(for: editingMeal.eatenAt, timeZone: tz)
-            self.originalPhotoIds = editingMeal.photoIds
+            self.originalPhotoIds = editingMeal.photoIds.isEmpty ? loadedPhotos.map(\.id) : editingMeal.photoIds
             self.enteredAt = editingMeal.createdAt
             if let savedPendingContext {
                 self._title = State(initialValue: savedPendingContext.hasCustomTitle ? draft.title : "")
@@ -1127,7 +1127,7 @@ public struct CaptureView: View {
         NNButton("Add photo", variant: .secondary, size: .sm, icon: .camera, fullWidth: fullWidth) {
             voiceController.stop()
             isDescriptionFocused = false
-            activeCaptureModal = .camera(autoDismissOnFirstSnap: false)
+            activeCaptureModal = .camera(autoDismissOnFirstSnap: true)
         }
     }
 
@@ -2354,13 +2354,6 @@ public struct CaptureView: View {
             do {
                 try await store.logMeal(meal)
                 autoSaveCapturedPhotosIfNeeded()
-
-                Task {
-                    if store.isSignedIn && !store.isOffline {
-                        _ = try? await store.syncNow()
-                    }
-                }
-
                 onSavedPendingMeal(meal)
             } catch {
                 PendingAIContextStorage.delete(forMealId: meal.id)
@@ -2456,15 +2449,14 @@ public struct CaptureView: View {
             }
             autoSaveCapturedPhotosIfNeeded()
 
-            Task {
-                if store.isSignedIn && !store.isOffline {
-                    _ = try? await store.syncNow()
-                }
-            }
-
             if meal.aiStatus == .pending {
                 onSavedPendingMeal(meal)
             } else {
+                Task {
+                    if store.isSignedIn && !store.isOffline {
+                        _ = try? await store.syncNow()
+                    }
+                }
                 onSavedMeal(meal)
             }
         } catch {

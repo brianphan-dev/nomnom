@@ -374,14 +374,16 @@ public actor LocalDiaryStore {
     /// Upserts a meal received from remote sync (including tombstones) without re-enqueuing an outbox mutation.
     public func upsertRemoteMeal(_ meal: Meal) throws {
         try withImmediateTransaction {
-            let payloadJSON = try encodeJSONString(meal)
-            try upsertMealRow(meal, payloadJSON: payloadJSON)
-            if let fingerprint = meal.dedupeFingerprint, !fingerprint.isEmpty, !meal.isDeleted {
+            let existing = try fetchMealRow(id: meal.id)
+            let resolvedMeal = existing.map { mergeRemoteMeal(meal, with: $0) } ?? meal
+            let payloadJSON = try encodeJSONString(resolvedMeal)
+            try upsertMealRow(resolvedMeal, payloadJSON: payloadJSON)
+            if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty, !resolvedMeal.isDeleted {
                 try insertImportFingerprintRow(
                     fingerprint: fingerprint,
-                    source: meal.captureMethod.rawValue,
-                    mealId: meal.id,
-                    importedAt: meal.createdAt
+                    source: resolvedMeal.captureMethod.rawValue,
+                    mealId: resolvedMeal.id,
+                    importedAt: resolvedMeal.createdAt
                 )
             }
         }
@@ -788,14 +790,19 @@ public actor LocalDiaryStore {
     public func applyRemoteChanges(_ response: SyncChangesResponse) throws {
         try withImmediateTransaction {
             for meal in response.meals {
-                let payloadJSON = try encodeJSONString(meal)
-                try upsertMealRow(meal, payloadJSON: payloadJSON)
-                if let fingerprint = meal.dedupeFingerprint, !fingerprint.isEmpty, !meal.isDeleted {
+                if try hasPendingOutboxMutation(entityType: .meal, entityId: meal.id) {
+                    continue
+                }
+                let existing = try fetchMealRow(id: meal.id)
+                let resolvedMeal = existing.map { mergeRemoteMeal(meal, with: $0) } ?? meal
+                let payloadJSON = try encodeJSONString(resolvedMeal)
+                try upsertMealRow(resolvedMeal, payloadJSON: payloadJSON)
+                if let fingerprint = resolvedMeal.dedupeFingerprint, !fingerprint.isEmpty, !resolvedMeal.isDeleted {
                     try insertImportFingerprintRow(
                         fingerprint: fingerprint,
-                        source: meal.captureMethod.rawValue,
-                        mealId: meal.id,
-                        importedAt: meal.createdAt
+                        source: resolvedMeal.captureMethod.rawValue,
+                        mealId: resolvedMeal.id,
+                        importedAt: resolvedMeal.createdAt
                     )
                 }
             }
@@ -1038,6 +1045,27 @@ public actor LocalDiaryStore {
         return try readDecodedRows(stmt, as: Meal.self).first
     }
 
+    private func mergeRemoteMeal(_ remote: Meal, with existing: Meal) -> Meal {
+        guard !remote.isDeleted else {
+            return remote
+        }
+
+        var merged = remote
+        var mergedPhotoIds = remote.photoIds
+        for localPhotoId in existing.photoIds where !mergedPhotoIds.contains(localPhotoId) {
+            mergedPhotoIds.append(localPhotoId)
+        }
+        merged.photoIds = mergedPhotoIds
+
+        if merged.healthKitCorrelationId == nil {
+            merged.healthKitCorrelationId = existing.healthKitCorrelationId
+        }
+        if merged.dedupeFingerprint == nil {
+            merged.dedupeFingerprint = existing.dedupeFingerprint
+        }
+        return merged
+    }
+
     private func upsertMealRow(_ meal: Meal, payloadJSON: String) throws {
         let sql = """
         INSERT INTO meals (
@@ -1155,6 +1183,22 @@ public actor LocalDiaryStore {
         bindOptionalDouble(stmt, index: 9, value: asset.deletedAt?.timeIntervalSince1970)
         bindText(stmt, index: 10, value: payloadJSON)
         try stepDone(stmt)
+    }
+
+    private func hasPendingOutboxMutation(entityType: SyncEntityType, entityId: UUID) throws -> Bool {
+        let sql = "SELECT 1 FROM sync_outbox WHERE entity_type = ? AND entity_id = ? LIMIT 1;"
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: entityType.rawValue)
+        bindText(stmt, index: 2, value: entityId.uuidString)
+        let step = sqlite3_step(stmt)
+        if step == SQLITE_ROW {
+            return true
+        }
+        if step == SQLITE_DONE {
+            return false
+        }
+        throw lastSQLiteError()
     }
 
     private func insertOutboxRow(

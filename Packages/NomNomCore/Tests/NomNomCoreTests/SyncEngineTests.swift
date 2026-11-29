@@ -240,4 +240,80 @@ struct SyncEngineTests {
         #expect(try await store.pendingOutboxCount() == 0)
         #expect(try await store.lastSyncSeq() == 7)
     }
+
+    @Test("syncNow push followed by pull returning photo_asset_id null preserves local photoIds")
+    func syncNowPreservesLocalPhotoIdsWhenServerReturnsNullPhotoAssetID() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let store = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "sync-token",
+            .deviceId: "iphone-16-pro",
+        ])
+
+        let photo1 = UUID()
+        let photo2 = UUID()
+        var localMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-27",
+            mealType: .lunch,
+            title: "Ramen & Gyoza",
+            calories: 790
+        )
+        localMeal.photoIds = [photo1, photo2]
+        localMeal.healthKitCorrelationId = "hk-ramen"
+        try await store.saveMeal(localMeal, enqueueSync: true)
+
+        // Simulate backend clearing photo_asset_id = NULL when local photos are not uploaded to photo_assets.
+        var serverMealWithoutPhoto = localMeal
+        serverMealWithoutPhoto.photoIds = []
+        serverMealWithoutPhoto.syncSeq = 19
+        let wireReturnedMeal = ServerWireAdapter.toServerMealRecord(serverMealWithoutPhoto)
+        #expect(wireReturnedMeal.photoAssetID == nil)
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, body in
+            let url = request.url!
+            if url.path == "/v1/sync/push" {
+                let req = try NomNomJSON.makeDecoder().decode(
+                    ServerWireAdapter.ServerSyncPushRequest.self,
+                    from: try #require(body)
+                )
+                let pushRes = ServerWireAdapter.ServerSyncPushResponse(
+                    idempotencyKey: req.idempotencyKey,
+                    appliedCount: req.mutations.count,
+                    latestSyncSeq: 19,
+                    meals: [wireReturnedMeal]
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try TestFixtures.encodeJSON(pushRes)
+                )
+            }
+            if url.path == "/v1/sync/changes" {
+                let changes = ServerWireAdapter.ServerSyncChangesResponse(
+                    changes: [wireReturnedMeal],
+                    nextSeq: 19,
+                    hasMore: false
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                    try TestFixtures.encodeJSON(changes)
+                )
+            }
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+        }
+
+        let client = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let engine = SyncEngine(store: store, apiClient: client, credentialStore: credentials)
+
+        let report = try await engine.syncNow()
+        #expect(report.pushedCount == 1)
+        #expect(report.pulledMealCount == 1)
+        #expect(report.latestSyncSeq == 19)
+
+        let persisted = try await store.meal(id: localMeal.id)
+        #expect(persisted?.photoIds == [photo1, photo2])
+        #expect(persisted?.healthKitCorrelationId == "hk-ramen")
+        #expect(persisted?.syncSeq == 19)
+    }
 }
