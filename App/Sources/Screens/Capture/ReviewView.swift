@@ -596,8 +596,7 @@ public struct ReviewView: View {
                                         )
                                     }
                                     .padding(.horizontal, NNSpacing.s4)
-                                    .padding(.leading, -8)
-                                    .padding(.top, -10)
+                                    .padding(.top, 2)
                                     .padding(.bottom, 12)
                                     .transition(.opacity)
                                 }

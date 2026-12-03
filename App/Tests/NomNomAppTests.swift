@@ -1388,4 +1388,104 @@ struct NomNomAppTests {
         #expect(WeekTrendPane.parseYearMonth(from: "invalid") == nil)
         #expect(WeekTrendPane.parseYearMonth(from: "2026-13-01") == nil)
     }
+
+    @Test("ServingSelectionContext defaults initialQuantity to 1.0 and preserves custom prefill quantities")
+    func servingSelectionContextInitialQuantity() {
+        let avocado = FoodItem(
+            name: "Avocado",
+            source: .usda,
+            nutritionPer100g: NutritionSnapshot(caloriesKcal: 160, proteinG: 2, carbsG: 8.5, fatG: 14.7),
+            servingOptions: [
+                ServingOption(label: "1 medium", gramWeight: 150, isDefault: true),
+            ]
+        )
+
+        let defaultContext = ServingSelectionContext(foodItem: avocado)
+        #expect(defaultContext.initialQuantity == 1.0)
+
+        let customContext = ServingSelectionContext(
+            foodItem: avocado,
+            mealType: .lunch,
+            captureMethod: .manualDB,
+            initialQuantity: 0.5
+        )
+        #expect(customContext.initialQuantity == 0.5)
+        #expect(customContext.mealType == .lunch)
+    }
+
+    @Test("CaptureView.photosForAIEstimate excludes already-analyzed meal photos during incremental add and sends new or pending photos")
+    func captureViewIncrementalPhotoSelection() {
+        let existingPhoto1 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0x01]))
+        let existingPhoto2 = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0x02]))
+        let newlyAddedPhoto = MealPhotoAttachment(id: UUID(), jpegData: Data([0xFF, 0xD8, 0x03]))
+        let analyzedIds: Set<UUID> = [existingPhoto1.id, existingPhoto2.id]
+
+        // Text-only incremental add on an already-analyzed meal: never re-send existing meal photos.
+        let textOnlyIncremental = CaptureView.photosForAIEstimate(
+            allPhotos: [existingPhoto1, existingPhoto2],
+            analyzedPhotoIds: analyzedIds,
+            isIncrementalAdd: true
+        )
+        #expect(textOnlyIncremental.isEmpty)
+
+        // Incremental add after attaching a new photo: send ONLY the newly added photo.
+        let incrementalWithNewPhoto = CaptureView.photosForAIEstimate(
+            allPhotos: [existingPhoto1, existingPhoto2, newlyAddedPhoto],
+            analyzedPhotoIds: analyzedIds,
+            isIncrementalAdd: true
+        )
+        #expect(incrementalWithNewPhoto.map(\.id) == [newlyAddedPhoto.id])
+
+        // Empty or pending meal (not incremental add): send ALL attached photos.
+        let pendingMealPhotos = CaptureView.photosForAIEstimate(
+            allPhotos: [existingPhoto1, existingPhoto2, newlyAddedPhoto],
+            analyzedPhotoIds: [],
+            isIncrementalAdd: false
+        )
+        #expect(pendingMealPhotos.map(\.id) == [existingPhoto1.id, existingPhoto2.id, newlyAddedPhoto.id])
+
+        // Full re-estimate after clearing all items (not incremental add): re-send all photos even if previously analyzed.
+        let fullReEstimate = CaptureView.photosForAIEstimate(
+            allPhotos: [existingPhoto1, existingPhoto2],
+            analyzedPhotoIds: analyzedIds,
+            isIncrementalAdd: false
+        )
+        #expect(fullReEstimate.map(\.id) == [existingPhoto1.id, existingPhoto2.id])
+    }
+
+    @Test("ServingQueryParser extracts search terms and prefill quantities for catalog search and ServingSelectionContext")
+    func servingQueryParserCatalogIntegration() throws {
+        let avocadoQuery = ServingQueryParser.parse("half avocado")
+        #expect(avocadoQuery.searchQuery == "avocado")
+        #expect(avocadoQuery.quantity == 0.5)
+
+        let eggQuery = ServingQueryParser.parse("half egg")
+        #expect(eggQuery.searchQuery == "egg")
+        #expect(eggQuery.quantity == 0.5)
+
+        let milkQuery = ServingQueryParser.parse("2% milk")
+        #expect(milkQuery.searchQuery == "2% milk")
+        #expect(milkQuery.quantity == nil)
+
+        let avocado = FoodItem(
+            name: "Avocado",
+            source: .usda,
+            nutritionPer100g: NutritionSnapshot(caloriesKcal: 160, proteinG: 2, carbsG: 8.5, fatG: 14.7),
+            servingOptions: [
+                ServingOption(label: "1 medium", gramWeight: 150, isDefault: true),
+            ]
+        )
+        let serving = try #require(avocado.servingOptions.first)
+        let previewQuantity = avocadoQuery.quantity ?? 1.0
+        let context = ServingSelectionContext(
+            foodItem: avocado,
+            initialQuantity: previewQuantity
+        )
+
+        #expect(context.initialQuantity == 0.5)
+        let fullKcal = avocado.nutrition(for: serving, quantity: 1.0).caloriesKcal
+        let halfKcal = avocado.nutrition(for: serving, quantity: context.initialQuantity).caloriesKcal
+        #expect(Int(fullKcal.rounded()) == 240)
+        #expect(Int(halfKcal.rounded()) == 120)
+    }
 }

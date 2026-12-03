@@ -232,34 +232,72 @@ public struct NNSwitch: View {
 
 // MARK: - NNStepper
 
-/// Pill numeric stepper matching `design-system/components/forms/Stepper.jsx` (`44pt` height).
+/// Pill numeric stepper matching `design-system/components/forms/Stepper.jsx` (`44pt` height)
+/// with an inline directly editable center input supporting decimals and fractions.
 public struct NNStepper: View {
     @Binding public var value: Double
     public let step: Double
     public let range: ClosedRange<Double>
     public let accessibilityLabel: String
+    public let suffix: String
     public let formatter: (Double) -> String
+
+    @State private var textValue: String
+    @State private var lastLiveTypedValue: Double?
+    @State private var skipCommitOnBlur: Bool = false
+    @FocusState private var isFieldFocused: Bool
+
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         value: Binding<Double>,
         step: Double = 0.5,
         in range: ClosedRange<Double> = 0...99,
         label: String = "Quantity",
+        suffix: String = "",
         formatter: ((Double) -> String)? = nil
     ) {
         self._value = value
         self.step = step
         self.range = range
         self.accessibilityLabel = label
-        self.formatter = formatter ?? { number in
-            let rounded = (number * 100).rounded() / 100
-            if rounded == rounded.rounded() {
-                return String(Int(rounded))
-            } else if (rounded * 10).rounded() == rounded * 10 {
-                return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rounded)
-            }
-            return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+        self.suffix = suffix
+        let resolvedFormatter = formatter ?? Self.defaultFormat
+        self.formatter = resolvedFormatter
+        self._textValue = State(initialValue: resolvedFormatter(value.wrappedValue))
+    }
+
+    public static func defaultFormat(_ number: Double) -> String {
+        NNFormatting.compactDecimal(number)
+    }
+
+    internal static func normalizedValue(_ candidate: Double, in range: ClosedRange<Double>) -> Double {
+        let rounded = (candidate * 100.0).rounded() / 100.0
+        return min(range.upperBound, max(range.lowerBound, rounded))
+    }
+
+    internal static func resolveLiveValue(from raw: String, in range: ClosedRange<Double>) -> Double? {
+        guard let parsed = NNFormatting.parsePortionNumber(raw), range.contains(parsed) else {
+            return nil
         }
+        return normalizedValue(parsed, in: range)
+    }
+
+    internal static func resolveCommittedValue(from raw: String, in range: ClosedRange<Double>) -> Double? {
+        guard let parsed = NNFormatting.parsePortionNumber(raw) else {
+            return nil
+        }
+        return normalizedValue(parsed, in: range)
+    }
+
+    private var sizingText: String {
+        textValue.isEmpty ? "0" : textValue
+    }
+
+    private var accessibleValueText: String {
+        let formatted = formatter(value)
+        return suffix.isEmpty ? formatted : "\(formatted)\(suffix)"
     }
 
     public var body: some View {
@@ -268,7 +306,7 @@ public struct NNStepper: View {
 
         HStack(spacing: 0) {
             Button {
-                update(value - step)
+                stepBy(-step)
             } label: {
                 NNIconView(.minus, size: 15, weight: .bold, color: NNColor.textPrimary)
                     .frame(width: NNSpacing.controlMd, height: NNSpacing.controlMd)
@@ -279,14 +317,10 @@ public struct NNStepper: View {
             .opacity(canDecrease ? 1.0 : 0.3)
             .accessibilityLabel("Decrease \(accessibilityLabel)")
 
-            Text(formatter(value))
-                .nnTextStyle(.numMd)
-                .foregroundStyle(NNColor.textPrimary)
-                .frame(minWidth: 44)
-                .multilineTextAlignment(.center)
+            centerValueField
 
             Button {
-                update(value + step)
+                stepBy(step)
             } label: {
                 NNIconView(.plus, size: 15, weight: .bold, color: NNColor.textPrimary)
                     .frame(width: NNSpacing.controlMd, height: NNSpacing.controlMd)
@@ -299,13 +333,160 @@ public struct NNStepper: View {
         }
         .frame(height: NNSpacing.controlMd)
         .background(NNColor.fill1, in: Capsule())
+        .overlay {
+            Capsule()
+                .strokeBorder(isFieldFocused ? NNColor.ink : .clear, lineWidth: 1.5)
+        }
+        .animation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durFast), value: isFieldFocused)
+        .onChange(of: value) { _, newValue in
+            handleExternalValueChange(newValue)
+        }
+        .onChange(of: isFieldFocused) { _, focused in
+            handleFocusChange(focused)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private var centerValueField: some View {
+        HStack(spacing: 1) {
+            Text(sizingText)
+                .nnTextStyle(.numMd)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 2)
+                .frame(minWidth: isFieldFocused ? 36 : 14, maxWidth: 80)
+                .hidden()
+                .accessibilityHidden(true)
+                .overlay {
+                    editableTextField
+                }
+
+            if !suffix.isEmpty {
+                Text(suffix)
+                    .nnTextStyle(.numMd)
+                    .foregroundStyle(isFieldFocused ? NNColor.textPrimary : NNColor.textSecondary)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.horizontal, 8)
+        .frame(minWidth: 52, minHeight: NNSpacing.controlSm)
+        .background(NNColor.segmentSelectedFill, in: Capsule())
+        .frame(minHeight: NNSpacing.controlMd)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isEnabled {
+                isFieldFocused = true
+            }
+        }
+    }
+
+    private var editableTextField: some View {
+        TextField("", text: $textValue)
+            .textFieldStyle(.plain)
+            .nnTextStyle(.numMd)
+            .foregroundStyle(NNColor.textPrimary)
+            .multilineTextAlignment(.center)
+            .autocorrectionDisabled(true)
+            .submitLabel(.done)
+            .focused($isFieldFocused)
+            .onChange(of: textValue) { _, newText in
+                handleTextChange(newText)
+            }
+            .onSubmit {
+                lastLiveTypedValue = nil
+                commitTextValue()
+                if isFieldFocused {
+                    skipCommitOnBlur = true
+                    isFieldFocused = false
+                }
+            }
+            #if os(iOS)
+            .keyboardType(.decimalPad)
+            .textInputAutocapitalization(.never)
+            .toolbar {
+                if isFieldFocused {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        Button("Done") {
+                            isFieldFocused = false
+                        }
+                        .fontWeight(.semibold)
+                        .foregroundStyle(NNColor.textPrimary)
+                    }
+                }
+            }
+            #endif
+            .accessibilityLabel(accessibilityLabel)
+            .accessibilityValue(accessibleValueText)
+            .accessibilityHint("Tap to type a custom number")
+    }
+
+    private func stepBy(_ delta: Double) {
+        lastLiveTypedValue = nil
+        if isFieldFocused {
+            skipCommitOnBlur = true
+            isFieldFocused = false
+        }
+        update(value + delta)
+    }
+
+    private func handleTextChange(_ newText: String) {
+        guard isFieldFocused else { return }
+        guard let resolved = Self.resolveLiveValue(from: newText, in: range) else { return }
+        lastLiveTypedValue = resolved
+        if abs(resolved - value) > 0.0001 {
+            value = resolved
+        }
+    }
+
+    private func handleFocusChange(_ focused: Bool) {
+        if focused {
+            skipCommitOnBlur = false
+            lastLiveTypedValue = nil
+            textValue = Self.defaultFormat(value)
+        } else {
+            lastLiveTypedValue = nil
+            if skipCommitOnBlur {
+                skipCommitOnBlur = false
+            } else {
+                commitTextValue()
+            }
+        }
+    }
+
+    private func handleExternalValueChange(_ newValue: Double) {
+        if isFieldFocused {
+            if let typed = lastLiveTypedValue {
+                let exactMatch = abs(newValue - typed) < 0.0001
+                let roundedIntMatch = step >= 1.0 && abs(newValue - typed.rounded()) < 0.0001
+                if exactMatch || roundedIntMatch {
+                    return
+                }
+            }
+            lastLiveTypedValue = nil
+            skipCommitOnBlur = true
+            isFieldFocused = false
+        } else {
+            lastLiveTypedValue = nil
+        }
+        textValue = formatter(newValue)
+    }
+
+    private func commitTextValue() {
+        if let committed = Self.resolveCommittedValue(from: textValue, in: range) {
+            value = committed
+            textValue = formatter(committed)
+        } else {
+            textValue = formatter(value)
+        }
+    }
+
     private func update(_ candidate: Double) {
-        let clamped = min(range.upperBound, max(range.lowerBound, (candidate * 100.0).rounded() / 100.0))
+        let clamped = Self.normalizedValue(candidate, in: range)
         value = clamped
+        textValue = formatter(clamped)
     }
 }
 

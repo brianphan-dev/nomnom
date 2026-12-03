@@ -11,11 +11,20 @@ public struct ServingSheetView: View {
     private let onSaved: (Meal) -> Void
     private let onAddItem: ((MealEntryItem) -> Void)?
 
+    private static let quickQuantities: [(label: String, value: Double)] = [
+        ("\u{00BC}", 0.25),
+        ("\u{00BD}", 0.5),
+        ("\u{00BE}", 0.75),
+        ("1", 1.0),
+        ("1\u{00BD}", 1.5),
+        ("2", 2.0),
+    ]
+
     private let servingOptions: [ServingOption]
 
     @State private var selectedMealType: MealType
     @State private var selectedOptionIndex: Int
-    @State private var quantity: Double = 1.0
+    @State private var quantity: Double
     @State private var isSaving: Bool = false
     @State private var errorMessage: String?
 
@@ -41,6 +50,8 @@ public struct ServingSheetView: View {
         self._selectedOptionIndex = State(
             initialValue: resolvedOptions.firstIndex(where: \.isDefault) ?? 0
         )
+        let safeInitialQuantity = context.initialQuantity.isFinite ? context.initialQuantity : 1.0
+        self._quantity = State(initialValue: min(50.0, max(0.05, safeInitialQuantity)))
     }
 
     private var isComposerMode: Bool {
@@ -118,25 +129,41 @@ public struct ServingSheetView: View {
                     }
 
                     NNCard(padding: .md) {
-                        HStack(spacing: NNSpacing.s3) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Quantity")
-                                    .font(NNFont.sans(size: 16, weight: .medium, relativeTo: .callout))
-                                    .foregroundStyle(NNColor.textPrimary)
+                        VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                            HStack(spacing: NNSpacing.s3) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Quantity")
+                                        .font(NNFont.sans(size: 16, weight: .medium, relativeTo: .callout))
+                                        .foregroundStyle(NNColor.textPrimary)
 
-                                Text(NNFormatting.grams(totalGrams))
-                                    .nnTextStyle(.numSm)
-                                    .foregroundStyle(NNColor.textSecondary)
+                                    Text(NNFormatting.grams(totalGrams))
+                                        .nnTextStyle(.numSm)
+                                        .foregroundStyle(NNColor.textSecondary)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                NNStepper(
+                                    value: $quantity,
+                                    step: 0.25,
+                                    in: 0.05...50.0,
+                                    label: "Quantity"
+                                )
                             }
 
-                            Spacer(minLength: 8)
-
-                            NNStepper(
-                                value: $quantity,
-                                step: 0.25,
-                                in: 0.25...20.0,
-                                label: "Quantity"
-                            )
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: NNSpacing.s2) {
+                                    ForEach(Self.quickQuantities, id: \.value) { preset in
+                                        NNChip(
+                                            preset.label,
+                                            selected: abs(quantity - preset.value) < 0.005,
+                                            size: .sm
+                                        ) {
+                                            quantity = preset.value
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -155,6 +182,7 @@ public struct ServingSheetView: View {
                 .padding(.top, NNSpacing.s2)
                 .padding(.bottom, NNSpacing.s5)
             }
+            .scrollDismissesKeyboard(.interactively)
 
             VStack(spacing: 0) {
                 NNButton(

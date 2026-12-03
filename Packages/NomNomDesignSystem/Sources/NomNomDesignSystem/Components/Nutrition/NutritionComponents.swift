@@ -789,9 +789,11 @@ public struct NNMealRow: View {
 ///
 /// - Shows a honey `"Check"` badge (NO percentages) when `confidence < threshold` (`0.76`).
 /// - Collapsed displays the `1×` pill (`accentSoft` / `accentText` when modified from `1`).
-/// - Expanded reveals the 6 portion multiplier pills `[0.5, 0.75, 1, 1.25, 1.5, 2]` + Swap and Remove actions.
+/// - Expanded reveals 4 quick-pick portion multiplier pills `[0.5, 1, 1.5, 2]`, an inline editable
+///   custom portion stepper (`0.05×...20×`), and optional Swap / Remove actions.
 public struct NNFoodItemRow: View {
-    public static let defaultPortions: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    public static let defaultPortions: [Double] = [0.5, 1.0, 1.5, 2.0]
+    internal static let customPortionRange: ClosedRange<Double> = 0.05...20.0
 
     public let name: String
     public let serving: String
@@ -847,6 +849,10 @@ public struct NNFoodItemRow: View {
         abs(multiplier - 1.0) > 0.001
     }
 
+    internal var matchedPresetPortion: Double? {
+        Self.defaultPortions.first(where: { abs($0 - multiplier) < 0.001 })
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             if showSeparator {
@@ -884,6 +890,8 @@ public struct NNFoodItemRow: View {
                     Text(NNFormatting.multiplier(multiplier))
                         .font(NNFont.mono(size: 12, weight: .medium, relativeTo: .caption))
                         .foregroundStyle(isChanged ? NNColor.accentText : NNColor.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 8)
                         .frame(height: 24)
                         .background(isChanged ? NNColor.accentSoft : NNColor.fill1, in: Capsule())
@@ -906,28 +914,52 @@ public struct NNFoodItemRow: View {
             .buttonStyle(.plain)
 
             if expanded {
-                VStack(alignment: .leading, spacing: 8) {
+                let multiplierBinding = Binding<Double>(
+                    get: { multiplier },
+                    set: { onMultiplier($0) }
+                )
+                let presetSelection = Binding<Double>(
+                    get: { matchedPresetPortion ?? multiplier },
+                    set: { onMultiplier($0) }
+                )
+
+                VStack(alignment: .leading, spacing: 10) {
                     NNSegmentedControl(
                         options: Self.defaultPortions.map { value in
                             NNSegmentOption(value: value, label: NNFormatting.multiplier(value))
                         },
-                        selection: Binding(
-                            get: { multiplier },
-                            set: { onMultiplier($0) }
-                        ),
+                        selection: presetSelection,
                         size: .sm,
                         numeric: true
                     )
 
-                    HStack(spacing: 4) {
-                        if let onSwap {
-                            NNButton("Swap", variant: .ghost, size: .sm, icon: .swap, action: onSwap)
-                        }
-                        if let onRemove {
-                            NNButton("Remove", variant: .ghost, size: .sm, icon: .trash, action: onRemove)
-                        }
+                    HStack(spacing: NNSpacing.s2) {
+                        Text("Custom portion")
+                            .nnTextStyle(.footnote)
+                            .foregroundStyle(NNColor.textSecondary)
+
+                        Spacer(minLength: NNSpacing.s2)
+
+                        NNStepper(
+                            value: multiplierBinding,
+                            step: 0.25,
+                            in: Self.customPortionRange,
+                            label: "Portion multiplier",
+                            suffix: "\u{00D7}"
+                        )
                     }
-                    .padding(.leading, -8)
+
+                    if onSwap != nil || onRemove != nil {
+                        HStack(spacing: 4) {
+                            if let onSwap {
+                                NNButton("Swap", variant: .ghost, size: .sm, icon: .swap, action: onSwap)
+                            }
+                            if let onRemove {
+                                NNButton("Remove", variant: .ghost, size: .sm, icon: .trash, action: onRemove)
+                            }
+                        }
+                        .padding(.leading, -8)
+                    }
                 }
                 .padding(.horizontal, NNSpacing.s4)
                 .padding(.bottom, 14)

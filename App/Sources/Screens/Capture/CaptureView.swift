@@ -13,6 +13,7 @@ public struct CaptureView: View {
     private let store: NomNomAppStore
     private let initialMode: CaptureMode
     private let editingMeal: Meal?
+    private let focusAddItemOnAppear: Bool
     private let originalPhotoIds: [UUID]
     private let enteredAt: Date
     private let onClose: () -> Void
@@ -30,6 +31,7 @@ public struct CaptureView: View {
     @State private var snackPeriod: SnackPeriod
     @State private var notes: String
     @State private var photos: [MealPhotoAttachment]
+    @State private var analyzedPhotoIds: Set<UUID>
     @State private var attachedBarcodes: [FoodItem]
     @State private var aiUsedBarcodeIds: Set<UUID> = []
     @State private var items: [ReviewItemDraft]
@@ -62,6 +64,7 @@ public struct CaptureView: View {
     @State private var activeComposerSheet: ComposerSheet?
     @State private var pendingSheet: ComposerSheet?
     @State private var hasHandledInitialMode: Bool = false
+    @State private var hasHandledFocusAddItem: Bool = false
 
     // Save state
     @State private var isSaving: Bool = false
@@ -75,6 +78,7 @@ public struct CaptureView: View {
         store: NomNomAppStore,
         initialMode: CaptureMode = .manual,
         editingMeal: Meal? = nil,
+        focusAddItemOnAppear: Bool = false,
         onClose: @escaping () -> Void,
         onOpenReview: @escaping (ReviewDraft) -> Void,
         onSelectFood: @escaping (ServingSelectionContext) -> Void,
@@ -84,6 +88,7 @@ public struct CaptureView: View {
         self.store = store
         self.initialMode = initialMode
         self.editingMeal = editingMeal
+        self.focusAddItemOnAppear = focusAddItemOnAppear
         self.onClose = onClose
         self.onOpenReview = onOpenReview
         self.onSelectFood = onSelectFood
@@ -131,6 +136,11 @@ public struct CaptureView: View {
             self._snackPeriod = State(initialValue: editingSnackPeriod)
             self._notes = State(initialValue: draft.notes ?? "")
             self._photos = State(initialValue: draft.photos)
+            self._analyzedPhotoIds = State(
+                initialValue: (editingMeal.aiStatus != .pending && !draft.items.isEmpty)
+                    ? Set(draft.photos.map(\.id))
+                    : []
+            )
             self._items = State(initialValue: draft.items)
             self._sauces = State(initialValue: draft.sauces)
             self._usedPhotoAI = State(initialValue: editingMeal.captureMethod == .photoAI)
@@ -157,6 +167,7 @@ public struct CaptureView: View {
             self._snackPeriod = State(initialValue: SnackPeriod.defaultForCurrentTime(now))
             self._notes = State(initialValue: "")
             self._photos = State(initialValue: [])
+            self._analyzedPhotoIds = State(initialValue: [])
             self._items = State(initialValue: [])
             self._sauces = State(initialValue: [])
             self._usedPhotoAI = State(initialValue: false)
@@ -170,8 +181,29 @@ public struct CaptureView: View {
 
     // MARK: - Computed State
 
+    nonisolated internal static func photosForAIEstimate(
+        allPhotos: [MealPhotoAttachment],
+        analyzedPhotoIds: Set<UUID>,
+        isIncrementalAdd: Bool
+    ) -> [MealPhotoAttachment] {
+        guard isIncrementalAdd else { return allPhotos }
+        return allPhotos.filter { !analyzedPhotoIds.contains($0.id) }
+    }
+
     private var isEditing: Bool {
         editingMeal != nil
+    }
+
+    private var isIncrementalAddMode: Bool {
+        isEditing && !items.isEmpty
+    }
+
+    private var unanalyzedPhotos: [MealPhotoAttachment] {
+        Self.photosForAIEstimate(
+            allPhotos: photos,
+            analyzedPhotoIds: analyzedPhotoIds,
+            isIncrementalAdd: true
+        )
     }
 
     private var resolvedEatenAt: Date {
@@ -204,6 +236,10 @@ public struct CaptureView: View {
 
     private var trimmedDescription: String {
         mealDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var parsedSearchQuery: ParsedServingQuery {
+        ServingQueryParser.parse(trimmedDescription)
     }
 
     private var trimmedNotes: String {
@@ -240,7 +276,12 @@ public struct CaptureView: View {
     }
 
     private var canEstimateWithAI: Bool {
-        !trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty
+        if isIncrementalAddMode {
+            return !trimmedDescription.isEmpty
+                || !unanalyzedPhotos.isEmpty
+                || !pendingFallbackBarcodes.isEmpty
+        }
+        return !trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty
     }
 
     private var shouldQueueBackgroundAIOnCreate: Bool {
@@ -290,6 +331,44 @@ public struct CaptureView: View {
                 let tail = signals.last ?? ""
                 return "AI will combine \(head), and \(tail) in the background after you log."
             }
+        }
+
+        if isIncrementalAddMode {
+            guard canEstimateWithAI else { return nil }
+            let newPhotos = unanalyzedPhotos
+            let newBarcodes = pendingFallbackBarcodes
+
+            if newPhotos.isEmpty && newBarcodes.isEmpty {
+                return "Add with AI will estimate and append only your new item(s) without replacing existing items."
+            }
+
+            var signals: [String] = []
+            if !trimmedDescription.isEmpty {
+                signals.append("your description")
+            }
+            if !newPhotos.isEmpty {
+                signals.append(newPhotos.count == 1 ? "1 new photo" : "\(newPhotos.count) new photos")
+            }
+            if !newBarcodes.isEmpty {
+                signals.append(
+                    newBarcodes.count == 1
+                        ? "1 new barcode"
+                        : "\(newBarcodes.count) new barcodes"
+                )
+            }
+
+            let signalPhrase: String
+            switch signals.count {
+            case 1:
+                signalPhrase = signals[0]
+            case 2:
+                signalPhrase = "\(signals[0]) and \(signals[1])"
+            default:
+                let head = signals.dropLast().joined(separator: ", ")
+                let tail = signals.last ?? ""
+                signalPhrase = "\(head), and \(tail)"
+            }
+            return "Add with AI will use \(signalPhrase) to estimate and append only your new item(s) without replacing existing items."
         }
 
         guard !photos.isEmpty || !attachedBarcodes.isEmpty else { return nil }
@@ -466,6 +545,7 @@ public struct CaptureView: View {
         }
         .task {
             await handleInitialModeIfNeeded()
+            await handleFocusAddItemIfNeeded()
         }
         .task(id: mealDescription) {
             await performDebouncedSearch(query: mealDescription)
@@ -754,11 +834,24 @@ public struct CaptureView: View {
     private var searchAndDescribeCard: some View {
         let shouldShowCatalog = (!trimmedDescription.isEmpty || isDescriptionFocused) && !voiceController.isRecording
         let visibleResults = Array(searchResults.prefix(trimmedDescription.isEmpty ? 5 : 6))
+        let searchPrompt = isIncrementalAddMode
+            ? "Search foods or describe an item to add"
+            : "Search foods or describe your meal"
+        let hasPendingMedia = isIncrementalAddMode
+            ? (!unanalyzedPhotos.isEmpty || !pendingFallbackBarcodes.isEmpty)
+            : (!photos.isEmpty || !attachedBarcodes.isEmpty)
+        let aiButtonTitle: String = if isIncrementalAddMode {
+            isEstimatingAI ? "Adding\u{2026}" : "Add with AI"
+        } else {
+            isEstimatingAI ? "Estimating\u{2026}" : "Re-estimate with AI"
+        }
+        let parsedQuery = parsedSearchQuery
+        let previewQuantity = parsedQuery.quantity ?? 1.0
 
         return NNCard(padding: .md) {
             VStack(alignment: .leading, spacing: NNSpacing.s3) {
                 HStack(alignment: .center, spacing: NNSpacing.s2) {
-                    Text("Search or describe meal")
+                    Text(isIncrementalAddMode ? "Add another item" : "Search or describe meal")
                         .nnOverlineStyle()
                     Spacer(minLength: 8)
                     if isSearchingFoods {
@@ -788,7 +881,7 @@ public struct CaptureView: View {
                     TextField(
                         "",
                         text: $mealDescription,
-                        prompt: Text("Search foods or describe your meal").foregroundStyle(NNColor.textTertiary),
+                        prompt: Text(searchPrompt).foregroundStyle(NNColor.textTertiary),
                         axis: .vertical
                     )
                     .nnTextStyle(.body)
@@ -796,7 +889,7 @@ public struct CaptureView: View {
                     .lineLimit(1...4)
                     .textFieldStyle(.plain)
                     .focused($isDescriptionFocused)
-                    .accessibilityLabel("Search foods or describe your meal")
+                    .accessibilityLabel(searchPrompt)
 
                     if !mealDescription.isEmpty {
                         Button {
@@ -843,14 +936,17 @@ public struct CaptureView: View {
 
                 if trimmedDescription.isEmpty
                     && !isDescriptionFocused
-                    && photos.isEmpty
-                    && attachedBarcodes.isEmpty
+                    && !hasPendingMedia
                     && !voiceController.isRecording
                 {
-                    Text("e.g. 2 eggs, toast with butter, iced latte")
-                        .nnTextStyle(.caption)
-                        .foregroundStyle(NNColor.textTertiary)
-                        .padding(.horizontal, 2)
+                    Text(
+                        isIncrementalAddMode
+                            ? "e.g. 1 fried egg, half avocado, side salad"
+                            : "e.g. 2 eggs, toast with butter, iced latte"
+                    )
+                    .nnTextStyle(.caption)
+                    .foregroundStyle(NNColor.textTertiary)
+                    .padding(.horizontal, 2)
                 }
 
                 quickAttachControls
@@ -880,7 +976,7 @@ public struct CaptureView: View {
                         }
 
                         NNButton(
-                            isEstimatingAI ? "Estimating\u{2026}" : "Re-estimate with AI",
+                            aiButtonTitle,
                             variant: .secondary,
                             size: .sm,
                             icon: .sparkle,
@@ -914,7 +1010,7 @@ public struct CaptureView: View {
                     NNBanner(
                         tone: .info,
                         icon: .info,
-                        title: "Couldn't estimate meal",
+                        title: isIncrementalAddMode ? "Couldn't add item" : "Couldn't estimate meal",
                         message: aiErrorMessage
                     )
                 } else if isEditing && store.isOffline && !photos.isEmpty && items.isEmpty && attachedBarcodes.isEmpty {
@@ -955,10 +1051,18 @@ public struct CaptureView: View {
                             VStack(spacing: 0) {
                                 ForEach(Array(visibleResults.enumerated()), id: \.element.id) { index, food in
                                     let serving = defaultServing(for: food)
-                                    let servingKcal = food.nutrition(for: serving, quantity: 1.0).caloriesKcal
+                                    let servingKcal = food.nutrition(for: serving, quantity: previewQuantity).caloriesKcal
+                                    let servingSubtitle: String = if let parsedQuantity = parsedQuery.quantity {
+                                        NNFormatting.metadataLine(
+                                            food.brand,
+                                            "\(NNFormatting.multiplier(parsedQuantity)) \(serving.label)"
+                                        )
+                                    } else {
+                                        NNFormatting.metadataLine(food.brand, serving.label)
+                                    }
                                     NNListRow(
                                         title: food.name,
-                                        subtitle: NNFormatting.metadataLine(food.brand, serving.label),
+                                        subtitle: servingSubtitle,
                                         value: NNFormatting.kcalWithUnit(servingKcal),
                                         monospacedValue: true,
                                         chevron: true,
@@ -971,7 +1075,8 @@ public struct CaptureView: View {
                                                     foodItem: food,
                                                     mealType: mealType,
                                                     captureMethod: .manualDB,
-                                                    eatenAt: resolvedEatenAt
+                                                    eatenAt: resolvedEatenAt,
+                                                    initialQuantity: previewQuantity
                                                 )
                                             )
                                         }
@@ -1284,7 +1389,7 @@ public struct CaptureView: View {
         VStack(alignment: .leading, spacing: NNSpacing.s2) {
             HStack(spacing: NNSpacing.s2) {
                 NNIconView(.sparkle, size: 15, weight: .fill, color: NNColor.accentText)
-                Text("Estimating meal")
+                Text(isIncrementalAddMode ? "Estimating new item\u{2026}" : "Estimating meal")
                     .nnTextStyle(.subhead)
                     .foregroundStyle(NNColor.textPrimary)
             }
@@ -1455,7 +1560,7 @@ public struct CaptureView: View {
                                 )
 
                                 if expandedItemID == item.id {
-                                    HStack(spacing: NNSpacing.s2) {
+                                    HStack(spacing: 4) {
                                         NNButton("Edit", variant: .ghost, size: .sm, icon: .manual) {
                                             voiceController.stop()
                                             activeComposerSheet = .editItem(item)
@@ -1471,9 +1576,8 @@ public struct CaptureView: View {
                                             size: .sm
                                         )
                                     }
-                                    .padding(.horizontal, NNSpacing.s4)
-                                    .padding(.leading, -8)
-                                    .padding(.top, -10)
+                                    .padding(.leading, NNSpacing.s4 - 8)
+                                    .padding(.trailing, NNSpacing.s4)
                                     .padding(.bottom, 12)
                                     .transition(.opacity)
                                 }
@@ -1578,6 +1682,11 @@ public struct CaptureView: View {
     // MARK: - Bottom Save Bar
 
     private var emptyCatalogHintText: String {
+        if isIncrementalAddMode {
+            return trimmedDescription.isEmpty
+                ? "No saved foods yet. Tap Custom item or Add with AI above."
+                : "No catalog match. Tap Add with AI or Custom item above."
+        }
         if isEditing {
             return trimmedDescription.isEmpty
                 ? "No saved foods yet. Tap Custom item or Re-estimate with AI above."
@@ -1688,6 +1797,7 @@ public struct CaptureView: View {
                     if attachedBarcodes.contains(where: { $0.id == context.foodItem.id }) {
                         removeAttachedBarcode(id: context.foodItem.id)
                     }
+                    mealDescription = ""
                     activeComposerSheet = nil
                 }
             )
@@ -1766,6 +1876,18 @@ public struct CaptureView: View {
         }
     }
 
+    private func handleFocusAddItemIfNeeded() async {
+        guard focusAddItemOnAppear, !hasHandledFocusAddItem else { return }
+        hasHandledFocusAddItem = true
+        try? await Task.sleep(for: .milliseconds(350))
+        guard !Task.isCancelled,
+              !voiceController.isRecording,
+              activeCaptureModal == nil,
+              activeComposerSheet == nil
+        else { return }
+        isDescriptionFocused = true
+    }
+
     private func drainPendingSheet() {
         guard activeCaptureModal == nil, activeComposerSheet == nil, let next = pendingSheet else {
             return
@@ -1783,11 +1905,6 @@ public struct CaptureView: View {
             barcodeItemIds.insert(draftItem.id)
         } else if captureMethod == .labelOCR {
             labelItemIds.insert(draftItem.id)
-        } else {
-            // Clear short single-food search query after selecting from catalog, while preserving longer meal descriptions.
-            if !mealDescription.contains(","), !mealDescription.contains("\n"), trimmedDescription.count <= 32 {
-                mealDescription = ""
-            }
         }
     }
 
@@ -1999,11 +2116,13 @@ public struct CaptureView: View {
         withAnimation(reduceMotion ? nil : NNMotion.easeStandard(duration: NNMotion.durBase)) {
             photos.removeAll { $0.id == id }
             newlyCapturedPhotoIds.remove(id)
+            analyzedPhotoIds.remove(id)
         }
     }
 
     private func performDebouncedSearch(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed = ServingQueryParser.parse(trimmed)
         if !trimmed.isEmpty {
             try? await Task.sleep(for: .milliseconds(220))
             guard !Task.isCancelled else { return }
@@ -2013,7 +2132,7 @@ public struct CaptureView: View {
         defer { isSearchingFoods = false }
 
         do {
-            let matches = try await store.searchFoods(trimmed)
+            let matches = try await store.searchFoods(parsed.searchQuery)
             guard !Task.isCancelled else { return }
             searchResults = matches
         } catch {
@@ -2050,7 +2169,7 @@ public struct CaptureView: View {
         return fields.joined(separator: ", ")
     }
 
-    private func buildCombinedAIContext() -> String {
+    private func buildCombinedAIContext(incrementalAdd: Bool = false) -> String {
         var parts: [String] = []
 
         let mealCategoryText: String
@@ -2065,16 +2184,21 @@ public struct CaptureView: View {
         parts.append("Meal category: \(mealCategoryText)")
 
         if !trimmedDescription.isEmpty {
-            parts.append("Meal description: \(trimmedDescription)")
+            if incrementalAdd {
+                parts.append("New item(s) to add: \(trimmedDescription)")
+            } else {
+                parts.append("Meal description: \(trimmedDescription)")
+            }
         }
 
-        if !trimmedNotes.isEmpty {
+        if !incrementalAdd, !trimmedNotes.isEmpty {
             parts.append("Notes: \(trimmedNotes)")
         }
 
-        if !attachedBarcodes.isEmpty {
+        let barcodesToInclude = incrementalAdd ? pendingFallbackBarcodes : attachedBarcodes
+        if !barcodesToInclude.isEmpty {
             var barcodeLines: [String] = ["Scanned barcode products (verified nutrition facts):"]
-            for food in attachedBarcodes {
+            for food in barcodesToInclude {
                 var headerParts: [String] = [food.name]
                 if let brand = food.brand?.trimmingCharacters(in: .whitespacesAndNewlines), !brand.isEmpty {
                     headerParts.append("brand: \(brand)")
@@ -2095,9 +2219,15 @@ public struct CaptureView: View {
             parts.append(barcodeLines.joined(separator: "\n"))
         }
 
-        parts.append(
-            "Use the user's description, all attached photo(s), and the verified nutrition facts of the scanned barcode product(s) TOGETHER to identify the meal and estimate realistic serving sizes. When a food matches a scanned barcode product, calculate its nutrition directly from that product's verified values scaled to the portion shown in the photo(s) or described by the user."
-        )
+        if incrementalAdd {
+            parts.append(
+                "The user is ADDING new item(s) to an already-logged meal. Estimate ONLY the newly described item(s), newly attached photo(s), or newly scanned barcode(s) — do NOT repeat or re-estimate the already-logged items."
+            )
+        } else {
+            parts.append(
+                "Use the user's description, all attached photo(s), and the verified nutrition facts of the scanned barcode product(s) TOGETHER to identify the meal and estimate realistic serving sizes. When a food matches a scanned barcode product, calculate its nutrition directly from that product's verified values scaled to the portion shown in the photo(s) or described by the user."
+            )
+        }
 
         if !items.isEmpty {
             let existingSummary = items.map { item -> String in
@@ -2127,17 +2257,25 @@ public struct CaptureView: View {
         isEstimatingAI = true
         defer { isEstimatingAI = false }
 
-        let combinedContext = buildCombinedAIContext()
-        let barcodeIdsIncluded = attachedBarcodes.map(\.id)
+        let incrementalAdd = isIncrementalAddMode
+        let photosToSend = Self.photosForAIEstimate(
+            allPhotos: photos,
+            analyzedPhotoIds: analyzedPhotoIds,
+            isIncrementalAdd: incrementalAdd
+        )
+        let barcodesToInclude = incrementalAdd ? pendingFallbackBarcodes : attachedBarcodes
+        let barcodeIdsIncluded = barcodesToInclude.map(\.id)
+        let combinedContext = buildCombinedAIContext(incrementalAdd: incrementalAdd)
 
         do {
             let response: AnalyzeMealResponse
-            if !photos.isEmpty {
+            if !photosToSend.isEmpty {
                 response = try await store.analyzePhotos(
-                    jpegs: photos.map(\.jpegData),
+                    jpegs: photosToSend.map(\.jpegData),
                     hint: combinedContext,
                     mealTypeHint: mealType
                 )
+                analyzedPhotoIds.formUnion(photosToSend.map(\.id))
                 usedPhotoAI = true
             } else {
                 response = try await store.estimateTextMeal(
@@ -2150,7 +2288,7 @@ public struct CaptureView: View {
             let mergedDraft = ReviewDraft.from(
                 response: response,
                 photos: photos,
-                captureMethod: !photos.isEmpty ? .photoAI : .manualAI,
+                captureMethod: !photosToSend.isEmpty ? .photoAI : .manualAI,
                 mealType: mealType,
                 eatenAt: resolvedEatenAt,
                 hint: combinedContext,
@@ -2182,11 +2320,15 @@ public struct CaptureView: View {
                 title = suggested
             }
 
+            if incrementalAdd {
+                mealDescription = ""
+            }
+
             let newlyAdded = items.filter { !previousIds.contains($0.id) }
             if let needsCheckItem = newlyAdded.first(where: \.needsCheck) {
                 expandedItemID = needsCheckItem.id
-            } else if expandedItemID == nil {
-                expandedItemID = newlyAdded.first?.id
+            } else if let firstNew = newlyAdded.first, expandedItemID == nil || incrementalAdd {
+                expandedItemID = firstNew.id
             }
         } catch {
             aiErrorMessage = error.localizedDescription

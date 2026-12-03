@@ -13,6 +13,7 @@ public struct MealDetailView: View {
     public let isAnalyzingExternally: Bool
     public let onClose: () -> Void
     public let onEdit: (Meal) -> Void
+    public let onAddItem: ((Meal) -> Void)?
     public let onDeleted: () -> Void
     public let onLogAgain: (Meal) -> Void
     public let onSavedRecipe: (Recipe) -> Void
@@ -40,6 +41,7 @@ public struct MealDetailView: View {
         isAnalyzingExternally: Bool = false,
         onClose: @escaping () -> Void,
         onEdit: @escaping (Meal) -> Void = { _ in },
+        onAddItem: ((Meal) -> Void)? = nil,
         onDeleted: @escaping () -> Void,
         onLogAgain: @escaping (Meal) -> Void = { _ in },
         onSavedRecipe: @escaping (Recipe) -> Void = { _ in }
@@ -51,6 +53,7 @@ public struct MealDetailView: View {
         self.isAnalyzingExternally = isAnalyzingExternally
         self.onClose = onClose
         self.onEdit = onEdit
+        self.onAddItem = onAddItem
         self.onDeleted = onDeleted
         self.onLogAgain = onLogAgain
         self.onSavedRecipe = onSavedRecipe
@@ -455,13 +458,15 @@ public struct MealDetailView: View {
 
     private var itemsBreakdownSection: some View {
         VStack(alignment: .leading, spacing: NNSpacing.s2) {
-            HStack {
-                Text("Items")
+            HStack(alignment: .center, spacing: NNSpacing.s2) {
+                Text(currentMeal.items.isEmpty ? "Items" : "Items \u{00B7} \(currentMeal.items.count)")
                     .nnOverlineStyle()
-                Spacer()
-                if !currentMeal.items.isEmpty {
-                    Text("\(currentMeal.items.count)")
-                        .nnOverlineStyle()
+                Spacer(minLength: NNSpacing.s2)
+                if !isPending, let onAddItem {
+                    NNButton("Add item", variant: .secondary, size: .sm, icon: .plus) {
+                        onAddItem(currentMeal)
+                    }
+                    .disabled(isDeleting || activelyAnalyzing)
                 }
             }
             .padding(.horizontal, NNSpacing.s1)

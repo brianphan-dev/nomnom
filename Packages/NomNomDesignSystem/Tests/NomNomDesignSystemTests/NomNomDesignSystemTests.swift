@@ -276,7 +276,7 @@ struct NomNomDesignSystemTests {
         #expect(NNMotion.durBase == 0.22)
         #expect(NNMotion.durSheet == 0.42)
         #expect(NNMotion.pressScale == 0.97)
-        #expect(NNFoodItemRow.defaultPortions == [0.5, 0.75, 1.0, 1.25, 1.5, 2.0])
+        #expect(NNFoodItemRow.defaultPortions == [0.5, 1.0, 1.5, 2.0])
 
         // Smoke-instantiate all component families to validate public API signatures
         _ = NNButton("Save 697 kcal to diary", variant: .accent, size: .lg, fullWidth: true) {}
@@ -288,6 +288,8 @@ struct NomNomDesignSystemTests {
         _ = NNCheckbox(isChecked: .constant(false), label: "Olive oil", description: "2 tsp", trailing: "+80", dimUnchecked: true)
         _ = NNSwitch(isOn: .constant(true), label: "Apple Health")
         _ = NNStepper(value: .constant(1.5))
+        _ = NNStepper(value: .constant(0.75), step: 0.25, in: 0.05...20.0, label: "Portion multiplier", suffix: "\u{00D7}")
+        _ = NNStepper(value: .constant(2100), step: 50, in: 1000...5000, label: "Calories") { NNFormatting.kcal($0) }
         _ = NNSegmentedControl(
             options: [NNSegmentOption(value: 1, label: "Photo AI", icon: .sparkle), NNSegmentOption(value: 2, label: "Barcode", icon: .barcode)],
             selection: .constant(1),
@@ -1212,5 +1214,246 @@ struct NomNomDesignSystemTests {
                 #expect(!scalar.properties.isEmojiPresentation, "Copy must never include emoji: \(text)")
             }
         }
+    }
+
+    // MARK: - Portion Number Parsing, Editable NNStepper & NNFoodItemRow
+
+    @Test("NNFormatting.parsePortionNumber parses decimals, commas, fractions, Unicode fractions, and suffixes cleanly")
+    func parsePortionNumberValidAndInvalidInputs() {
+        func expectClose(
+            _ raw: String,
+            expected: Double,
+            tolerance: Double = 0.0001,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) {
+            let parsed = NNFormatting.parsePortionNumber(raw)
+            #expect(parsed != nil, "Expected '\(raw)' to parse to \(expected)", sourceLocation: sourceLocation)
+            if let parsed {
+                #expect(
+                    abs(parsed - expected) < tolerance,
+                    "Expected '\(raw)' -> \(expected), got \(parsed)",
+                    sourceLocation: sourceLocation
+                )
+            }
+        }
+
+        // Integers and decimals with "."
+        expectClose("1", expected: 1.0)
+        expectClose("3", expected: 3.0)
+        expectClose(" 20 ", expected: 20.0)
+        expectClose("0.5", expected: 0.5)
+        expectClose(".75", expected: 0.75)
+        expectClose("1.25", expected: 1.25)
+        expectClose("1.33", expected: 1.33)
+        expectClose("0.05", expected: 0.05)
+        expectClose("2.", expected: 2.0)
+
+        // Decimals with ","
+        expectClose("2,5", expected: 2.5)
+        expectClose("0,75", expected: 0.75)
+        expectClose(",5", expected: 0.5)
+        expectClose("1,25", expected: 1.25)
+
+        // Optional trailing x / X / ×
+        expectClose("0.5×", expected: 0.5)
+        expectClose("1.5x", expected: 1.5)
+        expectClose("2X", expected: 2.0)
+        expectClose("1.25 ×", expected: 1.25)
+        expectClose("2,5×", expected: 2.5)
+        expectClose("1/2×", expected: 0.5)
+        expectClose("1 1/2x", expected: 1.5)
+        expectClose("½×", expected: 0.5)
+        expectClose("1½×", expected: 1.5)
+
+        // Simple fractions (ASCII and Unicode fraction slash)
+        expectClose("1/2", expected: 0.5)
+        expectClose("1/3", expected: 1.0 / 3.0)
+        expectClose("2/3", expected: 2.0 / 3.0)
+        expectClose("1/4", expected: 0.25)
+        expectClose("3/4", expected: 0.75)
+        expectClose(" 3 / 4 ", expected: 0.75)
+        expectClose("5/2", expected: 2.5)
+        expectClose("1\u{2044}2", expected: 0.5)
+
+        // Mixed fractions
+        expectClose("1 1/2", expected: 1.5)
+        expectClose("2 3/4", expected: 2.75)
+        expectClose("1 1/3", expected: 1.0 + (1.0 / 3.0))
+        expectClose("1  2/3", expected: 1.0 + (2.0 / 3.0))
+        expectClose("0 1/2", expected: 0.5)
+
+        // Unicode vulgar fractions (standalone and mixed)
+        expectClose("½", expected: 0.5)
+        expectClose("¼", expected: 0.25)
+        expectClose("¾", expected: 0.75)
+        expectClose("⅓", expected: 1.0 / 3.0)
+        expectClose("⅔", expected: 2.0 / 3.0)
+        expectClose("⅛", expected: 0.125)
+        expectClose("⅜", expected: 0.375)
+        expectClose("⅝", expected: 0.625)
+        expectClose("⅞", expected: 0.875)
+        expectClose("1½", expected: 1.5)
+        expectClose("2 ¼", expected: 2.25)
+        expectClose("3¾", expected: 3.75)
+
+        // Invalid inputs: empty, <= 0, division by zero, NaN/Inf, malformed
+        let invalidInputs = [
+            "",
+            "   ",
+            "\n\t",
+            "0",
+            "0.0",
+            "0,0",
+            "-1",
+            "-0.5",
+            "-1/2",
+            "-½",
+            "-1 1/2",
+            "x",
+            "×",
+            "0×",
+            "1/0",
+            "0/0",
+            "1 1/0",
+            "3/0.0",
+            "0/2",
+            "1 0/2",
+            "1/2/3",
+            "/2",
+            "1/",
+            "1 2 3/4",
+            "1.5 1/2",
+            "abc",
+            "nan",
+            "NaN",
+            "inf",
+            "Infinity",
+            "+inf",
+            "1e5",
+            "1e309",
+            "0x10",
+            "1xx",
+            "1.2.3",
+            "1,2,3",
+            "1.2,3",
+            ".",
+            ",",
+            "½½",
+            "1.5½",
+            "a½",
+            "1 2",
+            "1" + String(repeating: "0", count: 400),
+        ]
+        for raw in invalidInputs {
+            #expect(NNFormatting.parsePortionNumber(raw) == nil, "Expected '\(raw)' to be rejected")
+        }
+    }
+
+    @Test("NNStepper direct typing resolves, clamps, and reverts cleanly and NNFoodItemRow uses 4 spacious presets")
+    @MainActor
+    func editableStepperAndFoodItemRowCustomPortions() {
+        let portionRange = NNFoodItemRow.customPortionRange
+        #expect(portionRange == 0.05...20.0)
+
+        // Live typing updates only when positive and already within range
+        #expect(NNStepper.resolveLiveValue(from: "0.75", in: portionRange) == 0.75)
+        #expect(NNStepper.resolveLiveValue(from: "1/2", in: portionRange) == 0.5)
+        #expect(NNStepper.resolveLiveValue(from: "1/3", in: portionRange) == 0.33)
+        #expect(NNStepper.resolveLiveValue(from: "2/3", in: portionRange) == 0.67)
+        #expect(NNStepper.resolveLiveValue(from: "1 1/2", in: portionRange) == 1.5)
+        #expect(NNStepper.resolveLiveValue(from: "2,5", in: portionRange) == 2.5)
+        #expect(NNStepper.resolveLiveValue(from: "1½", in: portionRange) == 1.5)
+        #expect(NNStepper.resolveLiveValue(from: "0.01", in: portionRange) == nil)
+        #expect(NNStepper.resolveLiveValue(from: "25", in: portionRange) == nil)
+        #expect(NNStepper.resolveLiveValue(from: "", in: portionRange) == nil)
+        #expect(NNStepper.resolveLiveValue(from: "0", in: portionRange) == nil)
+        #expect(NNStepper.resolveLiveValue(from: "0.", in: portionRange) == nil)
+
+        // Commit clamps valid positive values into range and returns nil for invalid/empty (to revert)
+        #expect(NNStepper.resolveCommittedValue(from: "0.01", in: portionRange) == 0.05)
+        #expect(NNStepper.resolveCommittedValue(from: "25", in: portionRange) == 20.0)
+        #expect(NNStepper.resolveCommittedValue(from: "1.333", in: portionRange) == 1.33)
+        #expect(NNStepper.resolveCommittedValue(from: "3", in: portionRange) == 3.0)
+        #expect(NNStepper.resolveCommittedValue(from: "", in: portionRange) == nil)
+        #expect(NNStepper.resolveCommittedValue(from: "abc", in: portionRange) == nil)
+        #expect(NNStepper.resolveCommittedValue(from: "0", in: portionRange) == nil)
+
+        // Default formatting strips trailing zeros cleanly
+        #expect(NNStepper.defaultFormat(1.0) == "1")
+        #expect(NNStepper.defaultFormat(0.5) == "0.5")
+        #expect(NNStepper.defaultFormat(0.75) == "0.75")
+        #expect(NNStepper.defaultFormat(1.3) == "1.3")
+        #expect(NNStepper.defaultFormat(1.333) == "1.33")
+        #expect(NNStepper.defaultFormat(2.5) == "2.5")
+
+        // 4 spacious quick-pick presets never truncate on narrow 375pt Duo screens
+        #expect(NNFoodItemRow.defaultPortions == [0.5, 1.0, 1.5, 2.0])
+        let presetLabels = NNFoodItemRow.defaultPortions.map(NNFormatting.multiplier)
+        #expect(presetLabels == ["0.5×", "1×", "1.5×", "2×"])
+        for label in presetLabels {
+            #expect(label.count <= 4, "Quick-pick label '\(label)' should stay compact for narrow screens")
+            #expect(label.hasSuffix("\u{00D7}"))
+        }
+
+        // Custom multipliers format cleanly without truncation and don't highlight a mismatched preset
+        let customSamples: [(Double, String)] = [
+            (0.33, "0.33×"),
+            (0.6, "0.6×"),
+            (0.75, "0.75×"),
+            (1.25, "1.25×"),
+            (1.33, "1.33×"),
+            (2.5, "2.5×"),
+            (3.0, "3×"),
+        ]
+        for (multiplier, expectedLabel) in customSamples {
+            let formatted = NNFormatting.multiplier(multiplier)
+            #expect(formatted == expectedLabel)
+            #expect(!formatted.contains("x"))
+
+            let row = NNFoodItemRow(
+                name: "Grilled salmon fillet",
+                serving: "1 fillet (~170g)",
+                kcal: 360,
+                confidence: 0.92,
+                multiplier: multiplier,
+                onMultiplier: { _ in },
+                expanded: true,
+                onToggle: {},
+                onSwap: {},
+                onRemove: {}
+            )
+            #expect(row.matchedPresetPortion == nil)
+            _ = row.body
+        }
+
+        // Preset multipliers match their quick-pick option cleanly
+        for preset in NNFoodItemRow.defaultPortions {
+            let row = NNFoodItemRow(
+                name: "Steamed jasmine rice",
+                serving: "1 cup (~158g)",
+                kcal: 205,
+                multiplier: preset,
+                onMultiplier: { _ in },
+                expanded: true,
+                onToggle: {}
+            )
+            #expect(row.matchedPresetPortion == preset)
+            _ = row.body
+        }
+
+        // Stepper body renders cleanly with and without suffix
+        let plainStepper = NNStepper(value: .constant(1.5))
+        #expect(plainStepper.suffix == "")
+        _ = plainStepper.body
+
+        let portionStepper = NNStepper(
+            value: .constant(0.75),
+            step: 0.25,
+            in: portionRange,
+            label: "Portion multiplier",
+            suffix: "\u{00D7}"
+        )
+        #expect(portionStepper.suffix == "\u{00D7}")
+        _ = portionStepper.body
     }
 }

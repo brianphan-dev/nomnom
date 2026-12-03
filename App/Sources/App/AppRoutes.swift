@@ -32,19 +32,22 @@ public struct ServingSelectionContext: Identifiable, Sendable {
     public let mealType: MealType
     public let captureMethod: CaptureMethod
     public let eatenAt: Date
+    public let initialQuantity: Double
 
     public init(
         id: UUID = UUID(),
         foodItem: FoodItem,
         mealType: MealType = .defaultForCurrentTime(),
         captureMethod: CaptureMethod = .manualDB,
-        eatenAt: Date = Date()
+        eatenAt: Date = Date(),
+        initialQuantity: Double = 1.0
     ) {
         self.id = id
         self.foodItem = foodItem
         self.mealType = mealType
         self.captureMethod = captureMethod
         self.eatenAt = eatenAt
+        self.initialQuantity = initialQuantity
     }
 }
 

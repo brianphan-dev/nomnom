@@ -43,16 +43,156 @@ public enum NNFormatting {
 
     /// Formats a portion multiplier using the typographic multiplication sign `×` (e.g. `"1.5×"`, `"1×"`, `"0.75×"`).
     public static func multiplier(_ value: Double) -> String {
-        let rounded = (value * 100.0).rounded() / 100.0
-        let formatted: String
-        if rounded == rounded.rounded() {
-            formatted = String(Int(rounded))
-        } else if (rounded * 10.0).rounded() == rounded * 10.0 {
-            formatted = String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rounded)
-        } else {
-            formatted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+        "\(compactDecimal(value))\u{00D7}"
+    }
+
+    /// Parses a user-entered portion number, supporting decimals (`.` or `,`), optional trailing `x`/`×`,
+    /// simple and mixed fractions (`"1/2"`, `"1 1/2"`), and Unicode fractions (`"½"`, `"1½"`).
+    ///
+    /// Returns `nil` for `<= 0`, non-finite values, division by zero, or non-numeric strings.
+    public static func parsePortionNumber(_ raw: String) -> Double? {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        if let last = text.last, last == "x" || last == "X" || last == "\u{00D7}" {
+            text.removeLast()
+            text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return "\(formatted)\u{00D7}"
+        guard !text.isEmpty else { return nil }
+
+        // Unicode vulgar fractions (standalone e.g. "½" or mixed e.g. "1½", "2 ¼")
+        if let last = text.last, let fractionValue = unicodeFractions[last] {
+            let prefix = text.dropLast().trimmingCharacters(in: .whitespacesAndNewlines)
+            if prefix.isEmpty {
+                return fractionValue
+            }
+            guard let whole = parseWholeDigits(prefix) else { return nil }
+            let total = whole + fractionValue
+            return (total.isFinite && total > 0) ? total : nil
+        }
+
+        // Normalize Unicode fraction / division slashes to ASCII "/"
+        let normalizedSlashes = text
+            .replacingOccurrences(of: "\u{2044}", with: "/")
+            .replacingOccurrences(of: "\u{2215}", with: "/")
+
+        // Simple or mixed slash fractions (e.g. "1/2", "3/4", "1 1/2")
+        if normalizedSlashes.contains("/") {
+            let parts = normalizedSlashes.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+
+            let leftPart = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let rightPart = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !leftPart.isEmpty, !rightPart.isEmpty else { return nil }
+
+            guard let denominator = parseStrictDecimal(rightPart), denominator > 0 else {
+                return nil
+            }
+
+            let leftTokens = leftPart.split(whereSeparator: \.isWhitespace)
+            let total: Double
+            if leftTokens.count == 1 {
+                guard let numerator = parseStrictDecimal(String(leftTokens[0])), numerator > 0 else {
+                    return nil
+                }
+                total = numerator / denominator
+            } else if leftTokens.count == 2 {
+                guard let whole = parseWholeDigits(String(leftTokens[0])),
+                      let numerator = parseStrictDecimal(String(leftTokens[1])),
+                      numerator > 0
+                else {
+                    return nil
+                }
+                total = whole + (numerator / denominator)
+            } else {
+                return nil
+            }
+
+            return (total.isFinite && total > 0) ? total : nil
+        }
+
+        // Plain decimal with "." or ","
+        guard let parsed = parseStrictDecimal(normalizedSlashes), parsed.isFinite, parsed > 0 else {
+            return nil
+        }
+        return parsed
+    }
+
+    internal static func compactDecimal(_ value: Double) -> String {
+        let safe = value.isFinite ? value : 0
+        let scaled = (safe * 100.0).rounded()
+        if abs(scaled) < 1e15 {
+            let hundredths = Int(scaled)
+            if hundredths % 100 == 0 {
+                return String(hundredths / 100)
+            }
+            let rounded = Double(hundredths) / 100.0
+            if hundredths % 10 == 0 {
+                return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+            }
+            return String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+        }
+        return String(format: "%.0f", locale: Locale(identifier: "en_US_POSIX"), safe)
+    }
+
+    private static let unicodeFractions: [Character: Double] = [
+        "\u{00BC}": 1.0 / 4.0,  // ¼
+        "\u{00BD}": 1.0 / 2.0,  // ½
+        "\u{00BE}": 3.0 / 4.0,  // ¾
+        "\u{2150}": 1.0 / 7.0,  // ⅐
+        "\u{2151}": 1.0 / 9.0,  // ⅑
+        "\u{2152}": 1.0 / 10.0, // ⅒
+        "\u{2153}": 1.0 / 3.0,  // ⅓
+        "\u{2154}": 2.0 / 3.0,  // ⅔
+        "\u{2155}": 1.0 / 5.0,  // ⅕
+        "\u{2156}": 2.0 / 5.0,  // ⅖
+        "\u{2157}": 3.0 / 5.0,  // ⅗
+        "\u{2158}": 4.0 / 5.0,  // ⅘
+        "\u{2159}": 1.0 / 6.0,  // ⅙
+        "\u{215A}": 5.0 / 6.0,  // ⅚
+        "\u{215B}": 1.0 / 8.0,  // ⅛
+        "\u{215C}": 3.0 / 8.0,  // ⅜
+        "\u{215D}": 5.0 / 8.0,  // ⅝
+        "\u{215E}": 7.0 / 8.0,  // ⅞
+    ]
+
+    private static func parseWholeDigits(_ raw: String) -> Double? {
+        guard !raw.isEmpty,
+              raw.unicodeScalars.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let value = Double(raw),
+              value.isFinite
+        else {
+            return nil
+        }
+        return value
+    }
+
+    private static func parseStrictDecimal(_ raw: String) -> Double? {
+        guard !raw.isEmpty else { return nil }
+        var normalized = ""
+        normalized.reserveCapacity(raw.count)
+        var seenSeparator = false
+        var digitCount = 0
+
+        for scalar in raw.unicodeScalars {
+            if scalar >= "0" && scalar <= "9" {
+                digitCount += 1
+                normalized.unicodeScalars.append(scalar)
+            } else if scalar == "." || scalar == "," {
+                if seenSeparator {
+                    return nil
+                }
+                seenSeparator = true
+                normalized.append(".")
+            } else {
+                return nil
+            }
+        }
+
+        guard digitCount > 0, let value = Double(normalized), value.isFinite else {
+            return nil
+        }
+        return value
     }
 
     /// Splits remaining/over-target copy into its formatted numeral and calm suffix (`" left"` or `" over"`).

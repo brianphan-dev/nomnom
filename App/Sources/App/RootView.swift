@@ -170,6 +170,9 @@ public struct RootView: View {
                             onEdit: { mealToEdit in
                                 presentEditMeal(mealToEdit, layoutClass: layoutClass)
                             },
+                            onAddItem: { mealToEdit in
+                                presentEditMeal(mealToEdit, focusAddItem: true, layoutClass: layoutClass)
+                            },
                             onDeleted: {
                                 handleDeletedMeal()
                             },
@@ -271,8 +274,13 @@ public struct RootView: View {
         case let .capture(mode):
             captureDestination(mode: mode, editingMeal: nil, layoutClass: layoutClass)
 
-        case let .editMeal(meal):
-            captureDestination(mode: .manual, editingMeal: meal, layoutClass: layoutClass)
+        case let .editMeal(meal, focusAddItem):
+            captureDestination(
+                mode: .manual,
+                editingMeal: meal,
+                focusAddItem: focusAddItem,
+                layoutClass: layoutClass
+            )
 
         case let .review(draft):
             ReviewView(
@@ -302,8 +310,13 @@ public struct RootView: View {
         case let .capture(mode):
             captureDestination(mode: mode, editingMeal: nil, layoutClass: layoutClass)
 
-        case let .editMeal(meal):
-            captureDestination(mode: .manual, editingMeal: meal, layoutClass: layoutClass)
+        case let .editMeal(meal, focusAddItem):
+            captureDestination(
+                mode: .manual,
+                editingMeal: meal,
+                focusAddItem: focusAddItem,
+                layoutClass: layoutClass
+            )
 
         case let .serving(context):
             ServingSheetView(
@@ -334,6 +347,10 @@ public struct RootView: View {
                     },
                     onEdit: { mealToEdit in
                         queueEditMealAfterDismiss(mealToEdit, layoutClass: layoutClass)
+                        activeSheetRoute = nil
+                    },
+                    onAddItem: { mealToEdit in
+                        queueEditMealAfterDismiss(mealToEdit, focusAddItem: true, layoutClass: layoutClass)
                         activeSheetRoute = nil
                     },
                     onDeleted: {
@@ -440,12 +457,14 @@ public struct RootView: View {
     private func captureDestination(
         mode: CaptureMode,
         editingMeal: Meal? = nil,
+        focusAddItem: Bool = false,
         layoutClass: NNLayoutClass
     ) -> some View {
         CaptureView(
             store: store,
             initialMode: mode,
             editingMeal: editingMeal,
+            focusAddItemOnAppear: focusAddItem,
             onClose: {
                 dismissCapture()
             },
@@ -511,11 +530,15 @@ public struct RootView: View {
         }
     }
 
-    private func presentEditMeal(_ meal: Meal, layoutClass: NNLayoutClass) {
+    private func presentEditMeal(
+        _ meal: Meal,
+        focusAddItem: Bool = false,
+        layoutClass: NNLayoutClass
+    ) {
         if useSheetForCapture(layoutClass) {
-            activeSheetRoute = .editMeal(meal)
+            activeSheetRoute = .editMeal(meal, focusAddItem: focusAddItem)
         } else {
-            activeFullScreenRoute = .editMeal(meal)
+            activeFullScreenRoute = .editMeal(meal, focusAddItem: focusAddItem)
         }
     }
 
@@ -527,11 +550,15 @@ public struct RootView: View {
         }
     }
 
-    private func queueEditMealAfterDismiss(_ meal: Meal, layoutClass: NNLayoutClass) {
+    private func queueEditMealAfterDismiss(
+        _ meal: Meal,
+        focusAddItem: Bool = false,
+        layoutClass: NNLayoutClass
+    ) {
         if useSheetForCapture(layoutClass) {
-            pendingSheetRoute = .editMeal(meal)
+            pendingSheetRoute = .editMeal(meal, focusAddItem: focusAddItem)
         } else {
-            pendingFullScreenRoute = .editMeal(meal)
+            pendingFullScreenRoute = .editMeal(meal, focusAddItem: focusAddItem)
         }
     }
 
@@ -1304,13 +1331,13 @@ public struct RootView: View {
 
 private enum FullScreenRoute: Identifiable, Sendable {
     case capture(CaptureMode)
-    case editMeal(Meal)
+    case editMeal(Meal, focusAddItem: Bool = false)
     case review(ReviewDraft)
 
     var id: String {
         switch self {
         case let .capture(mode): "capture-\(mode.rawValue)"
-        case let .editMeal(meal): "edit-meal-\(meal.id.uuidString)"
+        case let .editMeal(meal, focusAddItem): "edit-meal-\(meal.id.uuidString)-\(focusAddItem)"
         case let .review(draft): "review-\(draft.id.uuidString)"
         }
     }
@@ -1318,7 +1345,7 @@ private enum FullScreenRoute: Identifiable, Sendable {
 
 private enum SheetRoute: Identifiable, Sendable {
     case capture(CaptureMode)
-    case editMeal(Meal)
+    case editMeal(Meal, focusAddItem: Bool = false)
     case serving(ServingSelectionContext)
     case mealDetail(UUID)
     case settings
@@ -1330,7 +1357,7 @@ private enum SheetRoute: Identifiable, Sendable {
     var id: String {
         switch self {
         case let .capture(mode): "sheet-capture-\(mode.rawValue)"
-        case let .editMeal(meal): "sheet-edit-meal-\(meal.id.uuidString)"
+        case let .editMeal(meal, focusAddItem): "sheet-edit-meal-\(meal.id.uuidString)-\(focusAddItem)"
         case let .serving(context): "serving-\(context.id.uuidString)"
         case let .mealDetail(mealId): "meal-\(mealId.uuidString)"
         case .settings: "settings"
