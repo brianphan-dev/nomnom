@@ -12,6 +12,7 @@ public struct ExportManifest: Codable, Sendable, Equatable {
     public var mealCount: Int
     public var foodItemCount: Int
     public var photoCount: Int
+    public var recipeCount: Int?
 
     public init(
         schemaVersion: String = ExportManifest.currentSchemaVersion,
@@ -19,7 +20,8 @@ public struct ExportManifest: Codable, Sendable, Equatable {
         appVersion: String,
         mealCount: Int = 0,
         foodItemCount: Int = 0,
-        photoCount: Int = 0
+        photoCount: Int = 0,
+        recipeCount: Int? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.exportedAt = exportedAt
@@ -27,6 +29,7 @@ public struct ExportManifest: Codable, Sendable, Equatable {
         self.mealCount = mealCount
         self.foodItemCount = foodItemCount
         self.photoCount = photoCount
+        self.recipeCount = recipeCount
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -36,6 +39,7 @@ public struct ExportManifest: Codable, Sendable, Equatable {
         case mealCount = "meal_count"
         case foodItemCount = "food_item_count"
         case photoCount = "photo_count"
+        case recipeCount = "recipe_count"
     }
 }
 
@@ -45,17 +49,23 @@ public struct DiaryExport: Codable, Sendable, Equatable {
     public var meals: [Meal]
     public var foodItems: [FoodItem]
     public var photoAssets: [PhotoAsset]
+    public var recipes: [Recipe]?
+    public var targets: DailyNutritionTargets?
 
     public init(
         manifest: ExportManifest,
         meals: [Meal],
         foodItems: [FoodItem] = [],
-        photoAssets: [PhotoAsset] = []
+        photoAssets: [PhotoAsset] = [],
+        recipes: [Recipe]? = nil,
+        targets: DailyNutritionTargets? = nil
     ) {
         self.manifest = manifest
         self.meals = meals
         self.foodItems = foodItems
         self.photoAssets = photoAssets
+        self.recipes = recipes
+        self.targets = targets
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -63,6 +73,8 @@ public struct DiaryExport: Codable, Sendable, Equatable {
         case meals
         case foodItems = "food_items"
         case photoAssets = "photo_assets"
+        case recipes
+        case targets
     }
 }
 
@@ -75,6 +87,8 @@ public enum PortableExporter: Sendable {
         meals: [Meal],
         foodItems: [FoodItem] = [],
         photoAssets: [PhotoAsset] = [],
+        recipes: [Recipe]? = nil,
+        targets: DailyNutritionTargets? = nil,
         appVersion: String,
         exportedAt: Date = Date(),
         includeDeleted: Bool = false
@@ -82,6 +96,9 @@ public enum PortableExporter: Sendable {
         let filteredMeals = includeDeleted ? meals : meals.filter { !$0.isDeleted }
         let filteredFoods = includeDeleted ? foodItems : foodItems.filter { $0.deletedAt == nil }
         let filteredPhotos = includeDeleted ? photoAssets : photoAssets.filter { $0.deletedAt == nil }
+        let filteredRecipes = recipes.map { list in
+            includeDeleted ? list : list.filter { !$0.isDeleted }
+        }
 
         let manifest = ExportManifest(
             schemaVersion: ExportManifest.currentSchemaVersion,
@@ -89,14 +106,17 @@ public enum PortableExporter: Sendable {
             appVersion: appVersion,
             mealCount: filteredMeals.count,
             foodItemCount: filteredFoods.count,
-            photoCount: filteredPhotos.count
+            photoCount: filteredPhotos.count,
+            recipeCount: filteredRecipes?.count
         )
 
         return DiaryExport(
             manifest: manifest,
             meals: filteredMeals,
             foodItems: filteredFoods,
-            photoAssets: filteredPhotos
+            photoAssets: filteredPhotos,
+            recipes: filteredRecipes,
+            targets: targets
         )
     }
 
@@ -253,12 +273,81 @@ public enum PortableExporter: Sendable {
     // MARK: - Obsidian Daily Markdown
 
     /// Formats a single day's diary entries into an Obsidian Markdown note with
-    /// YAML frontmatter, daily totals, per-meal headings, macro bullets, and a
-    /// collapsible sauces/oils callout whenever applicable.
-    public static func obsidianDailyMarkdown(date: String, meals: [Meal]) -> String {
-        let dayMeals = sortMeals(
-            meals.filter { !$0.isDeleted && $0.localDate == date }
+    /// YAML frontmatter, daily totals, per-meal headings, optional photo embeds,
+    /// macro bullets, and a collapsible sauces/oils callout whenever applicable.
+    public static func obsidianDailyMarkdown(
+        date: String,
+        meals: [Meal],
+        includedPhotoIds: Set<UUID>? = nil,
+        photoRelativePrefix: String = "../photos"
+    ) -> String {
+        let dayMeals = meals.filter { !$0.isDeleted && $0.localDate == date }
+        return renderObsidianDailyMarkdown(
+            date: date,
+            activeDayMeals: dayMeals,
+            targets: nil,
+            includedPhotoIds: includedPhotoIds,
+            photoRelativePrefix: photoRelativePrefix
         )
+    }
+
+    /// Formats a single day's pre-grouped meals into an Obsidian Markdown note without
+    /// scanning meals from other dates.
+    public static func obsidianDailyMarkdown(
+        localDate: String,
+        mealsForDate: [Meal],
+        targets: DailyNutritionTargets? = nil,
+        includedPhotoIds: Set<UUID>? = nil,
+        photoRelativePrefix: String = "../photos"
+    ) -> String {
+        let activeDayMeals = mealsForDate.filter { !$0.isDeleted }
+        return renderObsidianDailyMarkdown(
+            date: localDate,
+            activeDayMeals: activeDayMeals,
+            targets: targets,
+            includedPhotoIds: includedPhotoIds,
+            photoRelativePrefix: photoRelativePrefix
+        )
+    }
+
+    /// Generates Obsidian daily Markdown notes for every distinct active date in `O(M + D log D)` time
+    /// by grouping meals once via `Dictionary(grouping:by:)` rather than rescanning per day.
+    public static func obsidianDailyMarkdownByDate(
+        meals: [Meal],
+        targets: DailyNutritionTargets? = nil,
+        includedPhotoIds: Set<UUID>? = nil,
+        photoRelativePrefix: String = "../photos"
+    ) -> [(localDate: String, markdown: String)] {
+        let activeMeals = meals.filter { !$0.isDeleted }
+        let grouped = Dictionary(grouping: activeMeals, by: \.localDate)
+        let sortedDates = grouped.keys.sorted()
+
+        var notes: [(localDate: String, markdown: String)] = []
+        notes.reserveCapacity(sortedDates.count)
+
+        for localDate in sortedDates {
+            let dayMeals = grouped[localDate] ?? []
+            let markdown = renderObsidianDailyMarkdown(
+                date: localDate,
+                activeDayMeals: dayMeals,
+                targets: targets,
+                includedPhotoIds: includedPhotoIds,
+                photoRelativePrefix: photoRelativePrefix
+            )
+            notes.append((localDate: localDate, markdown: markdown))
+        }
+
+        return notes
+    }
+
+    private static func renderObsidianDailyMarkdown(
+        date: String,
+        activeDayMeals: [Meal],
+        targets: DailyNutritionTargets?,
+        includedPhotoIds: Set<UUID>?,
+        photoRelativePrefix: String
+    ) -> String {
+        let dayMeals = sortMeals(activeDayMeals)
         let dailyTotal = NutritionSnapshot.sum(dayMeals.map(\.totalNutrition))
 
         var lines: [String] = []
@@ -273,6 +362,12 @@ public enum PortableExporter: Sendable {
         lines.append("protein_g: \(CanonicalNumberFormatter.fixed1(dailyTotal.proteinG))")
         lines.append("carbs_g: \(CanonicalNumberFormatter.fixed1(dailyTotal.carbsG))")
         lines.append("fat_g: \(CanonicalNumberFormatter.fixed1(dailyTotal.fatG))")
+        if let targets {
+            lines.append("target_calories_kcal: \(targets.caloriesKcal)")
+            lines.append("target_protein_g: \(targets.proteinG)")
+            lines.append("target_carbs_g: \(targets.carbsG)")
+            lines.append("target_fat_g: \(targets.fatG)")
+        }
         if let fiber = dailyTotal.fiberG {
             lines.append("fiber_g: \(CanonicalNumberFormatter.fixed1(fiber))")
         }
@@ -301,6 +396,10 @@ public enum PortableExporter: Sendable {
             return lines.joined(separator: "\n")
         }
 
+        let normalizedPrefix = photoRelativePrefix.hasSuffix("/")
+            ? String(photoRelativePrefix.dropLast())
+            : photoRelativePrefix
+
         for meal in dayMeals {
             let mealTotal = meal.totalNutrition
             lines.append("")
@@ -315,6 +414,24 @@ public enum PortableExporter: Sendable {
             }
             lines.append(mealHeading)
             lines.append("")
+
+            if let includedPhotoIds {
+                let candidatePhotoIds: [UUID]
+                if !meal.photoIds.isEmpty {
+                    candidatePhotoIds = meal.photoIds.filter { includedPhotoIds.contains($0) }
+                } else if includedPhotoIds.contains(meal.id) {
+                    candidatePhotoIds = [meal.id]
+                } else {
+                    candidatePhotoIds = []
+                }
+
+                if !candidatePhotoIds.isEmpty {
+                    for photoId in candidatePhotoIds {
+                        lines.append("![[\(normalizedPrefix)/\(photoId.uuidString).jpg]]")
+                    }
+                    lines.append("")
+                }
+            }
 
             lines.append("- **Calories:** \(CanonicalNumberFormatter.integerRounded(mealTotal.caloriesKcal)) kcal")
             lines.append(

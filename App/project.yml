@@ -1,0 +1,111 @@
+name: nomnom
+options:
+  bundleIdPrefix: dev.brianphan
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+  fileTypes:
+    xcprivacy:
+      buildPhase: resources
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    DEVELOPMENT_TEAM: 8A98WM59LR
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "Apple Development"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "4"
+packages:
+  NomNomShared:
+    path: ../Packages/NomNomShared
+  NomNomDesignSystem:
+    path: ../Packages/NomNomDesignSystem
+  NomNomCore:
+    path: ../Packages/NomNomCore
+targets:
+  nomnom:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources
+      - path: Resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.brianphan.nomnom
+        PRODUCT_NAME: nomnom
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: nomnom.entitlements
+        CODE_SIGN_IDENTITY: "Apple Development"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SUPPORTS_MACCATALYST: false
+        ENABLE_USER_SCRIPT_SANDBOXING: true
+    dependencies:
+      - package: NomNomShared
+      - package: NomNomDesignSystem
+      - package: NomNomCore
+      - target: NomNomWidgetExtension
+        embed: true
+      - target: NomNomShareExtension
+        embed: true
+    scheme:
+      testTargets:
+        - nomnomTests
+  NomNomWidgetExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Extensions/NomNomWidgetExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.brianphan.nomnom.widget
+        PRODUCT_NAME: NomNomWidgetExtension
+        INFOPLIST_FILE: Extensions/NomNomWidgetExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extensions/NomNomWidgetExtension/NomNomWidget.entitlements
+        SKIP_INSTALL: true
+        APPLICATION_EXTENSION_API_ONLY: true
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: false
+        ENABLE_USER_SCRIPT_SANDBOXING: true
+  NomNomShareExtension:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Extensions/NomNomShareExtension
+        excludes:
+          - Info.plist
+          - "*.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.brianphan.nomnom.share
+        PRODUCT_NAME: NomNomShareExtension
+        INFOPLIST_FILE: Extensions/NomNomShareExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Extensions/NomNomShareExtension/NomNomShare.entitlements
+        SKIP_INSTALL: true
+        APPLICATION_EXTENSION_API_ONLY: true
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: false
+        ENABLE_USER_SCRIPT_SANDBOXING: true
+  nomnomTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.brianphan.nomnom.tests
+        GENERATE_INFOPLIST_FILE: true
+    dependencies:
+      - target: nomnom
+      - package: NomNomShared
+      - package: NomNomDesignSystem
+      - package: NomNomCore

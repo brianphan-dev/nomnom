@@ -206,6 +206,7 @@ public enum SyncEntityType: String, Codable, Sendable, Equatable, Hashable, Case
     case meal = "meal"
     case foodItem = "food_item"
     case photoAsset = "photo_asset"
+    case recipe = "recipe"
 }
 
 public enum SyncAckStatus: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
@@ -219,12 +220,14 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
     case meal(Meal)
     case foodItem(FoodItem)
     case photoAsset(PhotoAsset)
+    case recipe(Recipe)
 
     public var entityType: SyncEntityType {
         switch self {
         case .meal: .meal
         case .foodItem: .foodItem
         case .photoAsset: .photoAsset
+        case .recipe: .recipe
         }
     }
 
@@ -233,6 +236,7 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
         case let .meal(meal): meal.id
         case let .foodItem(item): item.id
         case let .photoAsset(asset): asset.id
+        case let .recipe(recipe): recipe.id
         }
     }
 
@@ -251,6 +255,8 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
             self = .foodItem(try container.decode(FoodItem.self, forKey: .data))
         case .photoAsset:
             self = .photoAsset(try container.decode(PhotoAsset.self, forKey: .data))
+        case .recipe:
+            self = .recipe(try container.decode(Recipe.self, forKey: .data))
         }
     }
 
@@ -264,6 +270,8 @@ public enum SyncPayload: Codable, Sendable, Equatable, Hashable {
             try container.encode(item, forKey: .data)
         case let .photoAsset(asset):
             try container.encode(asset, forKey: .data)
+        case let .recipe(recipe):
+            try container.encode(recipe, forKey: .data)
         }
     }
 }
@@ -337,6 +345,21 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
         )
     }
 
+    public static func upsert(
+        _ recipe: Recipe,
+        mutationId: UUID = UUID(),
+        clientUpdatedAt: Date? = nil
+    ) -> SyncMutation {
+        SyncMutation(
+            mutationId: mutationId,
+            entityType: .recipe,
+            entityId: recipe.id,
+            op: .upsert,
+            clientUpdatedAt: clientUpdatedAt ?? recipe.updatedAt,
+            payload: .recipe(recipe)
+        )
+    }
+
     public static func delete(
         entityType: SyncEntityType,
         entityId: UUID,
@@ -378,6 +401,8 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
                 self.payload = .foodItem(try container.decode(FoodItem.self, forKey: .payload))
             case .photoAsset:
                 self.payload = .photoAsset(try container.decode(PhotoAsset.self, forKey: .payload))
+            case .recipe:
+                self.payload = .recipe(try container.decode(Recipe.self, forKey: .payload))
             }
         } else {
             self.payload = nil
@@ -400,6 +425,8 @@ public struct SyncMutation: Codable, Sendable, Equatable, Hashable {
                 try container.encode(item, forKey: .payload)
             case let .photoAsset(asset):
                 try container.encode(asset, forKey: .payload)
+            case let .recipe(recipe):
+                try container.encode(recipe, forKey: .payload)
             }
         }
     }
@@ -487,6 +514,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
     public var meals: [Meal]
     public var foodItems: [FoodItem]
     public var photoAssets: [PhotoAsset]
+    public var recipes: [Recipe]
     public var serverTime: Date
 
     public init(
@@ -496,6 +524,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         meals: [Meal] = [],
         foodItems: [FoodItem] = [],
         photoAssets: [PhotoAsset] = [],
+        recipes: [Recipe] = [],
         serverTime: Date = Date()
     ) {
         self.sinceSeq = sinceSeq
@@ -504,6 +533,7 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         self.meals = meals
         self.foodItems = foodItems
         self.photoAssets = photoAssets
+        self.recipes = recipes
         self.serverTime = serverTime
     }
 
@@ -514,7 +544,20 @@ public struct SyncChangesResponse: Codable, Sendable, Equatable {
         case meals
         case foodItems = "food_items"
         case photoAssets = "photo_assets"
+        case recipes
         case serverTime = "server_time"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.sinceSeq = try container.decode(Int64.self, forKey: .sinceSeq)
+        self.nextSeq = try container.decode(Int64.self, forKey: .nextSeq)
+        self.hasMore = try container.decode(Bool.self, forKey: .hasMore)
+        self.meals = try container.decodeIfPresent([Meal].self, forKey: .meals) ?? []
+        self.foodItems = try container.decodeIfPresent([FoodItem].self, forKey: .foodItems) ?? []
+        self.photoAssets = try container.decodeIfPresent([PhotoAsset].self, forKey: .photoAssets) ?? []
+        self.recipes = try container.decodeIfPresent([Recipe].self, forKey: .recipes) ?? []
+        self.serverTime = try container.decode(Date.self, forKey: .serverTime)
     }
 }
 
@@ -524,37 +567,45 @@ public struct AnalyzeMealPhotoRequest: Codable, Sendable, Equatable {
     public var photoId: UUID?
     public var r2ObjectKey: String?
     public var imageBase64: String?
+    public var additionalImagesBase64: [String]?
     public var mimeType: String
     public var contextHint: String?
     public var mealTypeHint: MealType?
     public var locale: String?
+    public var accurateMode: Bool?
 
     public init(
         photoId: UUID? = nil,
         r2ObjectKey: String? = nil,
         imageBase64: String? = nil,
+        additionalImagesBase64: [String]? = nil,
         mimeType: String = "image/jpeg",
         contextHint: String? = nil,
         mealTypeHint: MealType? = nil,
-        locale: String? = nil
+        locale: String? = nil,
+        accurateMode: Bool? = nil
     ) {
         self.photoId = photoId
         self.r2ObjectKey = r2ObjectKey
         self.imageBase64 = imageBase64
+        self.additionalImagesBase64 = additionalImagesBase64
         self.mimeType = mimeType
         self.contextHint = contextHint
         self.mealTypeHint = mealTypeHint
         self.locale = locale
+        self.accurateMode = accurateMode
     }
 
     private enum CodingKeys: String, CodingKey {
         case photoId = "photo_id"
         case r2ObjectKey = "r2_object_key"
         case imageBase64 = "image_base64"
+        case additionalImagesBase64 = "additional_images_base64"
         case mimeType = "mime_type"
         case contextHint = "context_hint"
         case mealTypeHint = "meal_type_hint"
         case locale
+        case accurateMode = "accurate_mode"
     }
 }
 
@@ -563,17 +614,20 @@ public struct EstimateMealTextRequest: Codable, Sendable, Equatable {
     public var mealTypeHint: MealType?
     public var existingMealId: UUID?
     public var locale: String?
+    public var accurateMode: Bool?
 
     public init(
         text: String,
         mealTypeHint: MealType? = nil,
         existingMealId: UUID? = nil,
-        locale: String? = nil
+        locale: String? = nil,
+        accurateMode: Bool? = nil
     ) {
         self.text = text
         self.mealTypeHint = mealTypeHint
         self.existingMealId = existingMealId
         self.locale = locale
+        self.accurateMode = accurateMode
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -581,6 +635,7 @@ public struct EstimateMealTextRequest: Codable, Sendable, Equatable {
         case mealTypeHint = "meal_type_hint"
         case existingMealId = "existing_meal_id"
         case locale
+        case accurateMode = "accurate_mode"
     }
 }
 
@@ -857,5 +912,174 @@ public struct PhotoDownloadURLResponse: Codable, Sendable, Equatable {
         case r2ObjectKey = "r2_object_key"
         case downloadUrl = "download_url"
         case expiresAt = "expires_at"
+    }
+}
+
+// MARK: - Nutrition Label OCR DTOs
+
+public struct ParseNutritionLabelRequest: Codable, Sendable, Equatable {
+    public var imageBase64: String
+    public var mimeType: String
+    public var barcodeGTIN: String?
+
+    public init(
+        imageBase64: String,
+        mimeType: String = "image/jpeg",
+        barcodeGTIN: String? = nil
+    ) {
+        self.imageBase64 = imageBase64
+        self.mimeType = mimeType
+        self.barcodeGTIN = barcodeGTIN
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case imageBase64 = "image_base64"
+        case mimeType = "mime_type"
+        case barcodeGTIN = "barcode_gtin"
+    }
+}
+
+public struct ParseNutritionLabelResponse: Codable, Sendable, Equatable {
+    public var foodItem: FoodItem
+    public var confidence: Double
+    public var provider: String
+    public var model: String
+
+    public init(
+        foodItem: FoodItem,
+        confidence: Double,
+        provider: String,
+        model: String
+    ) {
+        self.foodItem = foodItem
+        self.confidence = confidence
+        self.provider = provider
+        self.model = model
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case foodItem = "food_item"
+        case confidence
+        case provider
+        case model
+    }
+}
+
+// MARK: - Meal & Recipe Sharing DTO
+
+/// Portable representation for both `.nomnommeal` AirDrop/iMessage file sharing
+/// and VPS `POST /v1/shares` / `GET /v1/shares/:code` share links.
+public struct MealSharePayload: Codable, Sendable, Equatable {
+    public var shareCode: String?
+    public var creatorName: String?
+    public var title: String
+    public var mealType: MealType
+    public var notes: String?
+    public var servingsCount: Double
+    public var items: [MealEntryItem]
+    public var createdAt: Date
+    public var expiresAt: Date?
+
+    public init(
+        shareCode: String? = nil,
+        creatorName: String? = nil,
+        title: String,
+        mealType: MealType,
+        notes: String? = nil,
+        servingsCount: Double = 1.0,
+        items: [MealEntryItem] = [],
+        createdAt: Date = Date(),
+        expiresAt: Date? = nil
+    ) {
+        self.shareCode = shareCode
+        self.creatorName = creatorName
+        self.title = title
+        self.mealType = mealType
+        self.notes = notes
+        self.servingsCount = servingsCount
+        self.items = items
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case shareCode = "share_code"
+        case creatorName = "creator_name"
+        case title
+        case mealType = "meal_type"
+        case notes
+        case servingsCount = "servings_count"
+        case items
+        case createdAt = "created_at"
+        case expiresAt = "expires_at"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.shareCode = try container.decodeIfPresent(String.self, forKey: .shareCode)
+        self.creatorName = try container.decodeIfPresent(String.self, forKey: .creatorName)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.mealType = try container.decodeIfPresent(MealType.self, forKey: .mealType) ?? .lunch
+        self.notes = try container.decodeIfPresent(String.self, forKey: .notes)
+        self.servingsCount = try container.decodeIfPresent(Double.self, forKey: .servingsCount) ?? 1.0
+        self.items = try container.decodeIfPresent([MealEntryItem].self, forKey: .items) ?? []
+        self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
+        self.expiresAt = try container.decodeIfPresent(Date.self, forKey: .expiresAt)
+    }
+
+    /// Total effective nutrition across all items in the shared payload.
+    public var totalNutrition: NutritionSnapshot {
+        NutritionSnapshot.sum(items.map(\.effectiveNutrition))
+    }
+
+    /// Per-serving nutrition dividing `totalNutrition` by `max(servingsCount, 0.25)`.
+    public var nutritionPerServing: NutritionSnapshot {
+        let safeServings = servingsCount.isFinite ? max(servingsCount, 0.25) : 1.0
+        return totalNutrition.scaled(by: 1.0 / safeServings)
+    }
+
+    /// Converts this shared payload into a fresh `Meal` scaled by `servingsMultiplier`,
+    /// assigning new UUIDs to the meal, items, and sub-ingredients.
+    public func toMeal(
+        servingsMultiplier: Double = 1.0,
+        eatenAt: Date = Date(),
+        localDate: String,
+        timezoneId: String = TimeZone.current.identifier
+    ) -> Meal {
+        let mealId = UUID()
+        let now = Date()
+        let scaledItems = Recipe.scaleItems(items, by: servingsMultiplier, mealId: mealId)
+        return Meal(
+            id: mealId,
+            localDate: localDate,
+            eatenAt: eatenAt,
+            timezoneId: timezoneId,
+            mealType: mealType,
+            title: title,
+            notes: notes,
+            captureMethod: .manualDB,
+            aiStatus: .none,
+            items: scaledItems,
+            photoIds: [],
+            createdAt: now,
+            updatedAt: now
+        )
+    }
+
+    /// Convenience overload for logging a specific number of servings from a multi-serving shared recipe.
+    public func toMeal(
+        servingsEaten: Double,
+        eatenAt: Date = Date(),
+        localDate: String,
+        timezoneId: String = TimeZone.current.identifier
+    ) -> Meal {
+        let safeServings = servingsCount.isFinite ? max(servingsCount, 0.25) : 1.0
+        let safeEaten = servingsEaten.isFinite ? max(0, servingsEaten) : 0
+        return toMeal(
+            servingsMultiplier: safeEaten / safeServings,
+            eatenAt: eatenAt,
+            localDate: localDate,
+            timezoneId: timezoneId
+        )
     }
 }
