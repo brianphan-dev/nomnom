@@ -11,6 +11,8 @@ public struct MealDetailView: View {
     public let embedded: Bool
     public let showCloseButton: Bool
     public let isAnalyzingExternally: Bool
+    public let externalAnalyzeErrorMessage: String?
+    public let onAnalyzePendingMeal: ((Meal) -> Void)?
     public let onClose: () -> Void
     public let onEdit: (Meal) -> Void
     public let onAddItem: ((Meal) -> Void)?
@@ -39,6 +41,8 @@ public struct MealDetailView: View {
         embedded: Bool = false,
         showCloseButton: Bool = true,
         isAnalyzingExternally: Bool = false,
+        externalAnalyzeErrorMessage: String? = nil,
+        onAnalyzePendingMeal: ((Meal) -> Void)? = nil,
         onClose: @escaping () -> Void,
         onEdit: @escaping (Meal) -> Void = { _ in },
         onAddItem: ((Meal) -> Void)? = nil,
@@ -51,6 +55,8 @@ public struct MealDetailView: View {
         self.embedded = embedded
         self.showCloseButton = showCloseButton
         self.isAnalyzingExternally = isAnalyzingExternally
+        self.externalAnalyzeErrorMessage = externalAnalyzeErrorMessage
+        self.onAnalyzePendingMeal = onAnalyzePendingMeal
         self.onClose = onClose
         self.onEdit = onEdit
         self.onAddItem = onAddItem
@@ -71,6 +77,20 @@ public struct MealDetailView: View {
 
     private var activelyAnalyzing: Bool {
         isAnalyzing || isAnalyzingExternally
+    }
+
+    private var displayedAnalyzeErrorMessage: String? {
+        if let local = analyzeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !local.isEmpty
+        {
+            return local
+        }
+        if let external = externalAnalyzeErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !external.isEmpty
+        {
+            return external
+        }
+        return nil
     }
 
     private var totals: NutritionSnapshot {
@@ -144,14 +164,7 @@ public struct MealDetailView: View {
                     photoGallerySection
 
                     if isPending {
-                        if store.isOffline {
-                            NNBanner(
-                                tone: .neutral,
-                                icon: .cloudOffline,
-                                title: "Saved on this device",
-                                message: "We'll analyze this meal as soon as you're back online."
-                            )
-                        } else if activelyAnalyzing {
+                        if activelyAnalyzing {
                             VStack(alignment: .leading, spacing: NNSpacing.s3) {
                                 NNBanner(
                                     tone: .info,
@@ -174,6 +187,36 @@ public struct MealDetailView: View {
                                     }
                                 }
                             }
+                        } else if store.isOffline {
+                            VStack(alignment: .leading, spacing: NNSpacing.s3) {
+                                NNBanner(
+                                    tone: .neutral,
+                                    icon: .cloudOffline,
+                                    title: "Saved on this device",
+                                    message: "We'll analyze this meal as soon as you're back online."
+                                )
+
+                                if let errorMessage = displayedAnalyzeErrorMessage {
+                                    NNBanner(
+                                        tone: .check,
+                                        icon: .info,
+                                        title: "Could not analyze meal",
+                                        message: errorMessage
+                                    )
+                                }
+
+                                NNButton(
+                                    "Try analyzing now",
+                                    variant: .secondary,
+                                    size: .md,
+                                    icon: .sparkle,
+                                    fullWidth: true,
+                                    loading: false
+                                ) {
+                                    triggerPendingMealAnalysis()
+                                }
+                                .disabled(isDeleting || activelyAnalyzing)
+                            }
                         } else {
                             VStack(alignment: .leading, spacing: NNSpacing.s3) {
                                 NNBanner(
@@ -183,12 +226,12 @@ public struct MealDetailView: View {
                                     message: "Ready to estimate nutrition from your photo, description, and barcodes."
                                 )
 
-                                if let analyzeErrorMessage, !analyzeErrorMessage.isEmpty {
+                                if let errorMessage = displayedAnalyzeErrorMessage {
                                     NNBanner(
                                         tone: .check,
                                         icon: .info,
                                         title: "Could not analyze meal",
-                                        message: analyzeErrorMessage
+                                        message: errorMessage
                                     )
                                 }
 
@@ -200,9 +243,7 @@ public struct MealDetailView: View {
                                     fullWidth: true,
                                     loading: false
                                 ) {
-                                    Task {
-                                        await analyzePendingMeal()
-                                    }
+                                    triggerPendingMealAnalysis()
                                 }
                                 .disabled(isDeleting || activelyAnalyzing)
                             }
@@ -800,11 +841,31 @@ public struct MealDetailView: View {
         }
     }
 
+    private func triggerPendingMealAnalysis() {
+        guard !activelyAnalyzing else { return }
+        analyzeErrorMessage = nil
+        if let onAnalyzePendingMeal {
+            onAnalyzePendingMeal(currentMeal)
+        } else {
+            Task {
+                await analyzePendingMeal()
+            }
+        }
+    }
+
     private func analyzePendingMeal() async {
         guard !activelyAnalyzing else { return }
         isAnalyzing = true
         analyzeErrorMessage = nil
         defer { isAnalyzing = false }
+
+        if store.isOffline {
+            let online = await store.reconcileConnectivity()
+            guard online, !store.isOffline else {
+                analyzeErrorMessage = "Still offline. Check your connection and try again."
+                return
+            }
+        }
 
         do {
             _ = try await PendingMealAnalyzer.analyze(meal: currentMeal, store: store)

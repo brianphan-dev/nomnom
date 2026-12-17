@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 #if canImport(WidgetKit)
 import WidgetKit
 #endif
@@ -31,6 +32,7 @@ public struct RootView: View {
     @State private var toastDismissTask: Task<Void, Never>?
     @State private var attemptedPendingMealIds: Set<UUID> = []
     @State private var analyzingMealIds: Set<UUID> = []
+    @State private var pendingMealErrors: [UUID: String] = [:]
     @State private var isProcessingPendingMeals = false
     @State private var pendingProcessingTask: Task<Void, Never>?
     @State private var isDrainingExternalHandoffs = false
@@ -162,6 +164,10 @@ public struct RootView: View {
                             embedded: true,
                             showCloseButton: true,
                             isAnalyzingExternally: analyzingMealIds.contains(meal.id),
+                            externalAnalyzeErrorMessage: pendingMealErrors[meal.id],
+                            onAnalyzePendingMeal: { mealToAnalyze in
+                                retryPendingMeal(mealToAnalyze)
+                            },
                             onClose: {
                                 withAnimation(reduceMotion ? nil : NNMotion.easeStandard) {
                                     self.selectedMealId = nil
@@ -341,6 +347,10 @@ public struct RootView: View {
                     embedded: false,
                     showCloseButton: true,
                     isAnalyzingExternally: analyzingMealIds.contains(meal.id),
+                    externalAnalyzeErrorMessage: pendingMealErrors[meal.id],
+                    onAnalyzePendingMeal: { mealToAnalyze in
+                        retryPendingMeal(mealToAnalyze)
+                    },
                     onClose: {
                         selectedMealId = nil
                         activeSheetRoute = nil
@@ -483,6 +493,7 @@ public struct RootView: View {
             onSavedPendingMeal: { meal in
                 dismissCapture()
                 attemptedPendingMealIds.remove(meal.id)
+                pendingMealErrors.removeValue(forKey: meal.id)
                 if meal.localDate != store.selectedLocalDate {
                     Task {
                         try? await store.selectDate(meal.eatenAt)
@@ -930,18 +941,27 @@ public struct RootView: View {
 
         guard store.isSignedIn else { return }
 
+        attemptedPendingMealIds.removeAll()
+
         Task { @MainActor in
+            let online = await store.reconcileConnectivity()
+            guard store.isSignedIn else { return }
+
             if shouldAdvanceToToday {
                 try? await store.selectDate(Date())
             }
             syncQuickSummaryCache()
 
-            guard store.isSignedIn, !store.isOffline else { return }
-            if store.syncStatus != .syncing {
-                _ = try? await store.syncNow()
-            }
-            await store.syncPendingPhotoUploads { photoId in
-                AppPhotoStorage.loadPhotoData(photoId: photoId)
+            if online && !store.isOffline {
+                if store.syncStatus != .syncing {
+                    _ = try? await store.syncNow()
+                }
+                schedulePendingMealProcessing()
+                await store.syncPendingPhotoUploads { photoId in
+                    AppPhotoStorage.loadPhotoData(photoId: photoId)
+                }
+            } else {
+                schedulePendingMealProcessing()
             }
         }
     }
@@ -1058,7 +1078,9 @@ public struct RootView: View {
                 description: trimmed,
                 notes: nil,
                 attachedBarcodes: [],
-                combinedPromptContext: "Meal category: \(entry.mealType.displayName)\n\nMeal description: \(trimmed)",
+                combinedPromptContext: PendingMealAnalyzer.capAIContext(
+                    "Meal category: \(entry.mealType.displayName)\n\nMeal description: \(trimmed)"
+                ),
                 hasCustomTitle: false
             )
             PendingAIContextStorage.save(context)
@@ -1196,7 +1218,9 @@ public struct RootView: View {
                 description: hasDescription ? trimmedDescription : nil,
                 notes: nil,
                 attachedBarcodes: [],
-                combinedPromptContext: promptParts.joined(separator: "\n\n"),
+                combinedPromptContext: PendingMealAnalyzer.capAIContext(
+                    promptParts.joined(separator: "\n\n")
+                ),
                 hasCustomTitle: false
             )
             PendingAIContextStorage.save(context)
@@ -1244,6 +1268,7 @@ public struct RootView: View {
         pendingProcessingTask = nil
         analyzingMealIds.removeAll()
         attemptedPendingMealIds.removeAll()
+        pendingMealErrors.removeAll()
         dismissToast()
     }
 
@@ -1272,14 +1297,37 @@ public struct RootView: View {
         guard store.isSignedIn, !store.isOffline, !isProcessingPendingMeals, pendingProcessingTask == nil else {
             return
         }
-        let hasCandidates = store.todayMeals.contains {
-            $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
-        }
-        guard hasCandidates else { return }
 
         pendingProcessingTask = Task { @MainActor in
             defer { pendingProcessingTask = nil }
             await processPendingMealsIfOnline()
+        }
+    }
+
+    private func retryPendingMeal(_ meal: Meal) {
+        guard store.isSignedIn, !analyzingMealIds.contains(meal.id) else { return }
+        attemptedPendingMealIds.remove(meal.id)
+        pendingMealErrors.removeValue(forKey: meal.id)
+        analyzingMealIds.insert(meal.id)
+
+        Task { @MainActor in
+            var handedOff = false
+            defer {
+                if !handedOff {
+                    analyzingMealIds.remove(meal.id)
+                }
+            }
+
+            if store.isOffline {
+                let online = await store.reconcileConnectivity()
+                guard online, !store.isOffline else {
+                    pendingMealErrors[meal.id] = "Still offline. Check your connection and try again."
+                    return
+                }
+            }
+
+            handedOff = true
+            await analyzeSinglePendingMeal(meal, alreadyClaimed: true)
         }
     }
 
@@ -1290,40 +1338,186 @@ public struct RootView: View {
         isProcessingPendingMeals = true
         defer { isProcessingPendingMeals = false }
 
+        let maxConcurrency = 2
+        let appStore = store
+
         while !Task.isCancelled, store.isSignedIn, !store.isOffline {
-            let candidates = store.todayMeals.filter {
-                $0.aiStatus == .pending && !attemptedPendingMealIds.contains($0.id)
+            let fetchedPending: [Meal]
+            if let allPending = try? await store.allPendingMeals(limit: 25) {
+                fetchedPending = allPending
+            } else {
+                fetchedPending = store.todayMeals.filter { $0.aiStatus == .pending }
+            }
+
+            let candidates = fetchedPending.filter {
+                $0.aiStatus == .pending
+                    && !attemptedPendingMealIds.contains($0.id)
+                    && !analyzingMealIds.contains($0.id)
             }
             guard !candidates.isEmpty else { break }
 
-            for pendingMeal in candidates {
-                guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
-                await analyzeSinglePendingMeal(pendingMeal)
+            var inFlightIds: Set<UUID> = []
+            defer {
+                analyzingMealIds.subtract(inFlightIds)
+            }
+
+            await withTaskGroup(of: PendingMealRunOutcome.self) { group in
+                var iterator = candidates.makeIterator()
+
+                while inFlightIds.count < maxConcurrency, let nextMeal = iterator.next() {
+                    guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
+                    guard !analyzingMealIds.contains(nextMeal.id) else { continue }
+                    attemptedPendingMealIds.insert(nextMeal.id)
+                    analyzingMealIds.insert(nextMeal.id)
+                    pendingMealErrors.removeValue(forKey: nextMeal.id)
+                    inFlightIds.insert(nextMeal.id)
+
+                    group.addTask {
+                        await Self.runBackgroundProtectedAnalysis(
+                            for: nextMeal,
+                            store: appStore
+                        )
+                    }
+                }
+
+                while let outcome = await group.next() {
+                    inFlightIds.remove(outcome.mealId)
+                    analyzingMealIds.remove(outcome.mealId)
+                    applyPendingAnalysisOutcome(outcome)
+
+                    while inFlightIds.count < maxConcurrency, let nextMeal = iterator.next() {
+                        guard !Task.isCancelled, store.isSignedIn, !store.isOffline else { break }
+                        guard !analyzingMealIds.contains(nextMeal.id) else { continue }
+                        attemptedPendingMealIds.insert(nextMeal.id)
+                        analyzingMealIds.insert(nextMeal.id)
+                        pendingMealErrors.removeValue(forKey: nextMeal.id)
+                        inFlightIds.insert(nextMeal.id)
+
+                        group.addTask {
+                            await Self.runBackgroundProtectedAnalysis(
+                                for: nextMeal,
+                                store: appStore
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 
     @MainActor
-    private func analyzeSinglePendingMeal(_ pendingMeal: Meal) async {
+    private func analyzeSinglePendingMeal(_ pendingMeal: Meal, alreadyClaimed: Bool = false) async {
+        if !alreadyClaimed {
+            guard !analyzingMealIds.contains(pendingMeal.id) else { return }
+            analyzingMealIds.insert(pendingMeal.id)
+        }
         attemptedPendingMealIds.insert(pendingMeal.id)
-        analyzingMealIds.insert(pendingMeal.id)
+        pendingMealErrors.removeValue(forKey: pendingMeal.id)
         defer { analyzingMealIds.remove(pendingMeal.id) }
 
-        do {
-            let analyzed = try await PendingMealAnalyzer.analyze(meal: pendingMeal, store: store)
-            let summary = NNFormatting.metadataLine(
-                analyzed.title,
-                NNFormatting.kcalWithUnit(analyzed.totalNutrition.caloriesKcal)
-            )
-            showToast(
-                title: "Analysis complete",
-                message: summary,
-                tone: .accent,
-                icon: .sparkle
-            )
-        } catch {
-            // Leave meal pending so the user can tap Analyze now or retry on reconnect.
+        let outcome = await Self.runBackgroundProtectedAnalysis(for: pendingMeal, store: store)
+        applyPendingAnalysisOutcome(outcome)
+    }
+
+    @MainActor
+    private func applyPendingAnalysisOutcome(_ outcome: PendingMealRunOutcome) {
+        switch outcome.result {
+        case let .success(analyzed):
+            pendingMealErrors.removeValue(forKey: outcome.mealId)
+            if analyzed.aiStatus == .analyzed {
+                let summary = NNFormatting.metadataLine(
+                    analyzed.title,
+                    NNFormatting.kcalWithUnit(analyzed.totalNutrition.caloriesKcal)
+                )
+                showToast(
+                    title: "Analysis complete",
+                    message: summary,
+                    tone: .accent,
+                    icon: .sparkle
+                )
+            }
+        case .failure(.cancelled):
+            // Leave meal pending cleanly; foreground resume will retry automatically.
+            break
+        case let .failure(.message(errorMessage)):
+            // Leave meal pending and surface error so user can inspect and retry.
+            pendingMealErrors[outcome.mealId] = errorMessage
         }
+    }
+
+    @MainActor
+    private static func runBackgroundProtectedAnalysis(
+        for pendingMeal: Meal,
+        store: NomNomAppStore
+    ) async -> PendingMealRunOutcome {
+        let bgToken = PendingAIBackgroundTaskToken()
+        let workTask = Task { @MainActor in
+            try await PendingMealAnalyzer.analyze(meal: pendingMeal, store: store)
+        }
+        bgToken.begin(name: "nomnom.pendingAI") {
+            workTask.cancel()
+        }
+        defer { bgToken.end() }
+
+        do {
+            let analyzed = try await withTaskCancellationHandler {
+                try await workTask.value
+            } onCancel: {
+                workTask.cancel()
+            }
+            return PendingMealRunOutcome(mealId: pendingMeal.id, result: .success(analyzed))
+        } catch is CancellationError {
+            return PendingMealRunOutcome(mealId: pendingMeal.id, result: .failure(.cancelled))
+        } catch {
+            if Task.isCancelled || workTask.isCancelled {
+                return PendingMealRunOutcome(mealId: pendingMeal.id, result: .failure(.cancelled))
+            }
+            return PendingMealRunOutcome(
+                mealId: pendingMeal.id,
+                result: .failure(.message(error.localizedDescription))
+            )
+        }
+    }
+}
+
+private enum PendingRunFailure: Error, Sendable {
+    case cancelled
+    case message(String)
+}
+
+private struct PendingMealRunOutcome: Sendable {
+    let mealId: UUID
+    let result: Result<Meal, PendingRunFailure>
+}
+
+@MainActor
+private final class PendingAIBackgroundTaskToken {
+    private var identifier: UIBackgroundTaskIdentifier = .invalid
+    private var onExpire: (@MainActor () -> Void)?
+
+    func begin(name: String, onExpire: @escaping @MainActor () -> Void) {
+        end()
+        self.onExpire = onExpire
+        identifier = UIApplication.shared.beginBackgroundTask(withName: name) { [weak self] in
+            Task { @MainActor in
+                self?.handleExpiration()
+            }
+        }
+    }
+
+    private func handleExpiration() {
+        let expireHandler = onExpire
+        onExpire = nil
+        expireHandler?()
+        end()
+    }
+
+    func end() {
+        onExpire = nil
+        guard identifier != .invalid else { return }
+        let taskId = identifier
+        identifier = .invalid
+        UIApplication.shared.endBackgroundTask(taskId)
     }
 }
 

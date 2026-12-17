@@ -1458,4 +1458,203 @@ struct LocalDiaryStoreTests {
         #expect(abs((yearAvg.fiberG ?? -1) - 26) < 1e-9)
         #expect(abs((yearAvg.sodiumMg ?? -1) - 2100) < 1e-9)
     }
+
+    @Test("pendingMeals finds active .pending meals across multiple dates ordered by updated_at DESC, ignoring completed & deleted")
+    func pendingMealsAcrossDatesFilteringAndLimit() async throws {
+        let store = try LocalDiaryStore.inMemory()
+
+        // Seed many completed historical meals so the instr pre-filter skips non-pending rows.
+        for day in 1...40 {
+            let localDate = String(format: "2026-10-%02d", min(day, 28))
+            var completed = TestFixtures.makeMeal(
+                localDate: localDate,
+                eatenAt: TestFixtures.fixedDate("\(localDate)T12:00:00Z").addingTimeInterval(Double(day * 60)),
+                title: "Completed Meal \(day)",
+                calories: 500,
+                captureMethod: .importedMFP
+            )
+            completed.aiStatus = .analyzed
+            if day == 1 {
+                // Ensure a non-pending meal mentioning "pending" in notes is still filtered out.
+                completed.notes = "status was pending earlier"
+            }
+            try await store.saveMeal(completed, enqueueSync: false)
+        }
+
+        // Pending meals across three different dates with distinct updatedAt timestamps.
+        var pendingOldest = Meal(
+            localDate: "2026-11-20",
+            eatenAt: TestFixtures.fixedDate("2026-11-20T08:00:00Z"),
+            mealType: .breakfast,
+            title: "Analyzing Breakfast...",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-20T08:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-20T08:01:00Z")
+        )
+        var pendingMiddle = Meal(
+            localDate: "2026-11-24",
+            eatenAt: TestFixtures.fixedDate("2026-11-24T12:30:00Z"),
+            mealType: .lunch,
+            title: "Analyzing Lunch...",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-24T12:30:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-24T12:31:00Z")
+        )
+        var pendingNewest = Meal(
+            localDate: "2026-11-28",
+            eatenAt: TestFixtures.fixedDate("2026-11-28T19:00:00Z"),
+            mealType: .dinner,
+            title: "Analyzing Dinner...",
+            captureMethod: .manualAI,
+            aiStatus: .pending,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-28T19:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-28T19:05:00Z")
+        )
+        let pendingDeleted = Meal(
+            localDate: "2026-11-29",
+            eatenAt: TestFixtures.fixedDate("2026-11-29T10:00:00Z"),
+            mealType: .snack,
+            title: "Deleted Pending",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-29T10:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-29T10:05:00Z"),
+            deletedAt: TestFixtures.fixedDate("2026-11-29T10:06:00Z")
+        )
+        let failedMeal = Meal(
+            localDate: "2026-11-28",
+            eatenAt: TestFixtures.fixedDate("2026-11-28T15:00:00Z"),
+            mealType: .snack,
+            title: "Failed Analysis",
+            captureMethod: .photoAI,
+            aiStatus: .failed,
+            items: [],
+            createdAt: TestFixtures.fixedDate("2026-11-28T15:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-28T15:01:00Z")
+        )
+
+        // Make pendingOldest's updatedAt bump to verify ordering is by updated_at DESC.
+        pendingOldest.updatedAt = TestFixtures.fixedDate("2026-11-28T18:00:00Z")
+        pendingMiddle.updatedAt = TestFixtures.fixedDate("2026-11-24T12:31:00Z")
+        pendingNewest.updatedAt = TestFixtures.fixedDate("2026-11-28T19:05:00Z")
+
+        for meal in [pendingOldest, pendingMiddle, pendingNewest, pendingDeleted, failedMeal] {
+            try await store.saveMeal(meal, enqueueSync: false)
+        }
+
+        let allPending = try await store.pendingMeals(limit: 50)
+        #expect(allPending.map(\.id) == [pendingNewest.id, pendingOldest.id, pendingMiddle.id])
+
+        let limited = try await store.pendingMeals(limit: 2)
+        #expect(limited.map(\.id) == [pendingNewest.id, pendingOldest.id])
+    }
+
+    @Test("upsertRemoteMeal and applyRemoteChanges refuse analyzed->pending regression and stale updatedAt overwrites")
+    func remoteMealAntiRegressionAndLWWProtection() async throws {
+        let store = try LocalDiaryStore.inMemory()
+        let localPhoto = UUID()
+        let remotePhoto = UUID()
+
+        // 1. Analyzed local meal with items must NEVER regress to a remote .pending 0-item meal,
+        // even if the remote payload has a newer updatedAt timestamp.
+        var analyzedLocal = TestFixtures.makeMeal(
+            localDate: "2026-11-28",
+            mealType: .lunch,
+            title: "Grilled Salmon Poke",
+            calories: 640,
+            protein: 46,
+            carbs: 62,
+            fat: 20,
+            syncSeq: 10
+        )
+        analyzedLocal.aiStatus = .analyzed
+        analyzedLocal.photoIds = [localPhoto]
+        analyzedLocal.updatedAt = TestFixtures.fixedDate("2026-11-28T12:35:00Z")
+        try await store.saveMeal(analyzedLocal, enqueueSync: false)
+
+        let stalePendingRemote = Meal(
+            id: analyzedLocal.id,
+            localDate: "2026-11-28",
+            eatenAt: analyzedLocal.eatenAt,
+            timezoneId: "UTC",
+            mealType: .lunch,
+            title: "Analyzing Photo...",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            syncSeq: 22,
+            items: [],
+            photoIds: [remotePhoto],
+            createdAt: analyzedLocal.createdAt,
+            updatedAt: TestFixtures.fixedDate("2026-11-28T12:40:00Z") // newer clock on stale pending row
+        )
+        try await store.upsertRemoteMeal(stalePendingRemote)
+
+        let afterRegressionAttempt = try #require(try await store.meal(id: analyzedLocal.id))
+        #expect(afterRegressionAttempt.aiStatus == .analyzed)
+        #expect(afterRegressionAttempt.title == "Grilled Salmon Poke")
+        #expect(afterRegressionAttempt.items.count == 1)
+        #expect(afterRegressionAttempt.totalNutrition.caloriesKcal == 640)
+        #expect(afterRegressionAttempt.syncSeq == 22)
+        #expect(afterRegressionAttempt.photoIds == [localPhoto, remotePhoto])
+
+        // 2. Newer local edit (updatedAt T2) must NOT be overwritten by an older remote snapshot (updatedAt T1 < T2),
+        // while still advancing syncSeq and merging any new remote photoIds.
+        let editPhotoLocal = UUID()
+        let editPhotoRemote = UUID()
+        var newerLocal = TestFixtures.makeMeal(
+            localDate: "2026-11-28",
+            mealType: .dinner,
+            title: "Steak & Sweet Potato (Edited)",
+            calories: 780,
+            protein: 56,
+            carbs: 68,
+            fat: 28,
+            syncSeq: 15
+        )
+        newerLocal.photoIds = [editPhotoLocal]
+        newerLocal.updatedAt = TestFixtures.fixedDate("2026-11-28T19:30:00Z")
+        try await store.saveMeal(newerLocal, enqueueSync: false)
+
+        var olderRemote = TestFixtures.makeMeal(
+            id: newerLocal.id,
+            localDate: "2026-11-28",
+            mealType: .dinner,
+            title: "Steak (Old Snapshot)",
+            calories: 500,
+            protein: 40,
+            carbs: 30,
+            fat: 20,
+            syncSeq: 30
+        )
+        olderRemote.photoIds = [editPhotoRemote]
+        olderRemote.updatedAt = TestFixtures.fixedDate("2026-11-28T19:10:00Z") // strictly older than local
+        try await store.upsertRemoteMeal(olderRemote)
+
+        let afterOlderUpsert = try #require(try await store.meal(id: newerLocal.id))
+        #expect(afterOlderUpsert.title == "Steak & Sweet Potato (Edited)")
+        #expect(afterOlderUpsert.totalNutrition.caloriesKcal == 780)
+        #expect(afterOlderUpsert.updatedAt == newerLocal.updatedAt)
+        #expect(afterOlderUpsert.syncSeq == 30)
+        #expect(afterOlderUpsert.photoIds == [editPhotoLocal, editPhotoRemote])
+
+        // 3. Same LWW guard protects meals applied via applyRemoteChanges when outbox is empty.
+        try await store.applyRemoteChanges(
+            SyncChangesResponse(
+                sinceSeq: 30,
+                nextSeq: 35,
+                hasMore: false,
+                meals: [olderRemote],
+                serverTime: TestFixtures.fixedDate("2026-11-28T19:35:00Z")
+            )
+        )
+        let afterPull = try #require(try await store.meal(id: newerLocal.id))
+        #expect(afterPull.title == "Steak & Sweet Potato (Edited)")
+        #expect(afterPull.totalNutrition.caloriesKcal == 780)
+    }
 }

@@ -605,6 +605,50 @@ public actor LocalDiaryStore {
         return results
     }
 
+    /// Returns active (non-deleted) meals with `aiStatus == .pending` across all dates,
+    /// ordered most-recently-updated first (bounded by `limit`).
+    /// Uses an SQLite `instr` pre-filter so large historical diaries skip non-pending rows in C without JSON decoding.
+    public func pendingMeals(limit: Int = 50) throws -> [Meal] {
+        let safeLimit = max(1, limit)
+        let sql = """
+        SELECT payload_json
+        FROM meals
+        WHERE deleted_at IS NULL AND instr(payload_json, '"pending"') > 0
+        ORDER BY updated_at DESC, eaten_at DESC, id DESC;
+        """
+        let stmt = try prepare(sql)
+        defer { sqlite3_finalize(stmt) }
+
+        var results: [Meal] = []
+        results.reserveCapacity(min(safeLimit, 16))
+
+        while results.count < safeLimit {
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_ROW {
+                guard let json = readText(stmt, column: 0),
+                      let data = json.data(using: .utf8)
+                else {
+                    throw LocalDiaryStoreError.invalidData("Missing payload_json column.")
+                }
+                let meal: Meal
+                do {
+                    meal = try decoder.decode(Meal.self, from: data)
+                } catch {
+                    throw LocalDiaryStoreError.serializationError(String(describing: error))
+                }
+                guard !meal.isDeleted, meal.aiStatus == .pending else {
+                    continue
+                }
+                results.append(meal)
+            } else if step == SQLITE_DONE {
+                break
+            } else {
+                throw lastSQLiteError()
+            }
+        }
+        return results
+    }
+
     // MARK: - Historical Trend Aggregation
 
     /// Returns the earliest and latest active (non-deleted) meal `local_date` (`YYYY-MM-DD`) in SQLite.
@@ -1483,6 +1527,25 @@ public actor LocalDiaryStore {
     private func mergeRemoteMeal(_ remote: Meal, with existing: Meal) -> Meal {
         guard !remote.isDeleted else {
             return remote
+        }
+
+        let wouldRegressAnalyzedToPending = existing.aiStatus == .analyzed
+            && !existing.items.isEmpty
+            && remote.aiStatus == .pending
+            && remote.items.isEmpty
+        let remoteIsOlderThanLocal = remote.updatedAt < existing.updatedAt
+
+        if wouldRegressAnalyzedToPending || remoteIsOlderThanLocal {
+            var preserved = existing
+            var mergedPhotoIds = existing.photoIds
+            for remotePhotoId in remote.photoIds where !mergedPhotoIds.contains(remotePhotoId) {
+                mergedPhotoIds.append(remotePhotoId)
+            }
+            preserved.photoIds = mergedPhotoIds
+            if let remoteSeq = remote.syncSeq {
+                preserved.syncSeq = max(existing.syncSeq ?? 0, remoteSeq)
+            }
+            return preserved
         }
 
         var merged = remote

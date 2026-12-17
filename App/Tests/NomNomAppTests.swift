@@ -3,6 +3,7 @@ import CoreGraphics
 import UIKit
 import Testing
 @testable import nomnom
+import NomNomCore
 import NomNomShared
 
 @Suite("nomnom App Adaptive Layout & Review Draft", .serialized)
@@ -1487,5 +1488,507 @@ struct NomNomAppTests {
         let halfKcal = avocado.nutrition(for: serving, quantity: context.initialQuantity).caloriesKcal
         #expect(Int(fullKcal.rounded()) == 240)
         #expect(Int(halfKcal.rounded()) == 120)
+    }
+
+    @Test("Title-only new meal queues background AI instead of saving as 0 kcal / .none")
+    func titleOnlyNewMealQueuesBackgroundAI() {
+        // Title-only empty new meal (e.g. "Stoks cold brew") must queue background AI.
+        #expect(
+            CaptureView.shouldQueueBackgroundAIOnCreate(
+                isEditing: false,
+                trimmedTitle: "Stoks cold brew",
+                trimmedDescription: "",
+                hasPhotos: false,
+                hasAttachedBarcodes: false,
+                hasItems: false,
+                includedSauceCount: 0,
+                usedPhotoAI: false,
+                usedTextAI: false
+            ) == true
+        )
+
+        // Manual meal with items + title must NOT queue background AI when no AI signals exist.
+        #expect(
+            CaptureView.shouldQueueBackgroundAIOnCreate(
+                isEditing: false,
+                trimmedTitle: "Breakfast",
+                trimmedDescription: "",
+                hasPhotos: false,
+                hasAttachedBarcodes: false,
+                hasItems: true,
+                includedSauceCount: 0,
+                usedPhotoAI: false,
+                usedTextAI: false
+            ) == false
+        )
+
+        // Sauce-only meal with title must NOT queue background AI.
+        #expect(
+            CaptureView.shouldQueueBackgroundAIOnCreate(
+                isEditing: false,
+                trimmedTitle: "Olive oil",
+                trimmedDescription: "",
+                hasPhotos: false,
+                hasAttachedBarcodes: false,
+                hasItems: false,
+                includedSauceCount: 1,
+                usedPhotoAI: false,
+                usedTextAI: false
+            ) == false
+        )
+
+        // Editing never uses the create-queue fast path.
+        #expect(
+            CaptureView.shouldQueueBackgroundAIOnCreate(
+                isEditing: true,
+                trimmedTitle: "Stoks cold brew",
+                trimmedDescription: "",
+                hasPhotos: false,
+                hasAttachedBarcodes: false,
+                hasItems: false,
+                includedSauceCount: 0,
+                usedPhotoAI: false,
+                usedTextAI: false
+            ) == false
+        )
+
+        // ReviewDraft.toMeal() keeps empty manualAI / photoAI drafts .pending (never falsely .analyzed).
+        let emptyManualAIDraft = ReviewDraft(
+            title: "Stoks cold brew",
+            mealType: .breakfast,
+            captureMethod: .manualAI,
+            items: []
+        )
+        #expect(emptyManualAIDraft.toMeal(localDate: "2026-11-28").aiStatus == .pending)
+
+        let emptyManualDBDraft = ReviewDraft(
+            title: "Empty note",
+            mealType: .snack,
+            captureMethod: .manualDB,
+            items: []
+        )
+        #expect(emptyManualDBDraft.toMeal(localDate: "2026-11-28").aiStatus == .none)
+    }
+
+    @Test("Editing a pending text-only or photo+barcode meal preserves .pending status instead of flipping to .analyzed with 0 items")
+    func editingPendingMealPreservesPendingStatus() {
+        // Text-only pending meal edited without tapping Re-estimate must stay .pending (even when usedTextAI == true).
+        #expect(
+            CaptureView.shouldPreservePendingOnEdit(
+                editingMealAIStatus: .pending,
+                hasItems: false,
+                includedSauceCount: 0,
+                hasPhotos: false,
+                trimmedTitle: "Half wholefoods asian chicken soup",
+                trimmedDescription: "Half wholefoods asian chicken soup",
+                hasAttachedBarcodes: false
+            ) == true
+        )
+        #expect(
+            CaptureView.resolvedAIStatusOnSave(
+                editingMealAIStatus: .pending,
+                hasFinalItems: false,
+                includedSauceCount: 0,
+                hasPhotos: false,
+                trimmedTitle: "Half wholefoods asian chicken soup",
+                trimmedDescription: "Half wholefoods asian chicken soup",
+                hasAttachedBarcodes: false,
+                usedPhotoAI: false,
+                usedTextAI: true
+            ) == .pending
+        )
+
+        // Photo + barcode pending meal with 0 items must also preserve .pending so barcode isn't prematurely flattened.
+        #expect(
+            CaptureView.shouldPreservePendingOnEdit(
+                editingMealAIStatus: .pending,
+                hasItems: false,
+                includedSauceCount: 0,
+                hasPhotos: true,
+                trimmedTitle: "",
+                trimmedDescription: "",
+                hasAttachedBarcodes: true
+            ) == true
+        )
+
+        // Once items are populated (via AI or manual entry), editing transitions out of .pending cleanly.
+        #expect(
+            CaptureView.shouldPreservePendingOnEdit(
+                editingMealAIStatus: .pending,
+                hasItems: true,
+                includedSauceCount: 0,
+                hasPhotos: false,
+                trimmedTitle: "Chicken soup",
+                trimmedDescription: "Half wholefoods asian chicken soup",
+                hasAttachedBarcodes: false
+            ) == false
+        )
+        #expect(
+            CaptureView.resolvedAIStatusOnSave(
+                editingMealAIStatus: .pending,
+                hasFinalItems: true,
+                includedSauceCount: 0,
+                hasPhotos: false,
+                trimmedTitle: "Chicken soup",
+                trimmedDescription: "Half wholefoods asian chicken soup",
+                hasAttachedBarcodes: false,
+                usedPhotoAI: false,
+                usedTextAI: true
+            ) == .analyzed
+        )
+
+        // Already-analyzed meal cleared to 0 items without photos never falsely saves as .analyzed.
+        #expect(
+            CaptureView.resolvedAIStatusOnSave(
+                editingMealAIStatus: .analyzed,
+                hasFinalItems: false,
+                includedSauceCount: 0,
+                hasPhotos: false,
+                trimmedTitle: "Cleared meal",
+                trimmedDescription: "",
+                hasAttachedBarcodes: false,
+                usedPhotoAI: false,
+                usedTextAI: true
+            ) == .none
+        )
+    }
+
+    @Test("PendingMealAnalyzer.capAIContext enforces <= 3,800 chars cleanly and drops optional staples first")
+    func pendingMealAnalyzerCapAIContext() {
+        #expect(PendingMealAnalyzer.maxAIContextLength == 3_800)
+
+        let shortPrompt = "Meal category: Lunch\n\nMeal description: Chicken bowl"
+        #expect(PendingMealAnalyzer.capAIContext(shortPrompt) == shortPrompt)
+
+        // When prompt exceeds max length only because of the recent staples block, drop staples first
+        // so all user-entered context survives untouched.
+        let userBody = "Meal category: Dinner\n\nMeal description: " + String(repeating: "salmon ", count: 500)
+        let staplesBlock = "\(PendingMealAnalyzer.recentStaplesMarker) (recent staple foods)\n- Matcha latte (120 kcal)\n" + String(repeating: "- Staple item (200 kcal)\n", count: 30)
+        let combined = "\(userBody)\n\n\(staplesBlock)"
+        #expect(combined.count > PendingMealAnalyzer.maxAIContextLength)
+        let cappedDroppingStaples = PendingMealAnalyzer.capAIContext(combined)
+        #expect(cappedDroppingStaples.count <= PendingMealAnalyzer.maxAIContextLength)
+        #expect(!cappedDroppingStaples.contains(PendingMealAnalyzer.recentStaplesMarker))
+        #expect(cappedDroppingStaples == userBody.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        // Overlong user text without staples is truncated cleanly with an ellipsis within <= 3,800 chars.
+        let hugePrompt = "Meal description: " + Array(repeating: "grilled chicken rice bowl", count: 250).joined(separator: " ")
+        #expect(hugePrompt.count > PendingMealAnalyzer.maxAIContextLength)
+        let cappedHuge = PendingMealAnalyzer.capAIContext(hugePrompt)
+        #expect(cappedHuge.count <= PendingMealAnalyzer.maxAIContextLength)
+        #expect(cappedHuge.hasSuffix("\u{2026}"))
+        #expect(cappedHuge.hasPrefix("Meal description:"))
+    }
+
+    @Test("ReviewDraft.from(response:) preserves exact item calories without double-counting non-optional AI sub-ingredients")
+    func reviewDraftDoesNotDoubleCountNonOptionalIngredients() {
+        // ServerWireAdapter.toDomainIngredient marks sub-ingredients with isOptionalEstimate == false
+        // because item.nutrition already includes them (even when category is .oil / .sauce / .seasoning).
+        let wireOil = ServerWireAdapter.ServerIngredientBreakdownDTO(
+            name: "Olive oil",
+            grams: 10,
+            calories: 90,
+            proteinG: 0,
+            carbsG: 0,
+            fatG: 10
+        )
+        let wireSauce = ServerWireAdapter.ServerIngredientBreakdownDTO(
+            name: "Teriyaki sauce",
+            grams: 30,
+            calories: 45,
+            proteinG: 1,
+            carbsG: 10,
+            fatG: 0
+        )
+        let nonOptionalOil = ServerWireAdapter.toDomainIngredient(wireOil)
+        let nonOptionalSauce = ServerWireAdapter.toDomainIngredient(wireSauce)
+        #expect(nonOptionalOil.isOptionalEstimate == false)
+        #expect(nonOptionalOil.category == .oil)
+        #expect(nonOptionalSauce.isOptionalEstimate == false)
+        #expect(nonOptionalSauce.category == .sauce)
+
+        let optionalExtra = IngredientEstimate(
+            name: "Extra chili oil",
+            category: .oil,
+            estimatedGrams: 5,
+            nutrition: NutritionSnapshot(caloriesKcal: 45, proteinG: 0, carbsG: 0, fatG: 5),
+            isOptionalEstimate: true,
+            isIncluded: true
+        )
+
+        // Response containing ONLY non-optional server sub-ingredients -> exact 520 kcal, zero double-counting.
+        let nonOptionalResponse = AnalyzeMealResponse(
+            suggestedTitle: "Teriyaki chicken bowl",
+            items: [
+                DetectedMealItemDTO(
+                    displayName: "Teriyaki chicken & rice",
+                    servingLabel: "1 bowl",
+                    quantity: 1.0,
+                    gramWeight: 380,
+                    confidence: 0.9,
+                    nutrition: NutritionSnapshot(caloriesKcal: 520, proteinG: 38, carbsG: 54, fatG: 16),
+                    ingredients: [nonOptionalOil, nonOptionalSauce]
+                ),
+            ]
+        )
+        let draft = ReviewDraft.from(response: nonOptionalResponse, captureMethod: .photoAI)
+        #expect(draft.sauces.isEmpty)
+        #expect(Int(draft.totalNutrition.caloriesKcal.rounded()) == 520)
+
+        let meal = draft.toMeal(localDate: "2026-11-28")
+        #expect(Int(meal.totalNutrition.caloriesKcal.rounded()) == 520)
+
+        // Response containing a genuinely optional estimate (isOptionalEstimate == true) still promotes it.
+        let mixedResponse = AnalyzeMealResponse(
+            suggestedTitle: "Teriyaki chicken bowl",
+            items: [
+                DetectedMealItemDTO(
+                    displayName: "Teriyaki chicken & rice",
+                    servingLabel: "1 bowl",
+                    quantity: 1.0,
+                    gramWeight: 380,
+                    confidence: 0.9,
+                    nutrition: NutritionSnapshot(caloriesKcal: 520, proteinG: 38, carbsG: 54, fatG: 16),
+                    ingredients: [nonOptionalOil, optionalExtra]
+                ),
+            ]
+        )
+        let mixedDraft = ReviewDraft.from(response: mixedResponse, captureMethod: .photoAI)
+        #expect(mixedDraft.sauces.count == 1)
+        #expect(mixedDraft.sauces[0].name == "Extra chili oil")
+        #expect(Int(mixedDraft.totalNutrition.caloriesKcal.rounded()) == 565) // 520 + 45 (not 520 + 90 + 45)
+        #expect(Int(mixedDraft.toMeal(localDate: "2026-11-28").totalNutrition.caloriesKcal.rounded()) == 565)
+    }
+
+    @Test("PendingMealAnalyzer.analyze re-fetches latest meal to preserve concurrent edits, skips already-analyzed meals, and downloads missing cloud photos")
+    @MainActor
+    func pendingMealAnalyzerRefetchesLatestAndDownloadsCloudPhotos() async throws {
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore()
+        try credentials.saveAuthSession(
+            AuthTokenResponse(
+                accessToken: "test-access",
+                refreshToken: "test-refresh",
+                expiresInSeconds: 3600,
+                user: UserProfileDTO(id: UUID(), displayName: "Tester", email: "t@example.com")
+            )
+        )
+
+        let sampleJPEG = AppPhotoStorage.makeSimulatorSamplePlateJPEG()
+        let mockAPI = MockPendingAnalysisAPIClient(downloadedPhotoBytes: sampleJPEG)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: mockAPI,
+            credentialStore: credentials,
+            selectedDate: Date(timeIntervalSince1970: 1_764_320_400),
+            timeZone: TimeZone(secondsFromGMT: 0)!
+        )
+        try await appStore.bootstrap()
+
+        // 1. Concurrent edits to title, notes, mealType, eatenAt, and photoIds while AI is running are preserved.
+        let mealId = UUID()
+        let originalEatenAt = Date(timeIntervalSince1970: 1_764_320_400)
+        let editedEatenAt = originalEatenAt.addingTimeInterval(1800)
+        let addedPhotoId = UUID()
+        let initialMeal = Meal(
+            id: mealId,
+            localDate: "2026-11-28",
+            eatenAt: originalEatenAt,
+            timezoneId: "UTC",
+            mealType: .lunch,
+            title: "Chicken soup",
+            notes: "Initial note",
+            captureMethod: .manualAI,
+            aiStatus: .pending,
+            items: [],
+            photoIds: []
+        )
+        defer {
+            PendingAIContextStorage.delete(forMealId: mealId)
+            AppPhotoStorage.deletePhotos(for: initialMeal)
+        }
+        try await appStore.logMeal(initialMeal)
+
+        await mockAPI.setOnEstimateText {
+            var edited = initialMeal
+            edited.title = "Edited Chicken Soup"
+            edited.notes = "Updated note while AI ran"
+            edited.mealType = .dinner
+            edited.eatenAt = editedEatenAt
+            edited.photoIds = [addedPhotoId]
+            edited.updatedAt = Date()
+            try await localStore.saveMeal(edited, enqueueSync: false)
+        }
+
+        let analyzed = try await PendingMealAnalyzer.analyze(meal: initialMeal, store: appStore)
+        #expect(analyzed.aiStatus == .analyzed)
+        #expect(analyzed.title == "Edited Chicken Soup")
+        #expect(analyzed.notes == "Updated note while AI ran")
+        #expect(analyzed.mealType == .dinner)
+        #expect(analyzed.eatenAt == editedEatenAt)
+        #expect(analyzed.photoIds == [addedPhotoId])
+        #expect(analyzed.items.count == 1)
+        #expect(Int(analyzed.totalNutrition.caloriesKcal.rounded()) == 310)
+
+        // 2. If latest meal is already .analyzed with items by the time AI returns, do not overwrite it.
+        let meal2Id = UUID()
+        let pendingMeal2 = Meal(
+            id: meal2Id,
+            localDate: "2026-11-28",
+            eatenAt: originalEatenAt,
+            timezoneId: "UTC",
+            mealType: .lunch,
+            title: "Ramen",
+            captureMethod: .manualAI,
+            aiStatus: .pending,
+            items: []
+        )
+        defer { PendingAIContextStorage.delete(forMealId: meal2Id) }
+        try await appStore.logMeal(pendingMeal2)
+
+        await mockAPI.setOnEstimateText {
+            var alreadyDone = pendingMeal2
+            alreadyDone.aiStatus = .analyzed
+            alreadyDone.title = "Manual Ramen"
+            alreadyDone.items = [
+                MealEntryItem(
+                    mealId: meal2Id,
+                    displayName: "Tonkotsu ramen",
+                    servingLabel: "1 bowl",
+                    nutrition: NutritionSnapshot(caloriesKcal: 680, proteinG: 32, carbsG: 70, fatG: 28)
+                ),
+            ]
+            try await localStore.saveMeal(alreadyDone, enqueueSync: false)
+        }
+
+        let preserved = try await PendingMealAnalyzer.analyze(meal: pendingMeal2, store: appStore)
+        #expect(preserved.title == "Manual Ramen")
+        #expect(Int(preserved.totalNutrition.caloriesKcal.rounded()) == 680)
+
+        // 3. Cross-device pending meal with missing local photo downloads cloud photo and analyzes via photoAI.
+        let meal3Id = UUID()
+        let cloudPhotoId = UUID()
+        let cloudPendingMeal = Meal(
+            id: meal3Id,
+            localDate: "2026-11-28",
+            eatenAt: originalEatenAt,
+            timezoneId: "UTC",
+            mealType: .dinner,
+            title: "Meal photo",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            items: [],
+            photoIds: [cloudPhotoId]
+        )
+        defer {
+            PendingAIContextStorage.delete(forMealId: meal3Id)
+            AppPhotoStorage.deletePhotos(for: cloudPendingMeal)
+        }
+        AppPhotoStorage.deletePhotos(for: cloudPendingMeal)
+        try await appStore.logMeal(cloudPendingMeal)
+        await mockAPI.setOnEstimateText(nil)
+
+        let analyzedPhotoMeal = try await PendingMealAnalyzer.analyze(meal: cloudPendingMeal, store: appStore)
+        #expect(analyzedPhotoMeal.aiStatus == .analyzed)
+        #expect(analyzedPhotoMeal.captureMethod == .photoAI)
+        #expect(await mockAPI.photoAnalyzeCallCount == 1)
+        #expect(await mockAPI.downloadedPhotoIds == [cloudPhotoId])
+        #expect(AppPhotoStorage.loadPhotoData(photoId: cloudPhotoId) == sampleJPEG)
+    }
+}
+
+private actor MockPendingAnalysisAPIClient: NomNomAPIClientProtocol {
+    private var baseURL = URL(string: "https://api.nomnom.test")!
+    private let downloadedPhotoBytes: Data
+    private var onEstimateText: (@Sendable () async throws -> Void)?
+    private(set) var photoAnalyzeCallCount: Int = 0
+    private(set) var downloadedPhotoIds: [UUID] = []
+
+    init(downloadedPhotoBytes: Data) {
+        self.downloadedPhotoBytes = downloadedPhotoBytes
+    }
+
+    func setOnEstimateText(_ handler: (@Sendable () async throws -> Void)?) {
+        self.onEstimateText = handler
+    }
+
+    func getBaseURL() async -> URL { baseURL }
+    func setBaseURL(_ url: URL) async { baseURL = url }
+    func healthCheck() async throws -> Bool { true }
+    func signInWithApple(_ request: AppleAuthRequest) async throws -> AuthTokenResponse {
+        throw NomNomAPIError.invalidResponse
+    }
+    func refreshSession() async throws -> AuthTokenResponse {
+        throw NomNomAPIError.invalidResponse
+    }
+    func signOut() async throws {}
+    func deleteAccount() async throws {}
+    func pushSync(_ request: SyncPushRequest) async throws -> SyncPushResponse {
+        SyncPushResponse(acceptedCount: 0, latestSyncSeq: 0, results: [], serverTime: Date())
+    }
+    func fetchSyncChanges(afterSeq: Int64, limit: Int) async throws -> SyncChangesResponse {
+        SyncChangesResponse(sinceSeq: afterSeq, nextSeq: afterSeq, hasMore: false)
+    }
+    func presignPhotoUpload(_ request: PresignUploadRequest) async throws -> PresignUploadResponse {
+        throw NomNomAPIError.invalidResponse
+    }
+    func uploadPhotoToPresignedURL(_ url: URL, data: Data, contentType: String) async throws {}
+    func photoDownloadURL(photoId: UUID) async throws -> PhotoDownloadURLResponse {
+        downloadedPhotoIds.append(photoId)
+        return PhotoDownloadURLResponse(
+            photoId: photoId,
+            r2ObjectKey: "photos/\(photoId.uuidString).jpg",
+            downloadUrl: "https://cdn.nomnom.test/\(photoId.uuidString).jpg",
+            expiresAt: Date().addingTimeInterval(300)
+        )
+    }
+    func downloadPhotoData(from downloadURL: URL) async throws -> Data {
+        downloadedPhotoBytes
+    }
+    func analyzeMealPhoto(_ request: AnalyzeMealPhotoRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?) {
+        photoAnalyzeCallCount += 1
+        return (
+            AnalyzeMealResponse(
+                suggestedTitle: "Salmon plate",
+                items: [
+                    DetectedMealItemDTO(
+                        displayName: "Grilled salmon",
+                        servingLabel: "1 fillet",
+                        quantity: 1.0,
+                        gramWeight: 180,
+                        confidence: 0.9,
+                        nutrition: NutritionSnapshot(caloriesKcal: 360, proteinG: 38, carbsG: 0, fatG: 22)
+                    ),
+                ]
+            ),
+            19
+        )
+    }
+    func estimateMealText(_ request: EstimateMealTextRequest) async throws -> (AnalyzeMealResponse, quotaRemaining: Int?) {
+        if let onEstimateText {
+            try await onEstimateText()
+        }
+        return (
+            AnalyzeMealResponse(
+                suggestedTitle: "Asian chicken soup",
+                items: [
+                    DetectedMealItemDTO(
+                        displayName: "Asian chicken soup",
+                        servingLabel: "1 bowl",
+                        quantity: 1.0,
+                        gramWeight: 350,
+                        confidence: 0.88,
+                        nutrition: NutritionSnapshot(caloriesKcal: 310, proteinG: 24, carbsG: 28, fatG: 10)
+                    ),
+                ]
+            ),
+            19
+        )
+    }
+    func lookupBarcode(_ gtin: String) async throws -> BarcodeLookupResponse {
+        BarcodeLookupResponse(barcode: gtin, found: false, foodItem: nil, source: nil, cached: false)
+    }
+    func searchFoods(query: String) async throws -> FoodSearchResponse {
+        FoodSearchResponse(query: query, items: [], totalCount: 0)
     }
 }

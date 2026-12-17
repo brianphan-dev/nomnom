@@ -363,6 +363,15 @@ public actor SyncEngine {
     private func retryDelayNanoseconds(for error: Error, attempt: Int) -> UInt64? {
         if let apiError = error as? NomNomAPIError {
             switch apiError {
+            case let .serverError(statusCode, envelope) where statusCode == 429:
+                if let rawRetryAfter = envelope?.details?["retry_after"],
+                   let retryAfterSeconds = Int(rawRetryAfter),
+                   retryAfterSeconds >= 0
+                {
+                    let requested = UInt64(retryAfterSeconds) * 1_000_000_000
+                    return min(requested, maxRetryAfterNanoseconds)
+                }
+                return exponentialBackoffNanoseconds(attempt: attempt)
             case let .serverError(statusCode, _) where statusCode == 502 || statusCode == 503 || statusCode == 504:
                 return exponentialBackoffNanoseconds(attempt: attempt)
             case let .quotaExceeded(_, retryAfterSeconds, _):
@@ -407,16 +416,13 @@ public actor SyncEngine {
 
     private static func isOfflineError(_ error: Error) -> Bool {
         if let apiError = error as? NomNomAPIError {
-            return apiError.isConnectivityFailure
+            return apiError.isDefiniteOfflineFailure
         }
         if let urlError = error as? URLError {
             let offlineCodes: Set<URLError.Code> = [
                 .notConnectedToInternet,
-                .networkConnectionLost,
-                .cannotConnectToHost,
                 .cannotFindHost,
                 .dnsLookupFailed,
-                .timedOut,
                 .dataNotAllowed,
                 .internationalRoamingOff,
             ]

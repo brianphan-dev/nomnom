@@ -273,7 +273,7 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
                     baseNutrition: detected.nutrition
                 )
             )
-            for ingredient in detected.ingredients where ingredient.isOptionalEstimate || ingredient.category == .sauce || ingredient.category == .oil || ingredient.category == .seasoning {
+            for ingredient in detected.ingredients where ingredient.isOptionalEstimate {
                 reviewSauces.append(
                     ReviewSauceDraft(
                         id: ingredient.id,
@@ -420,6 +420,18 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
         let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let fallbackTitle = entryItems.first?.displayName ?? mealType.displayName
 
+        let resolvedAIStatus: AIStatus
+        if entryItems.isEmpty {
+            let isAICapture = captureMethod == .manualAI || captureMethod == .photoAI
+            if !photos.isEmpty || (isAICapture && !resolvedTitle.isEmpty) {
+                resolvedAIStatus = .pending
+            } else {
+                resolvedAIStatus = .none
+            }
+        } else {
+            resolvedAIStatus = .analyzed
+        }
+
         return Meal(
             id: effectiveMealId,
             localDate: effectiveLocalDate,
@@ -429,7 +441,7 @@ public struct ReviewDraft: Identifiable, Hashable, Sendable {
             title: resolvedTitle.isEmpty ? fallbackTitle : resolvedTitle,
             notes: (trimmedNotes?.isEmpty == false) ? trimmedNotes : nil,
             captureMethod: captureMethod,
-            aiStatus: entryItems.isEmpty && !photos.isEmpty ? .pending : .analyzed,
+            aiStatus: resolvedAIStatus,
             items: entryItems,
             photoIds: photos.map(\.id),
             createdAt: originalCreatedAt ?? Date(),
@@ -1085,6 +1097,7 @@ public enum PendingMealAnalysisError: Error, LocalizedError, Sendable {
 
 public enum PendingMealAnalyzer {
     public static let recentStaplesMarker = "User's recent staples:"
+    public static let maxAIContextLength = 3_800
 
     private static let placeholderTitles: Set<String> = [
         "pending plate",
@@ -1092,6 +1105,50 @@ public enum PendingMealAnalyzer {
         "analyzing meal\u{2026}",
         "analyzing meal...",
     ]
+
+    /// Caps an AI prompt/context string to `maxLength` characters (default 3,800) so requests
+    /// stay cleanly below the backend's 4,000-character limit.
+    public static func capAIContext(
+        _ raw: String,
+        maxLength: Int = PendingMealAnalyzer.maxAIContextLength
+    ) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard maxLength > 0 else { return "" }
+        guard trimmed.count > maxLength else { return trimmed }
+
+        var working = trimmed
+        if let staplesRange = working.range(of: recentStaplesMarker) {
+            let withoutStaples = String(working[..<staplesRange.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !withoutStaples.isEmpty {
+                if withoutStaples.count <= maxLength {
+                    return withoutStaples
+                }
+                working = withoutStaples
+            }
+        }
+
+        if maxLength == 1 {
+            return String(working.prefix(1))
+        }
+
+        let budget = maxLength - 1
+        let prefix = String(working.prefix(budget))
+        let truncated: String
+        if let breakIdx = prefix.lastIndex(where: { $0.isWhitespace || $0.isNewline }) {
+            let candidate = String(prefix[..<breakIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.count >= (budget * 3) / 4 {
+                truncated = candidate
+            } else {
+                truncated = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        } else {
+            truncated = prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let safeBase = truncated.isEmpty ? String(working.prefix(budget)) : truncated
+        return "\(safeBase)\u{2026}"
+    }
 
     /// Builds a compact personal-staples memory block from recent meals and saved recipes
     /// to help AI keep recurring meal names and portions consistent, capped cleanly at `maxCharacters`.
@@ -1214,7 +1271,44 @@ public enum PendingMealAnalyzer {
     @MainActor
     public static func analyze(meal: Meal, store: NomNomAppStore) async throws -> Meal {
         let savedContext = PendingAIContextStorage.load(forMealId: meal.id)
-        let photos = AppPhotoStorage.loadPhotos(for: meal)
+        var photos = AppPhotoStorage.loadPhotos(for: meal)
+
+        if !meal.photoIds.isEmpty, store.isSignedIn {
+            let loadedIds = Set(photos.map(\.id))
+            let missingPhotoIds = meal.photoIds.filter { !loadedIds.contains($0) }
+            if !missingPhotoIds.isEmpty {
+                var byId: [UUID: MealPhotoAttachment] = Dictionary(
+                    uniqueKeysWithValues: photos.map { ($0.id, $0) }
+                )
+                for photoId in missingPhotoIds {
+                    if let downloaded = try? await store.downloadMealPhotoFromCloud(photoId: photoId),
+                       !downloaded.isEmpty
+                    {
+                        let mealId = meal.id
+                        await Task.detached(priority: .utility) {
+                            AppPhotoStorage.saveSinglePhoto(
+                                downloaded,
+                                photoId: photoId,
+                                forMealId: mealId
+                            )
+                        }.value
+                        byId[photoId] = MealPhotoAttachment(id: photoId, jpegData: downloaded)
+                    }
+                }
+                var ordered: [MealPhotoAttachment] = []
+                var seen = Set<UUID>()
+                for photoId in meal.photoIds {
+                    if let attachment = byId[photoId] {
+                        ordered.append(attachment)
+                        seen.insert(photoId)
+                    }
+                }
+                for attachment in photos where !seen.contains(attachment.id) {
+                    ordered.append(attachment)
+                }
+                photos = ordered
+            }
+        }
 
         let trimmedTitle = meal.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let meaningfulTitle = (!trimmedTitle.isEmpty && !placeholderTitles.contains(trimmedTitle.lowercased()))
@@ -1239,7 +1333,7 @@ public enum PendingMealAnalyzer {
             baseHint = contextParts.joined(separator: "\n\n")
         }
 
-        let hint: String
+        let rawHint: String
         if !baseHint.contains(recentStaplesMarker),
            let staplesBlock = recentStaplesContext(
                recentMeals: store.recentMealsList,
@@ -1249,10 +1343,11 @@ public enum PendingMealAnalyzer {
                maxCharacters: 600
            )
         {
-            hint = baseHint.isEmpty ? staplesBlock : "\(baseHint)\n\n\(staplesBlock)"
+            rawHint = baseHint.isEmpty ? staplesBlock : "\(baseHint)\n\n\(staplesBlock)"
         } else {
-            hint = baseHint
+            rawHint = baseHint
         }
+        let hint = capAIContext(rawHint)
 
         let response: AnalyzeMealResponse
         let method: CaptureMethod
@@ -1270,43 +1365,59 @@ public enum PendingMealAnalyzer {
             throw PendingMealAnalysisError.missingContent
         }
 
-        let existingDraftItems = meal.items.map { ReviewItemDraft.from(entryItem: $0) }
+        guard let latest = try await store.store.meal(id: meal.id), !latest.isDeleted else {
+            PendingAIContextStorage.delete(forMealId: meal.id)
+            return meal
+        }
+        if latest.aiStatus == .analyzed && !latest.items.isEmpty {
+            PendingAIContextStorage.delete(forMealId: meal.id)
+            return latest
+        }
+
+        let existingDraftItems = latest.items.map { ReviewItemDraft.from(entryItem: $0) }
         let draft = ReviewDraft.from(
             response: response,
             photos: photos,
             captureMethod: method,
-            mealType: meal.mealType,
-            eatenAt: meal.eatenAt,
+            mealType: latest.mealType,
+            eatenAt: latest.eatenAt,
             hint: hint,
-            notes: meal.notes,
+            notes: latest.notes,
             existingItems: existingDraftItems
         )
 
         let converted = draft.toMeal(
-            localDate: meal.localDate,
-            eatenAt: meal.eatenAt,
-            mealId: meal.id
+            localDate: latest.localDate,
+            eatenAt: latest.eatenAt,
+            mealId: latest.id
         )
 
-        var updated = meal
+        var updated = latest
         let suggested = response.suggestedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        if savedContext?.hasCustomTitle != true, !suggested.isEmpty {
+        let originalTitleTrimmed = meal.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let latestTitleTrimmed = latest.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let titleEditedConcurrently = latestTitleTrimmed != originalTitleTrimmed
+            && !latestTitleTrimmed.isEmpty
+            && !placeholderTitles.contains(latestTitleTrimmed.lowercased())
+        if savedContext?.hasCustomTitle != true, !titleEditedConcurrently, !suggested.isEmpty {
             updated.title = suggested
         }
         updated.captureMethod = method
-        updated.aiStatus = .analyzed
+        updated.aiStatus = converted.items.isEmpty ? .pending : .analyzed
         updated.items = converted.items
-        if !photos.isEmpty {
+        if latest.photoIds == meal.photoIds, !photos.isEmpty {
             let loadedPhotoIds = photos.map(\.id)
-            updated.photoIds = loadedPhotoIds
-            if meal.photoIds != loadedPhotoIds {
+            if updated.photoIds != loadedPhotoIds {
+                updated.photoIds = loadedPhotoIds
                 AppPhotoStorage.savePhotos(photos, forMealId: updated.id)
             }
         }
         updated.updatedAt = Date()
 
         try await store.updateMeal(updated)
-        PendingAIContextStorage.delete(forMealId: meal.id)
+        if updated.aiStatus == .analyzed {
+            PendingAIContextStorage.delete(forMealId: meal.id)
+        }
 
         if store.isSignedIn, !store.isOffline {
             let mealId = updated.id

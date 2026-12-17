@@ -190,6 +190,75 @@ public struct CaptureView: View {
         return allPhotos.filter { !analyzedPhotoIds.contains($0.id) }
     }
 
+    nonisolated internal static func shouldQueueBackgroundAIOnCreate(
+        isEditing: Bool,
+        trimmedTitle: String,
+        trimmedDescription: String,
+        hasPhotos: Bool,
+        hasAttachedBarcodes: Bool,
+        hasItems: Bool,
+        includedSauceCount: Int,
+        usedPhotoAI: Bool,
+        usedTextAI: Bool
+    ) -> Bool {
+        guard !isEditing, !usedPhotoAI, !usedTextAI else { return false }
+        let hasExplicitAISignals = !trimmedDescription.isEmpty || hasPhotos || hasAttachedBarcodes
+        let isTitleOnlyEmptyMeal = !hasItems && includedSauceCount == 0 && !trimmedTitle.isEmpty
+        return hasExplicitAISignals || isTitleOnlyEmptyMeal
+    }
+
+    nonisolated internal static func shouldPreservePendingOnEdit(
+        editingMealAIStatus: AIStatus?,
+        hasItems: Bool,
+        includedSauceCount: Int,
+        hasPhotos: Bool,
+        trimmedTitle: String,
+        trimmedDescription: String,
+        hasAttachedBarcodes: Bool
+    ) -> Bool {
+        guard editingMealAIStatus == .pending, !hasItems, includedSauceCount == 0 else {
+            return false
+        }
+        return hasPhotos
+            || !trimmedDescription.isEmpty
+            || !trimmedTitle.isEmpty
+            || hasAttachedBarcodes
+    }
+
+    nonisolated internal static func resolvedAIStatusOnSave(
+        editingMealAIStatus: AIStatus?,
+        hasFinalItems: Bool,
+        includedSauceCount: Int,
+        hasPhotos: Bool,
+        trimmedTitle: String,
+        trimmedDescription: String,
+        hasAttachedBarcodes: Bool,
+        usedPhotoAI: Bool,
+        usedTextAI: Bool
+    ) -> AIStatus {
+        if shouldPreservePendingOnEdit(
+            editingMealAIStatus: editingMealAIStatus,
+            hasItems: hasFinalItems,
+            includedSauceCount: includedSauceCount,
+            hasPhotos: hasPhotos,
+            trimmedTitle: trimmedTitle,
+            trimmedDescription: trimmedDescription,
+            hasAttachedBarcodes: hasAttachedBarcodes
+        ) {
+            return .pending
+        }
+        if !hasFinalItems && hasPhotos {
+            return .pending
+        }
+        if !hasFinalItems {
+            return .none
+        }
+        if usedPhotoAI || usedTextAI {
+            return .analyzed
+        }
+        return .none
+    }
+
     private var isEditing: Bool {
         editingMeal != nil
     }
@@ -281,14 +350,36 @@ public struct CaptureView: View {
                 || !unanalyzedPhotos.isEmpty
                 || !pendingFallbackBarcodes.isEmpty
         }
-        return !trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty
+        return !trimmedDescription.isEmpty
+            || !photos.isEmpty
+            || !attachedBarcodes.isEmpty
+            || (items.isEmpty && !trimmedTitle.isEmpty)
     }
 
     private var shouldQueueBackgroundAIOnCreate: Bool {
-        !isEditing
-            && (!trimmedDescription.isEmpty || !photos.isEmpty || !attachedBarcodes.isEmpty)
-            && !usedPhotoAI
-            && !usedTextAI
+        Self.shouldQueueBackgroundAIOnCreate(
+            isEditing: isEditing,
+            trimmedTitle: trimmedTitle,
+            trimmedDescription: trimmedDescription,
+            hasPhotos: !photos.isEmpty,
+            hasAttachedBarcodes: !attachedBarcodes.isEmpty,
+            hasItems: !items.isEmpty,
+            includedSauceCount: includedSauceCount,
+            usedPhotoAI: usedPhotoAI,
+            usedTextAI: usedTextAI
+        )
+    }
+
+    private var shouldPreservePendingOnEdit: Bool {
+        isEditing && Self.shouldPreservePendingOnEdit(
+            editingMealAIStatus: editingMeal?.aiStatus,
+            hasItems: !items.isEmpty,
+            includedSauceCount: includedSauceCount,
+            hasPhotos: !photos.isEmpty,
+            trimmedTitle: trimmedTitle,
+            trimmedDescription: trimmedDescription,
+            hasAttachedBarcodes: !attachedBarcodes.isEmpty
+        )
     }
 
     private var aiFusionCaption: String? {
@@ -301,6 +392,8 @@ public struct CaptureView: View {
             var signals: [String] = []
             if !trimmedDescription.isEmpty {
                 signals.append("your description")
+            } else if items.isEmpty && includedSauceCount == 0 && !trimmedTitle.isEmpty {
+                signals.append("your meal title")
             }
             if !photos.isEmpty {
                 signals.append(photos.count == 1 ? "1 photo" : "\(photos.count) photos")
@@ -323,7 +416,10 @@ public struct CaptureView: View {
                 if !photos.isEmpty {
                     return "AI will analyze \(signals[0]) in the background after you log."
                 }
-                return "AI will estimate serving sizes from \(signals[0]) in the background after you log."
+                if !attachedBarcodes.isEmpty {
+                    return "AI will estimate serving sizes from \(signals[0]) in the background after you log."
+                }
+                return "AI will estimate your meal from your title in the background after you log."
             case 2:
                 return "AI will combine \(signals[0]) and \(signals[1]) in the background after you log."
             default:
@@ -423,10 +519,13 @@ public struct CaptureView: View {
 
     private var saveButtonTitle: String {
         if isEditing {
-            let totalKcal = effectiveTotalNutritionForSave.caloriesKcal
-            if isPendingPhotoOnlySave || (items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0) {
+            if shouldPreservePendingOnEdit
+                || isPendingPhotoOnlySave
+                || (items.isEmpty && pendingFallbackBarcodes.isEmpty && includedSauceCount == 0)
+            {
                 return "Save changes"
             }
+            let totalKcal = effectiveTotalNutritionForSave.caloriesKcal
             return "Save changes \u{00B7} \(NNFormatting.kcalWithUnit(totalKcal))"
         }
         if shouldQueueBackgroundAIOnCreate {
@@ -1237,14 +1336,15 @@ public struct CaptureView: View {
     }
 
     private func libraryPickerButton(fullWidth: Bool) -> some View {
-        PhotosPicker(
+        let icon = NNIconView(.photoLibrary, size: 16, weight: .bold, color: NNColor.textPrimary)
+        return PhotosPicker(
             selection: $selectedPhotoItems,
             maxSelectionCount: 6,
             matching: .images,
             photoLibrary: .shared()
         ) {
             HStack(spacing: 6) {
-                NNIconView(.photoLibrary, size: 16, weight: .bold, color: NNColor.textPrimary)
+                icon
                 Text("Library")
                     .font(NNFont.sans(size: 14, weight: .semibold, relativeTo: .callout))
                     .tracking(-0.01 * 14)
@@ -2183,11 +2283,20 @@ public struct CaptureView: View {
         }
         parts.append("Meal category: \(mealCategoryText)")
 
+        let effectiveDescription: String
         if !trimmedDescription.isEmpty {
+            effectiveDescription = trimmedDescription
+        } else if !incrementalAdd && items.isEmpty && !trimmedTitle.isEmpty {
+            effectiveDescription = trimmedTitle
+        } else {
+            effectiveDescription = ""
+        }
+
+        if !effectiveDescription.isEmpty {
             if incrementalAdd {
-                parts.append("New item(s) to add: \(trimmedDescription)")
+                parts.append("New item(s) to add: \(effectiveDescription)")
             } else {
-                parts.append("Meal description: \(trimmedDescription)")
+                parts.append("Meal description: \(effectiveDescription)")
             }
         }
 
@@ -2247,7 +2356,7 @@ public struct CaptureView: View {
             parts.append(staplesBlock)
         }
 
-        return parts.joined(separator: "\n\n")
+        return PendingMealAnalyzer.capAIContext(parts.joined(separator: "\n\n"))
     }
 
     private func runAIEstimate() async {
@@ -2465,6 +2574,9 @@ public struct CaptureView: View {
             let effectiveEatenAt = resolvedEatenAt
             let finalTitle = pendingTitleForBackgroundAI()
             let finalNotes = trimmedNotes.isEmpty ? nil : trimmedNotes
+            let effectiveDescription: String? = !trimmedDescription.isEmpty
+                ? trimmedDescription
+                : (items.isEmpty && !trimmedTitle.isEmpty ? trimmedTitle : nil)
             let captureMethod: CaptureMethod = !photos.isEmpty
                 ? .photoAI
                 : (!attachedBarcodes.isEmpty ? .barcode : .manualAI)
@@ -2482,7 +2594,7 @@ public struct CaptureView: View {
                 items: items,
                 sauces: sauces,
                 warnings: aiWarnings,
-                userHint: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                userHint: effectiveDescription,
                 notes: finalNotes
             )
 
@@ -2502,7 +2614,7 @@ public struct CaptureView: View {
 
             let pendingContext = PendingAIContext(
                 mealId: meal.id,
-                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                description: effectiveDescription,
                 notes: finalNotes,
                 attachedBarcodes: attachedBarcodes,
                 combinedPromptContext: buildCombinedAIContext(),
@@ -2522,7 +2634,8 @@ public struct CaptureView: View {
             return
         }
 
-        let fallbackBarcodes = pendingFallbackBarcodes
+        let preservePendingOnEdit = shouldPreservePendingOnEdit
+        let fallbackBarcodes = preservePendingOnEdit ? [] : pendingFallbackBarcodes
         var fallbackItems: [ReviewItemDraft] = []
         var extraBarcodeIds: Set<UUID> = []
         var extraLabelIds: Set<UUID> = []
@@ -2542,13 +2655,22 @@ public struct CaptureView: View {
 
         let finalItems = items + fallbackItems
         let effectiveEatenAt = resolvedEatenAt
-        let finalTitle = resolvedTitleForSave(items: finalItems)
-        let finalNotes = resolvedNotesForSave(resolvedTitle: finalTitle, items: finalItems)
-        let captureMethod = resolvedCaptureMethod(
-            for: finalItems,
-            extraBarcodeIds: extraBarcodeIds,
-            extraLabelIds: extraLabelIds
-        )
+        let finalTitle = preservePendingOnEdit
+            ? pendingTitleForBackgroundAI()
+            : resolvedTitleForSave(items: finalItems)
+        let finalNotes = preservePendingOnEdit
+            ? (trimmedNotes.isEmpty ? nil : trimmedNotes)
+            : resolvedNotesForSave(resolvedTitle: finalTitle, items: finalItems)
+        let captureMethod: CaptureMethod = preservePendingOnEdit
+            ? (!photos.isEmpty ? .photoAI : (!attachedBarcodes.isEmpty ? .barcode : .manualAI))
+            : resolvedCaptureMethod(
+                for: finalItems,
+                extraBarcodeIds: extraBarcodeIds,
+                extraLabelIds: extraLabelIds
+            )
+        let effectivePendingDescription: String? = !trimmedDescription.isEmpty
+            ? trimmedDescription
+            : (finalItems.isEmpty && !trimmedTitle.isEmpty ? trimmedTitle : nil)
 
         let draft = ReviewDraft(
             editingMealId: editingMeal?.id,
@@ -2563,7 +2685,7 @@ public struct CaptureView: View {
             items: finalItems,
             sauces: sauces,
             warnings: aiWarnings,
-            userHint: trimmedDescription.isEmpty ? nil : trimmedDescription,
+            userHint: effectivePendingDescription,
             notes: finalNotes
         )
 
@@ -2573,13 +2695,17 @@ public struct CaptureView: View {
             mealId: editingMeal?.id
         )
 
-        if meal.items.isEmpty && !photos.isEmpty {
-            meal.aiStatus = .pending
-        } else if usedPhotoAI || usedTextAI {
-            meal.aiStatus = .analyzed
-        } else {
-            meal.aiStatus = .none
-        }
+        meal.aiStatus = Self.resolvedAIStatusOnSave(
+            editingMealAIStatus: editingMeal?.aiStatus,
+            hasFinalItems: !meal.items.isEmpty,
+            includedSauceCount: includedSauceCount,
+            hasPhotos: !photos.isEmpty,
+            trimmedTitle: trimmedTitle,
+            trimmedDescription: trimmedDescription,
+            hasAttachedBarcodes: !attachedBarcodes.isEmpty,
+            usedPhotoAI: usedPhotoAI,
+            usedTextAI: usedTextAI
+        )
 
         AppPhotoStorage.savePhotos(
             photos,
@@ -2590,7 +2716,7 @@ public struct CaptureView: View {
         if meal.aiStatus == .pending {
             let pendingContext = PendingAIContext(
                 mealId: meal.id,
-                description: trimmedDescription.isEmpty ? nil : trimmedDescription,
+                description: effectivePendingDescription,
                 notes: trimmedNotes.isEmpty ? nil : trimmedNotes,
                 attachedBarcodes: attachedBarcodes,
                 combinedPromptContext: buildCombinedAIContext(),
@@ -2757,13 +2883,14 @@ private struct ComposerCameraModal: View {
                 }
 
                 HStack(spacing: 0) {
+                    let photoLibraryIcon = NNIconView(.photoLibrary, size: 22, weight: .regular, color: NNColor.onPhoto)
                     PhotosPicker(
                         selection: $pickedLibraryItems,
                         maxSelectionCount: 6,
                         matching: .images,
                         photoLibrary: .shared()
                     ) {
-                        NNIconView(.photoLibrary, size: 22, weight: .regular, color: NNColor.onPhoto)
+                        photoLibraryIcon
                             .frame(width: 48, height: 48)
                             .background {
                                 Circle()
@@ -3313,13 +3440,14 @@ private struct ComposerNutritionLabelSheet: View {
     }
 
     private func labelLibraryPickerButton(fullWidth: Bool) -> some View {
-        PhotosPicker(
+        let icon = NNIconView(.photoLibrary, size: 16, weight: .bold, color: NNColor.textPrimary)
+        return PhotosPicker(
             selection: $pickedLabelPhoto,
             matching: .images,
             photoLibrary: .shared()
         ) {
             HStack(spacing: 6) {
-                NNIconView(.photoLibrary, size: 16, weight: .bold, color: NNColor.textPrimary)
+                icon
                 Text("Photo library")
                     .font(NNFont.sans(size: 14, weight: .semibold, relativeTo: .callout))
                     .tracking(-0.01 * 14)

@@ -1406,4 +1406,200 @@ struct APIClientAndAuthTests {
         #expect(v2 == v1 + 250)
     }
     #endif
+
+    @Test("HTTP 429 rate_limited maps to serverError(429) while ai_text_quota_exceeded maps to quotaExceeded")
+    func http429RateLimitVsQuotaClassification() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            switch url.path {
+            case "/v1/foods/search":
+                let rateLimitBody = Data(
+                    #"{"error":{"code":"rate_limited","message":"Too many requests; slow down."}}"#.utf8
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(
+                        url: url,
+                        statusCode: 429,
+                        headers: ["Retry-After": "12"]
+                    ),
+                    rateLimitBody
+                )
+
+            case "/v1/ai/estimate-meal-text":
+                let quotaBody = Data(
+                    #"{"error":{"code":"ai_text_quota_exceeded","message":"Daily text AI quota reached."}}"#.utf8
+                )
+                return (
+                    TestFixtures.makeHTTPResponse(
+                        url: url,
+                        statusCode: 429,
+                        headers: ["Retry-After": "1800"]
+                    ),
+                    quotaBody
+                )
+
+            case "/v1/ai/analyze-meal-photo":
+                // Even if body lacks a "quota" code, presence of X-AI-Quota-Remaining classifies as quotaExceeded.
+                return (
+                    TestFixtures.makeHTTPResponse(
+                        url: url,
+                        statusCode: 429,
+                        headers: ["X-AI-Quota-Remaining": "0", "Retry-After": "900"]
+                    ),
+                    Data(#"{"error":{"code":"too_many_requests","message":"Photo limit reached."}}"#.utf8)
+                )
+
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let client = NomNomAPIClient(
+            baseURL: baseURL,
+            session: session,
+            credentialStore: InMemoryCredentialStore(initialValues: [.accessToken: "tok"])
+        )
+
+        // 1. RateLimitMiddleware 429 without X-AI-Quota-Remaining -> .serverError(statusCode: 429, ...)
+        do {
+            _ = try await client.searchFoods(query: "oats")
+            Issue.record("Expected NomNomAPIError.serverError(statusCode: 429, ...) for rate_limited")
+        } catch let apiError as NomNomAPIError {
+            if case let .serverError(statusCode, envelope) = apiError {
+                #expect(statusCode == 429)
+                #expect(envelope?.code == "rate_limited")
+                #expect(envelope?.message == "Too many requests; slow down.")
+                #expect(envelope?.details?["retry_after"] == "12")
+            } else {
+                Issue.record("Expected .serverError(429), got \(apiError)")
+            }
+        }
+
+        // 2. AI text quota exceeded (code contains "quota", even without header) -> .quotaExceeded
+        do {
+            _ = try await client.estimateMealText(EstimateMealTextRequest(text: "bowl of ramen"))
+            Issue.record("Expected NomNomAPIError.quotaExceeded for ai_text_quota_exceeded")
+        } catch let apiError as NomNomAPIError {
+            #expect(
+                apiError == .quotaExceeded(
+                    quotaRemaining: 0,
+                    retryAfterSeconds: 1800,
+                    message: "Daily text AI quota reached."
+                )
+            )
+        }
+
+        // 3. X-AI-Quota-Remaining header present on 429 -> .quotaExceeded
+        do {
+            _ = try await client.analyzeMealPhoto(
+                AnalyzeMealPhotoRequest(imageBase64: "AAAA", mimeType: "image/jpeg")
+            )
+            Issue.record("Expected NomNomAPIError.quotaExceeded when X-AI-Quota-Remaining header is present")
+        } catch let apiError as NomNomAPIError {
+            #expect(
+                apiError == .quotaExceeded(
+                    quotaRemaining: 0,
+                    retryAfterSeconds: 900,
+                    message: "Photo limit reached."
+                )
+            )
+        }
+    }
+
+    @Test("Request timeouts use 30s default and 90s for AI endpoints, and offline classification separates transient drops")
+    func requestTimeoutsAndOfflineErrorClassification() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let capturedTimeouts = OSAllocatedUnfairLock<[String: TimeInterval]>(initialState: [:])
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            capturedTimeouts.withLock { $0[url.path] = request.timeoutInterval }
+            switch url.path {
+            case "/healthz":
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), Data(#"{"status":"ok"}"#.utf8))
+            case "/v1/foods/search":
+                let payload = ServerWireAdapter.ServerFoodSearchResponse(query: "oats", results: [])
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(payload))
+            case "/v1/account/targets":
+                let dto = ServerWireAdapter.ServerDailyTargetsDTO(caloriesKcal: 2000, proteinG: 150, carbsG: 200, fatG: 65)
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(dto))
+            case "/v1/ai/analyze-meal-photo", "/v1/ai/estimate-meal-text":
+                let ai = ServerWireAdapter.ServerAIMealAnalysisResponse(
+                    provider: "gemini",
+                    model: "gemini-2.5-flash",
+                    mealTitle: "Timeout Check",
+                    items: [],
+                    totalCalories: 300,
+                    totalProteinG: 20,
+                    totalCarbsG: 30,
+                    totalFatG: 10,
+                    quotaRemaining: 19,
+                    quotaLimit: 20
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), try TestFixtures.encodeJSON(ai))
+            case "/v1/ai/parse-nutrition-label":
+                let labelJSON = Data(
+                    #"{"name":"Test Bar","serving_size_g":50,"calories":200,"protein_g":10,"carbs_g":20,"fat_g":8}"#.utf8
+                )
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 200), labelJSON)
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let client = NomNomAPIClient(
+            baseURL: baseURL,
+            session: session,
+            credentialStore: InMemoryCredentialStore(initialValues: [.accessToken: "tok"])
+        )
+
+        _ = try await client.healthCheck()
+        _ = try await client.searchFoods(query: "oats")
+        _ = try await client.fetchDailyTargets()
+        _ = try await client.analyzeMealPhoto(AnalyzeMealPhotoRequest(imageBase64: "AA", mimeType: "image/jpeg"))
+        _ = try await client.estimateMealText(EstimateMealTextRequest(text: "toast"))
+        _ = try await client.parseNutritionLabel(ParseNutritionLabelRequest(imageBase64: "AA", mimeType: "image/jpeg"))
+
+        let timeouts = capturedTimeouts.withLock { $0 }
+        #expect(timeouts["/healthz"] == 30)
+        #expect(timeouts["/v1/foods/search"] == 30)
+        #expect(timeouts["/v1/account/targets"] == 30)
+        #expect(timeouts["/v1/ai/analyze-meal-photo"] == 90)
+        #expect(timeouts["/v1/ai/estimate-meal-text"] == 90)
+        #expect(timeouts["/v1/ai/parse-nutrition-label"] == 90)
+
+        // Definite offline failures vs transient/background drops.
+        let definiteOfflineCodes: [URLError.Code] = [
+            .notConnectedToInternet,
+            .cannotFindHost,
+            .dnsLookupFailed,
+            .dataNotAllowed,
+            .internationalRoamingOff,
+        ]
+        for code in definiteOfflineCodes {
+            let err = NomNomAPIError.transportError(code: code.rawValue, message: "offline")
+            #expect(err.isDefiniteOfflineFailure == true)
+            #expect(err.shouldMarkAppOffline == true)
+            #expect(err.isConnectivityFailure == true)
+        }
+
+        let transientCodes: [URLError.Code] = [
+            .timedOut,
+            .networkConnectionLost,
+            .cancelled,
+            .cannotConnectToHost,
+        ]
+        for code in transientCodes {
+            let err = NomNomAPIError.transportError(code: code.rawValue, message: "transient")
+            #expect(err.isDefiniteOfflineFailure == false)
+            #expect(err.shouldMarkAppOffline == false)
+        }
+        // Existing isConnectivityFailure behavior remains intact for timedOut & networkConnectionLost.
+        #expect(NomNomAPIError.transportError(code: URLError.timedOut.rawValue, message: "t").isConnectivityFailure == true)
+        #expect(NomNomAPIError.transportError(code: URLError.networkConnectionLost.rawValue, message: "t").isConnectivityFailure == true)
+    }
 }

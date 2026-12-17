@@ -60,6 +60,26 @@ public enum NomNomAPIError: Error, Sendable, Equatable, LocalizedError {
         ]
         return offlineCodes.contains(code)
     }
+
+    /// True only for transport errors that indicate the device/network is definitively offline.
+    /// Excludes transient/background-drop errors such as `.timedOut`, `.networkConnectionLost`,
+    /// `.cancelled`, and `.cannotConnectToHost` so they never permanently latch global offline state.
+    public var isDefiniteOfflineFailure: Bool {
+        guard case let .transportError(code, _) = self else { return false }
+        let definiteOfflineCodes: Set<Int> = [
+            URLError.notConnectedToInternet.rawValue,
+            URLError.cannotFindHost.rawValue,
+            URLError.dnsLookupFailed.rawValue,
+            URLError.dataNotAllowed.rawValue,
+            URLError.internationalRoamingOff.rawValue,
+        ]
+        return definiteOfflineCodes.contains(code)
+    }
+
+    /// Whether this API failure should latch global app offline state.
+    public var shouldMarkAppOffline: Bool {
+        isDefiniteOfflineFailure
+    }
 }
 
 // MARK: - Account Deletion Receipt
@@ -216,6 +236,8 @@ public extension NomNomAPIClientProtocol {
 public actor NomNomAPIClient: NomNomAPIClientProtocol {
     public static let defaultBaseURL = URL(string: "https://api.nomnom.brianphan.dev")!
     public static let maxPhotoDownloadBytes: Int = 15 * 1024 * 1024
+    public static let defaultRequestTimeout: TimeInterval = 30
+    public static let aiRequestTimeout: TimeInterval = 90
 
     /// Privacy-hardened default session with `urlCache = nil` so health/diary responses
     /// are never persisted to an unencrypted on-disk `Cache.db`.
@@ -227,6 +249,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.httpCookieAcceptPolicy = .never
         config.httpShouldSetCookies = false
+        config.timeoutIntervalForRequest = Self.aiRequestTimeout
         return URLSession(configuration: config)
     }
 
@@ -296,6 +319,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         let url = try makeURL(path: "/healthz")
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        request.timeoutInterval = Self.defaultRequestTimeout
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         let (_, response) = try await executeRaw(request)
         return (200..<300).contains(response.statusCode)
@@ -495,6 +519,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
+        request.timeoutInterval = Self.defaultRequestTimeout
         request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
         for (header, value) in extraHeaders {
@@ -533,6 +558,7 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         }
         var request = URLRequest(url: downloadURL)
         request.httpMethod = "GET"
+        request.timeoutInterval = Self.defaultRequestTimeout
 
         let (data, httpResponse) = try await executeRaw(request)
         try validateStatusCode(httpResponse: httpResponse, data: data)
@@ -561,7 +587,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             try await sendAuthenticated(
                 method: "POST",
                 path: "/v1/ai/analyze-meal-photo",
-                body: wireBody
+                body: wireBody,
+                timeoutInterval: Self.aiRequestTimeout
             )
         let domainResponse = ServerWireAdapter.toDomainAnalyzeMealResponse(wireResponse)
         let quotaRemaining = parseQuotaRemaining(from: httpResponse) ?? wireResponse.quotaRemaining
@@ -576,7 +603,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             try await sendAuthenticated(
                 method: "POST",
                 path: "/v1/ai/estimate-meal-text",
-                body: wireBody
+                body: wireBody,
+                timeoutInterval: Self.aiRequestTimeout
             )
         let domainResponse = ServerWireAdapter.toDomainAnalyzeMealResponse(wireResponse)
         let quotaRemaining = parseQuotaRemaining(from: httpResponse) ?? wireResponse.quotaRemaining
@@ -591,7 +619,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             try await sendAuthenticated(
                 method: "POST",
                 path: "/v1/ai/parse-nutrition-label",
-                body: wireBody
+                body: wireBody,
+                timeoutInterval: Self.aiRequestTimeout
             )
         let domainResponse = ServerWireAdapter.toDomainParseNutritionLabelResponse(wireResponse)
         let quotaRemaining = parseQuotaRemaining(from: httpResponse) ?? wireResponse.quotaRemaining
@@ -743,14 +772,16 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],
-        body: Body?
+        body: Body?,
+        timeoutInterval: TimeInterval = NomNomAPIClient.defaultRequestTimeout
     ) async throws -> (Response, HTTPURLResponse) {
         let request = try buildRequest(
             method: method,
             path: path,
             queryItems: queryItems,
             body: body,
-            accessToken: nil
+            accessToken: nil,
+            timeoutInterval: timeoutInterval
         )
         let (data, httpResponse) = try await executeRaw(request)
         try validateStatusCode(httpResponse: httpResponse, data: data)
@@ -762,13 +793,15 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         method: String,
         path: String,
         queryItems: [URLQueryItem] = [],
-        body: Body?
+        body: Body?,
+        timeoutInterval: TimeInterval = NomNomAPIClient.defaultRequestTimeout
     ) async throws -> (Response, HTTPURLResponse) {
         let (data, httpResponse) = try await executeAuthenticatedWithRetry(
             method: method,
             path: path,
             queryItems: queryItems,
-            body: body
+            body: body,
+            timeoutInterval: timeoutInterval
         )
         let decoded = try decode(Response.self, from: data)
         return (decoded, httpResponse)
@@ -778,7 +811,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         method: String,
         path: String,
         queryItems: [URLQueryItem],
-        body: Body?
+        body: Body?,
+        timeoutInterval: TimeInterval = NomNomAPIClient.defaultRequestTimeout
     ) async throws -> (Data, HTTPURLResponse) {
         let initialToken: String
         if let stored = credentialStore.accessToken, !stored.isEmpty {
@@ -795,7 +829,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             path: path,
             queryItems: queryItems,
             body: body,
-            accessToken: initialToken
+            accessToken: initialToken,
+            timeoutInterval: timeoutInterval
         )
 
         let (firstData, firstResponse) = try await executeRaw(firstRequest)
@@ -817,7 +852,8 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
             path: path,
             queryItems: queryItems,
             body: body,
-            accessToken: refreshed.accessToken
+            accessToken: refreshed.accessToken,
+            timeoutInterval: timeoutInterval
         )
         let (retryData, retryResponse) = try await executeRaw(retryRequest)
         try validateStatusCode(httpResponse: retryResponse, data: retryData)
@@ -829,11 +865,13 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         path: String,
         queryItems: [URLQueryItem],
         body: Body?,
-        accessToken: String?
+        accessToken: String?,
+        timeoutInterval: TimeInterval = NomNomAPIClient.defaultRequestTimeout
     ) throws -> URLRequest {
         let url = try makeURL(path: path, queryItems: queryItems)
         var request = URLRequest(url: url)
         request.httpMethod = method
+        request.timeoutInterval = timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let accessToken {
             request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
@@ -904,14 +942,33 @@ public actor NomNomAPIClient: NomNomAPIClientProtocol {
         case 404:
             throw NomNomAPIError.notFound(envelope)
         case 429:
-            let remaining = parseQuotaRemaining(from: httpResponse) ?? 0
-            let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-            let message = envelope?.message ?? "Daily AI analysis quota reached. Barcode and manual entry remain unlimited."
-            throw NomNomAPIError.quotaExceeded(
-                quotaRemaining: remaining,
-                retryAfterSeconds: retryAfter,
-                message: message
-            )
+            let headerQuotaRemaining = parseQuotaRemaining(from: httpResponse)
+            let isQuotaError = headerQuotaRemaining != nil
+                || (envelope?.code.localizedCaseInsensitiveContains("quota") == true)
+            let retryAfter = httpResponse.value(forHTTPHeaderField: "Retry-After")
+                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            if isQuotaError {
+                let remaining = headerQuotaRemaining ?? 0
+                let message = envelope?.message
+                    ?? "Daily AI analysis quota reached. Barcode and manual entry remain unlimited."
+                throw NomNomAPIError.quotaExceeded(
+                    quotaRemaining: remaining,
+                    retryAfterSeconds: retryAfter,
+                    message: message
+                )
+            } else {
+                var details = envelope?.details ?? [:]
+                if let retryAfter {
+                    details["retry_after"] = String(retryAfter)
+                }
+                let rateLimitEnvelope = APIErrorEnvelope(
+                    code: envelope?.code ?? "rate_limited",
+                    message: envelope?.message ?? "Too many requests. Please try again in a moment.",
+                    requestId: envelope?.requestId,
+                    details: details.isEmpty ? nil : details
+                )
+                throw NomNomAPIError.serverError(statusCode: 429, envelope: rateLimitEnvelope)
+            }
         case 400..<500:
             throw NomNomAPIError.clientError(statusCode: status, envelope: envelope)
         default:

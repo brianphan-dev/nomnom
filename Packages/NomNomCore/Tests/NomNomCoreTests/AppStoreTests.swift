@@ -1375,4 +1375,193 @@ struct AppStoreTests {
         )
         #expect(yearTrend.months.first?.date == pacificCal.startOfDay(for: expectedJan1Pacific))
     }
+
+    @Test("searchFoods timeout and estimateTextMeal networkConnectionLost never latch isOffline, and reconcileConnectivity clears latched offline state")
+    @MainActor
+    func transientErrorsDoNotLatchOfflineAndReconcileConnectivityRecovers() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        struct MockMode: Sendable {
+            var healthHealthy = false
+            var photoOffline = false
+        }
+        let mode = OSAllocatedUnfairLock(initialState: MockMode())
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            switch url.path {
+            case "/v1/foods/search":
+                throw URLError(.timedOut)
+            case "/v1/ai/estimate-meal-text":
+                throw URLError(.networkConnectionLost)
+            case "/v1/ai/analyze-meal-photo":
+                if mode.withLock(\.photoOffline) {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 500), Data())
+            case "/healthz":
+                if mode.withLock(\.healthHealthy) {
+                    return (
+                        TestFixtures.makeHTTPResponse(url: url, statusCode: 200),
+                        Data(#"{"status":"ok"}"#.utf8)
+                    )
+                }
+                throw URLError(.notConnectedToInternet)
+            default:
+                return (TestFixtures.makeHTTPResponse(url: url, statusCode: 404), Data())
+            }
+        }
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "valid-token",
+            .refreshToken: "valid-refresh",
+            .deviceId: "dev-conn",
+            .userId: UUID().uuidString,
+        ])
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            reachabilityMonitor: NetworkReachabilityMonitor(initialOnline: true),
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone
+        )
+        try await appStore.bootstrap()
+        #expect(appStore.isSignedIn == true)
+        #expect(appStore.isOffline == false)
+
+        // 1. searchFoods timeout returns local FTS5 matches and does NOT latch isOffline.
+        let searchResults = try await appStore.searchFoods("salmon")
+        #expect(!searchResults.isEmpty)
+        #expect(appStore.isOffline == false)
+        #expect(appStore.syncStatus != .offline)
+
+        // 2. estimateTextMeal networkConnectionLost throws transport error but does NOT latch isOffline.
+        await #expect(throws: NomNomAPIError.self) {
+            _ = try await appStore.estimateTextMeal("chicken teriyaki bowl")
+        }
+        #expect(appStore.isOffline == false)
+        #expect(appStore.syncStatus != .offline)
+
+        // 3. Definite offline failure (.notConnectedToInternet) latches isOffline = true & syncStatus = .offline.
+        mode.withLock { $0.photoOffline = true }
+        let sampleJPEG = SyntheticImageFactory.makeJPEG(width: 400, height: 300)
+        await #expect(throws: NomNomAPIError.self) {
+            _ = try await appStore.analyzePhotos(jpegs: [sampleJPEG])
+        }
+        #expect(appStore.isOffline == true)
+        #expect(appStore.syncStatus == .offline)
+        #expect(await appStore.syncEngine.currentSnapshot().status == .offline)
+
+        // 4. reconcileConnectivity() breaks the latched offline state once /healthz succeeds.
+        mode.withLock { $0.healthHealthy = true }
+        let reconciled = await appStore.reconcileConnectivity()
+        #expect(reconciled == true)
+        #expect(appStore.isOffline == false)
+        #expect(appStore.isBackendHealthy == true)
+        #expect(appStore.syncStatus == .synced)
+        #expect(await appStore.syncEngine.currentSnapshot().status == .synced)
+
+        // 5. allPendingMeals(limit:) delegates across all dates.
+        let pendingYesterday = Meal(
+            localDate: "2026-11-27",
+            eatenAt: TestFixtures.fixedDate("2026-11-27T18:00:00Z"),
+            mealType: .dinner,
+            title: "Pending Yesterday",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            createdAt: TestFixtures.fixedDate("2026-11-27T18:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-27T18:00:00Z")
+        )
+        let pendingToday = Meal(
+            localDate: "2026-11-28",
+            eatenAt: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            mealType: .lunch,
+            title: "Pending Today",
+            captureMethod: .photoAI,
+            aiStatus: .pending,
+            createdAt: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            updatedAt: TestFixtures.fixedDate("2026-11-28T12:00:00Z")
+        )
+        try await appStore.logMeal(pendingYesterday)
+        try await appStore.logMeal(pendingToday)
+        let allPending = try await appStore.allPendingMeals(limit: 50)
+        #expect(allPending.map(\.id) == [pendingToday.id, pendingYesterday.id])
+    }
+
+    @Test("Terminal auth expiry on AI or sync clears session and prompts sign-in without touching local SQLite diary data")
+    @MainActor
+    func terminalAuthExpiryClearsSessionPreservesLocalDiary() async throws {
+        let routeID = UUID().uuidString
+        defer { ScopedMockURLProtocol.removeHandler(routeID: routeID) }
+
+        let session = ScopedMockURLProtocol.makeSession(routeID: routeID) { request, _ in
+            let url = request.url!
+            let unauthorizedBody = Data(
+                #"{"error":{"code":"invalid_token","message":"Refresh token revoked"}}"#.utf8
+            )
+            return (TestFixtures.makeHTTPResponse(url: url, statusCode: 401), unauthorizedBody)
+        }
+
+        let localStore = try LocalDiaryStore.inMemory()
+        let userId = UUID()
+        let credentials = InMemoryCredentialStore(initialValues: [
+            .accessToken: "expired-access",
+            .refreshToken: "revoked-refresh",
+            .deviceId: "stable-device",
+            .userId: userId.uuidString,
+            .displayName: "Brian",
+        ])
+        let apiClient = NomNomAPIClient(baseURL: baseURL, session: session, credentialStore: credentials)
+        let appStore = NomNomAppStore(
+            store: localStore,
+            apiClient: apiClient,
+            credentialStore: credentials,
+            selectedDate: TestFixtures.fixedDate("2026-11-28T12:00:00Z"),
+            timeZone: utcTimeZone
+        )
+        try await appStore.bootstrap()
+        #expect(appStore.isSignedIn == true)
+
+        let savedMeal = TestFixtures.makeMeal(
+            localDate: "2026-11-28",
+            mealType: .lunch,
+            title: "Precious Local Meal",
+            calories: 650
+        )
+        try await appStore.logMeal(savedMeal)
+        #expect(appStore.todayMeals.map(\.id) == [savedMeal.id])
+
+        // 1. Terminal 401 on estimateTextMeal clears credentials & signs out, preserves SQLite meal.
+        await #expect(throws: NomNomAPIError.self) {
+            _ = try await appStore.estimateTextMeal("salmon rice")
+        }
+        #expect(appStore.isSignedIn == false)
+        #expect(appStore.currentUser == nil)
+        #expect(credentials.accessToken == nil)
+        #expect(credentials.refreshToken == nil)
+        #expect(credentials.deviceId == "stable-device")
+        #expect(appStore.lastErrorMessage == "Your session expired. Sign in with Apple to resume AI and cloud sync.")
+        #expect(try await localStore.meal(id: savedMeal.id)?.title == "Precious Local Meal")
+
+        // 2. Re-seed expired credentials and confirm syncNow() also handles terminal auth expiry cleanly.
+        try credentials.setAccessToken("expired-access-2")
+        try credentials.setRefreshToken("revoked-refresh-2")
+        try credentials.setUserId(userId.uuidString)
+        try await appStore.bootstrap()
+        #expect(appStore.isSignedIn == true)
+
+        await #expect(throws: NomNomAPIError.self) {
+            _ = try await appStore.syncNow()
+        }
+        #expect(appStore.isSignedIn == false)
+        #expect(appStore.currentUser == nil)
+        #expect(credentials.accessToken == nil)
+        #expect(credentials.refreshToken == nil)
+        #expect(appStore.lastErrorMessage == "Your session expired. Sign in with Apple to resume AI and cloud sync.")
+        #expect(try await localStore.meal(id: savedMeal.id)?.title == "Precious Local Meal")
+    }
 }

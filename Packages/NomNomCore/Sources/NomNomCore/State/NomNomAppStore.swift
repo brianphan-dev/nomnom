@@ -379,6 +379,11 @@ public final class NomNomAppStore {
         try await store.loggedDateBounds()
     }
 
+    /// Returns active (non-deleted) meals with `aiStatus == .pending` across all dates.
+    public func allPendingMeals(limit: Int = 50) async throws -> [Meal] {
+        try await store.pendingMeals(limit: limit)
+    }
+
     /// Loads an off-main-actor aggregated calendar-month nutrition trend snapshot using the store's time zone.
     public func loadMonthTrend(year: Int, month: Int) async throws -> MonthTrendSnapshot {
         try await store.aggregatedMonthTrend(year: year, month: month, timeZone: timeZone)
@@ -479,18 +484,38 @@ public final class NomNomAppStore {
             let healthy = try await apiClient.healthCheck()
             isBackendHealthy = healthy
             if healthy {
-                isOffline = false
+                await markConnectivityRestored()
             }
             return healthy
-        } catch let apiError as NomNomAPIError where apiError.isConnectivityFailure {
+        } catch let apiError as NomNomAPIError where apiError.shouldMarkAppOffline {
             isBackendHealthy = false
-            isOffline = true
-            syncStatus = .offline
+            await markDefiniteOffline()
             return false
         } catch {
             isBackendHealthy = false
             return false
         }
+    }
+
+    /// Reconciles local connectivity state against `reachabilityMonitor` and a live `/healthz` check,
+    /// clearing any latched `isOffline` state when the network and backend are healthy again.
+    @discardableResult
+    public func reconcileConnectivity() async -> Bool {
+        guard reachabilityMonitor.isOnline else {
+            isBackendHealthy = false
+            await markDefiniteOffline()
+            return false
+        }
+
+        let healthy = await checkBackendHealth()
+        if healthy {
+            isOffline = false
+            await syncEngine.setOffline(false)
+            let snap = await syncEngine.currentSnapshot()
+            syncStatus = snap.status
+            return true
+        }
+        return false
     }
 
     public func updateAPIBaseURL(_ url: URL) async {
@@ -658,8 +683,7 @@ public final class NomNomAppStore {
 
         do {
             let (response, remaining) = try await apiClient.analyzeMealPhoto(request)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             if let remaining {
                 quotaRemaining = remaining
             }
@@ -667,15 +691,13 @@ public final class NomNomAppStore {
         } catch let apiError as NomNomAPIError {
             if case let .quotaExceeded(remaining, _, _) = apiError {
                 quotaRemaining = remaining
-            } else if apiError.isConnectivityFailure {
-                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
-                    // Slow upstream AI timeout should not latch the entire app offline.
-                } else {
-                    isOffline = true
-                    syncStatus = .offline
-                }
+                lastErrorMessage = apiError.localizedDescription
+            } else if apiError.shouldMarkAppOffline {
+                await markDefiniteOffline()
+                lastErrorMessage = apiError.localizedDescription
+            } else if !handleTerminalAuthExpiryIfNeeded(apiError) {
+                lastErrorMessage = apiError.localizedDescription
             }
-            lastErrorMessage = apiError.localizedDescription
             throw apiError
         }
     }
@@ -703,8 +725,7 @@ public final class NomNomAppStore {
 
         do {
             let (response, remaining) = try await apiClient.estimateMealText(request)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             if let remaining {
                 quotaRemaining = remaining
             }
@@ -712,15 +733,13 @@ public final class NomNomAppStore {
         } catch let apiError as NomNomAPIError {
             if case let .quotaExceeded(remaining, _, _) = apiError {
                 quotaRemaining = remaining
-            } else if apiError.isConnectivityFailure {
-                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
-                    // Slow upstream AI timeout should not latch the entire app offline.
-                } else {
-                    isOffline = true
-                    syncStatus = .offline
-                }
+                lastErrorMessage = apiError.localizedDescription
+            } else if apiError.shouldMarkAppOffline {
+                await markDefiniteOffline()
+                lastErrorMessage = apiError.localizedDescription
+            } else if !handleTerminalAuthExpiryIfNeeded(apiError) {
+                lastErrorMessage = apiError.localizedDescription
             }
-            lastErrorMessage = apiError.localizedDescription
             throw apiError
         }
     }
@@ -746,8 +765,7 @@ public final class NomNomAppStore {
 
         do {
             let (response, remaining) = try await apiClient.parseNutritionLabel(request)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             if let remaining {
                 quotaRemaining = remaining
             }
@@ -756,15 +774,13 @@ public final class NomNomAppStore {
         } catch let apiError as NomNomAPIError {
             if case let .quotaExceeded(remaining, _, _) = apiError {
                 quotaRemaining = remaining
-            } else if apiError.isConnectivityFailure {
-                if case let .transportError(code, _) = apiError, code == URLError.timedOut.rawValue {
-                    // Slow upstream AI timeout should not latch the entire app offline.
-                } else {
-                    isOffline = true
-                    syncStatus = .offline
-                }
+                lastErrorMessage = apiError.localizedDescription
+            } else if apiError.shouldMarkAppOffline {
+                await markDefiniteOffline()
+                lastErrorMessage = apiError.localizedDescription
+            } else if !handleTerminalAuthExpiryIfNeeded(apiError) {
+                lastErrorMessage = apiError.localizedDescription
             }
-            lastErrorMessage = apiError.localizedDescription
             throw apiError
         }
     }
@@ -813,13 +829,11 @@ public final class NomNomAppStore {
         lastErrorMessage = nil
         do {
             let payload = try await apiClient.fetchMealShare(code: code)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             return payload
         } catch let apiError as NomNomAPIError {
-            if apiError.isConnectivityFailure {
-                isOffline = true
-                syncStatus = .offline
+            if apiError.shouldMarkAppOffline {
+                await markDefiniteOffline()
             }
             lastErrorMessage = apiError.localizedDescription
             throw apiError
@@ -833,12 +847,12 @@ public final class NomNomAppStore {
 
         do {
             let shared = try await apiClient.createMealShare(draft)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             return shared
         } catch let apiError as NomNomAPIError where apiError.isConnectivityFailure {
-            isOffline = true
-            syncStatus = .offline
+            if apiError.shouldMarkAppOffline {
+                await markDefiniteOffline()
+            }
             return draft
         } catch {
             lastErrorMessage = error.localizedDescription
@@ -861,8 +875,7 @@ public final class NomNomAppStore {
         }
 
         let response = try await apiClient.lookupBarcode(cleaned)
-        isOffline = false
-        isBackendHealthy = true
+        await markConnectivityRestored()
         if response.found, let item = response.foodItem {
             try await store.saveFoodItem(item, enqueueSync: false)
         }
@@ -881,8 +894,7 @@ public final class NomNomAppStore {
 
         do {
             let remote = try await apiClient.searchFoods(query: trimmed)
-            isOffline = false
-            isBackendHealthy = true
+            await markConnectivityRestored()
             var merged = localMatches
             var seenIds = Set(localMatches.map(\.id))
 
@@ -893,11 +905,9 @@ public final class NomNomAppStore {
                 }
             }
             return merged
-        } catch let apiError as NomNomAPIError where apiError.isConnectivityFailure {
-            isOffline = true
-            return localMatches
         } catch {
-            // Preserve instant offline-first UX if remote search fails transiently.
+            // Never latch global offline state from a best-effort food search failure;
+            // preserve instant offline-first UX by returning local FTS5 matches.
             return localMatches
         }
     }
@@ -1291,12 +1301,48 @@ public final class NomNomAppStore {
             if snapshot.status == .offline {
                 isOffline = true
             }
-            lastErrorMessage = error.localizedDescription
+            if !handleTerminalAuthExpiryIfNeeded(error) {
+                lastErrorMessage = error.localizedDescription
+            }
             throw error
         }
     }
 
     // MARK: - Internal Helpers
+
+    private func markConnectivityRestored() async {
+        let wasOffline = isOffline || syncStatus == .offline
+        isOffline = false
+        isBackendHealthy = true
+        if wasOffline {
+            await syncEngine.setOffline(false)
+            let snap = await syncEngine.currentSnapshot()
+            syncStatus = snap.status
+        }
+    }
+
+    private func markDefiniteOffline() async {
+        isOffline = true
+        await syncEngine.setOffline(true)
+        syncStatus = .offline
+    }
+
+    /// Handles terminal authentication expiry (`.unauthorized` / `.missingRefreshToken` after refresh rotation failed)
+    /// by clearing stored tokens and marking the user signed out while preserving all local SQLite diary data.
+    @discardableResult
+    private func handleTerminalAuthExpiryIfNeeded(_ error: Error) -> Bool {
+        guard let apiError = error as? NomNomAPIError else { return false }
+        switch apiError {
+        case .missingRefreshToken, .unauthorized:
+            try? credentialStore.clearSession()
+            isSignedIn = false
+            currentUser = nil
+            lastErrorMessage = "Your session expired. Sign in with Apple to resume AI and cloud sync."
+            return true
+        default:
+            return false
+        }
+    }
 
     private func applySyncSnapshot(_ snapshot: SyncSnapshot) {
         syncStatus = snapshot.status
